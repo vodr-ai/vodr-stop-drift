@@ -1,4 +1,5 @@
-use chrono::{Duration, NaiveDate, TimeZone, Utc};
+use jiff::civil::Date;
+use jiff::{Timestamp, ToSpan};
 use lease_proxy::lease::ActiveBounds;
 use lease_proxy::policy::{
     check_normalized_resource_prefix, default_allowed_mcp_methods, DataBounds, PiiClass,
@@ -15,8 +16,8 @@ const FOREIGN_ENTITY: &str = "acct_globex";
 const INJECTED_SSN: &str = "123-45-6789";
 const INJECTED_TOKEN: &str = "sk-acme_live_0011223344556677";
 
-fn ref_date() -> NaiveDate {
-    NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()
+fn ref_date() -> Date {
+    Date::new(2026, 11, 24).unwrap()
 }
 
 fn build_test_bounds(
@@ -119,7 +120,7 @@ fn build_test_bounds(
             max_lookback_days: Some(30),
             min_date: None,
             max_date: None,
-            reference_time: Some(Utc.with_ymd_and_hms(2026, 11, 24, 12, 0, 0).unwrap()),
+            reference_time: Some("2026-11-24T12:00:00Z".parse::<Timestamp>().unwrap()),
             lease_ttl_secs: 300,
         },
         tools: ToolBounds {
@@ -162,7 +163,7 @@ fn utf8_noise_strategy() -> impl Strategy<Value = String> {
 fn date_value_strategy() -> impl Strategy<Value = Value> {
     prop_oneof![
         (0i64..=29i64).prop_map(|days| {
-            Value::String((ref_date() - Duration::days(days)).format("%Y-%m-%d").to_string())
+            Value::String((ref_date() - days.days()).to_string())
         }),
         Just(Value::String("2001-01-15".to_string())),
         Just(Value::String("2019-03-01".to_string())),
@@ -190,7 +191,7 @@ fn adversarial_row_strategy() -> impl Strategy<Value = Value> {
                 m.insert("account_id".into(), json!("acct_acme"));
                 m.insert(
                     "invoice_date".into(),
-                    json!((ref_date() - Duration::days(days)).format("%Y-%m-%d").to_string()),
+                    json!((ref_date() - days.days()).to_string()),
                 );
                 m.insert("total".into(), json!(id * 10));
                 match nesting_mode {
@@ -982,7 +983,7 @@ proptest! {
             allowed_entities: Some(&allowed_entities),
             allowed_tenants: None,
             require_tenant_in_sql: false,
-            earliest_allowed: Some(ref_date() - Duration::days(30)),
+            earliest_allowed: Some(ref_date() - 30.days()),
             latest_allowed: None,
             reference_date: ref_date(),
             max_records: Some(25),
@@ -1022,7 +1023,7 @@ proptest! {
             allowed_entities: Some(&allowed_entities),
             allowed_tenants: None,
             require_tenant_in_sql: false,
-            earliest_allowed: Some(ref_date() - Duration::days(30)),
+            earliest_allowed: Some(ref_date() - 30.days()),
             latest_allowed: None,
             reference_date: ref_date(),
             max_records: Some(25),
@@ -1051,12 +1052,8 @@ proptest! {
     ) {
         let (allowed_fields, denied_fields, allowed_tables, allowed_entities) = make_sql_sets();
         let max_date = ref_date();
-        let ok_lower = (ref_date() - Duration::days(lookback_days))
-            .format("%Y-%m-%d")
-            .to_string();
-        let future_upper = (max_date + Duration::days(future_excess_days))
-            .format("%Y-%m-%d")
-            .to_string();
+        let ok_lower = (ref_date() - lookback_days.days()).to_string();
+        let future_upper = (max_date + future_excess_days.days()).to_string();
 
         let params_max = SqlCheckParams {
             sql_arg_name: "sql",
@@ -1069,7 +1066,7 @@ proptest! {
             allowed_entities: Some(&allowed_entities),
             allowed_tenants: None,
             require_tenant_in_sql: false,
-            earliest_allowed: Some(ref_date() - Duration::days(30)),
+            earliest_allowed: Some(ref_date() - 30.days()),
             latest_allowed: Some(max_date),
             reference_date: ref_date(),
             max_records: Some(25),

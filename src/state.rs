@@ -4,7 +4,7 @@ use crate::enforce::{
 use crate::lease::{verify_lease_chain, CapabilityLease, KeyMode, LeaseChain, LeaseError};
 use crate::policy::{check_normalized_resource_prefix, DriftAxis, MIN_WIRE_FRAME_BYTES};
 use crate::prune::PruningReport;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -45,14 +45,14 @@ pub struct WireReplyMeta {
     pub forwarded_args_hash: Option<String>,
     pub upstream_tool_error: bool,
     pub manifest_tools_stripped: usize,
-    pub eval_timestamp: Option<DateTime<Utc>>,
+    pub eval_timestamp: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 struct AuditEventCanonical<'a> {
     seq: u64,
-    timestamp: DateTime<Utc>,
-    eval_timestamp: Option<DateTime<Utc>>,
+    timestamp: Timestamp,
+    eval_timestamp: Option<Timestamp>,
     event_type: &'a str,
     tool_name: Option<&'a str>,
     tool_args: Option<&'a Map<String, Value>>,
@@ -79,9 +79,9 @@ struct AuditEventCanonical<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub seq: u64,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eval_timestamp: Option<DateTime<Utc>>,
+    pub eval_timestamp: Option<Timestamp>,
     pub event_type: String,
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,8 +187,8 @@ struct ReceiptCanonicalBody<'a> {
     trajectory_id: &'a str,
     policy_id: &'a str,
     policy_hash: &'a str,
-    started_at: DateTime<Utc>,
-    finished_at: DateTime<Utc>,
+    started_at: Timestamp,
+    finished_at: Timestamp,
     verifying_key_hex: &'a str,
     key_mode: KeyMode,
     response_pruning_enabled: bool,
@@ -203,8 +203,8 @@ pub struct ComplianceReceipt {
     pub trajectory_id: String,
     pub policy_id: String,
     pub policy_hash: String,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub finished_at: Timestamp,
     pub verifying_key_hex: String,
     #[serde(default)]
     pub key_mode: KeyMode,
@@ -274,6 +274,8 @@ pub struct VerifyOptions {
     pub trusted_pubkey_hex: Option<String>,
     /// Permit verifying receipts signed with self-asserted ephemeral keys (when `trusted_pubkey_hex` is `None`).
     pub allow_ephemeral: bool,
+    /// Permit verifying receipts recorded with wire-level response pruning disabled (`--no-response-pruning`).
+    pub allow_unpruned: bool,
 }
 
 /// Convenience wrapper verifying both Layer 1 (cryptographic/structural) and Layer 2 (semantic replay + recount)
@@ -291,22 +293,25 @@ pub fn verify_receipt_detailed(
         &VerifyOptions {
             trusted_pubkey_hex: None,
             allow_ephemeral: true,
+            allow_unpruned: false,
         },
     )
 }
 
 /// Full two-layer offline auditor with operator-pinned key trust verification:
-/// - Trust check: enforces `--trusted-pubkey` match or rejects ephemeral keys unless `allow_ephemeral` is true.
+/// - Trust check: enforces `--trusted-pubkey` match or rejects ephemeral keys unless `allow_ephemeral` is true,
+///   and rejects unpruned receipts (`response_pruning_enabled == false`) unless `allow_unpruned` is true.
 /// - Layer 1 (Structural): Ed25519 signatures, BLAKE3 receipt/lease/event chains, strict monotonic hop partial order.
 /// - Layer 2 (Semantic Replay + Independent Recount): re-executes `evaluate_tool_call` on every recorded
 ///   tool call and replays MCP method/resource gates against exact pre-call lease hops, FSM state, taint set,
-///   entity closure, and pre-debit call/record/byte budgets, then independently recounts `ReceiptSummary`.
+///   entity closure, monotonic timestamps, wire reply metadata, and pre-debit call/record/byte budgets, then
+///   independently recounts `ReceiptSummary`.
 pub fn verify_receipt_with_options(
     receipt: &ComplianceReceipt,
     opts: &VerifyOptions,
 ) -> Result<ReceiptVerificationReport, StateError> {
     // ------------------------------------------------------------------
-    // LAYER 0: SIGNING KEY TRUST POLICY
+    // LAYER 0: SIGNING KEY TRUST & PRUNING ATTESTATION POLICY
     // ------------------------------------------------------------------
     if let Some(expected) = &opts.trusted_pubkey_hex {
         let expected_trimmed = expected.trim();
@@ -324,6 +329,12 @@ pub fn verify_receipt_with_options(
             "unpinned receipt verification rejected (key_mode={:?}): no --trusted-pubkey trust anchor supplied; pass --trusted-pubkey <hex-or-path> to pin an operator verifying key, or pass --allow-ephemeral to permit unpinned verification",
             receipt.key_mode
         )));
+    }
+    if !receipt.response_pruning_enabled && !opts.allow_unpruned {
+        return Err(StateError::ReceiptVerification(
+            "unpruned receipt verification rejected (response_pruning_enabled=false): wire-level response pruning was disabled during this session; pass --allow-unpruned to permit verifying an unpruned receipt"
+                .into(),
+        ));
     }
 
     // ------------------------------------------------------------------
@@ -426,6 +437,8 @@ pub fn verify_receipt_with_options(
     let mut replayed_fsm = root_lease.bounds.tools.initial_state.clone();
     let mut replayed_taints: BTreeSet<String> = BTreeSet::new();
     let mut replayed_entities: BTreeSet<String> = BTreeSet::new();
+    let mut prev_timestamp = root_lease.issued_at;
+    let mut replayed_initialized = false;
     let mut expected_hop: u32 = 0;
     let mut tool_calls_replayed: usize = 0;
 
@@ -436,6 +449,20 @@ pub fn verify_receipt_with_options(
     };
 
     for ev in &receipt.events {
+        if ev.timestamp < prev_timestamp || ev.timestamp > receipt.finished_at {
+            return Err(StateError::ReceiptVerification(format!(
+                "semantic replay seq {}: event timestamp {} outside valid monotonic range [{}, {}]",
+                ev.seq, ev.timestamp, prev_timestamp, receipt.finished_at
+            )));
+        }
+        if let Some(et) = ev.eval_timestamp {
+            if et < root_lease.issued_at || et > ev.timestamp {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: eval_timestamp {} outside valid range [root issued_at {}, event timestamp {}]",
+                    ev.seq, et, root_lease.issued_at, ev.timestamp
+                )));
+            }
+        }
         if (ev.pre_call_lease_hop as usize) >= receipt.lease_chain.len()
             || (ev.lease_hop_index as usize) >= receipt.lease_chain.len()
         {
@@ -567,14 +594,14 @@ pub fn verify_receipt_with_options(
 
                 let post_hop = &receipt.lease_chain[ev.lease_hop_index as usize];
 
-                if let Some(et) = ev.eval_timestamp {
-                    if et < root_lease.issued_at || et > ev.timestamp {
+                if ev.decision == EventDecision::Allowed {
+                    if ev.eval_timestamp.is_none() {
                         return Err(StateError::ReceiptVerification(format!(
-                            "semantic replay seq {} ({}): eval_timestamp {} outside valid range [root issued_at {}, event timestamp {}]",
-                            ev.seq, tool_name, et, root_lease.issued_at, ev.timestamp
+                            "semantic replay seq {} ({}): allowed tools/call missing eval_timestamp",
+                            ev.seq, tool_name
                         )));
                     }
-                    if ev.decision == EventDecision::Allowed && ev.timestamp > pre_hop.expires_at {
+                    if ev.timestamp > pre_hop.expires_at {
                         return Err(StateError::ReceiptVerification(format!(
                             "semantic replay seq {} ({}): allowed tools/call timestamp {} exceeds lease expires_at {}",
                             ev.seq, tool_name, ev.timestamp, pre_hop.expires_at
@@ -612,6 +639,12 @@ pub fn verify_receipt_with_options(
 
                 if recorded_allowed {
                     recount.allowed_calls += 1;
+                    if ev.wire_bytes_sent == 0 || ev.wire_reply_blake3.is_none() {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} ({}): allowed tools/call must record wire_bytes_sent > 0 and wire_reply_blake3",
+                            ev.seq, tool_name
+                        )));
+                    }
 
                     // Require and verify forwarded_args_hash matches canonical re-serialized arguments
                     let Some(recorded_fwd_hash) = ev.forwarded_args_hash.as_deref() else {
@@ -652,6 +685,12 @@ pub fn verify_receipt_with_options(
                             )));
                         }
                     } else {
+                        if receipt.response_pruning_enabled && ev.pruning.is_none() {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} ({}): allowed non-error tools/call missing pruning report while response_pruning_enabled=true",
+                                ev.seq, tool_name
+                            )));
+                        }
                         if ev.fsm_state_after != replayed_eval.next_fsm_state {
                             return Err(StateError::ReceiptVerification(format!(
                                 "semantic replay seq {} ({}): fsm_state_after '{}' != replayed '{}'",
@@ -973,11 +1012,27 @@ pub fn verify_receipt_with_options(
                             ev.seq, MIN_WIRE_FRAME_BYTES, pre_hop.bounds.remaining_cumulative_bytes
                         )));
                     }
+                    if ev.wire_bytes_sent == 0 || ev.wire_reply_blake3.is_none() {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} (resources/read): allowed resources/read must record wire_bytes_sent > 0 and wire_reply_blake3",
+                            ev.seq
+                        )));
+                    }
                     if (ev.upstream_error_redacted || ev.upstream_tool_error)
                         && ev.pruning.is_some()
                     {
                         return Err(StateError::ReceiptVerification(format!(
                             "semantic replay seq {} (resources/read): upstream error cannot carry pruning payload",
+                            ev.seq
+                        )));
+                    }
+                    if receipt.response_pruning_enabled
+                        && !ev.upstream_error_redacted
+                        && !ev.upstream_tool_error
+                        && ev.pruning.is_none()
+                    {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} (resources/read): allowed non-error resources/read missing pruning report while response_pruning_enabled=true",
                             ev.seq
                         )));
                     }
@@ -1091,6 +1146,12 @@ pub fn verify_receipt_with_options(
                             ev.seq, ev.event_type
                         )));
                     }
+                    if ev.wire_bytes_sent == 0 || ev.wire_reply_blake3.is_none() {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} ({}): client-bound reply must record wire_bytes_sent > 0 and wire_reply_blake3",
+                            ev.seq, ev.event_type
+                        )));
+                    }
                     if let Some(pre_b) = pre_hop.bounds.remaining_cumulative_bytes {
                         if ev.wire_bytes_sent > pre_b {
                             return Err(StateError::ReceiptVerification(format!(
@@ -1194,6 +1255,12 @@ pub fn verify_receipt_with_options(
             if ev.timestamp > pre_hop.expires_at {
                 return Err(StateError::ReceiptVerification(format!(
                     "semantic replay seq {}: server/notification_forwarded allowed after lease expiration",
+                    ev.seq
+                )));
+            }
+            if ev.wire_bytes_sent == 0 || ev.wire_reply_blake3.is_none() {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_forwarded must record wire_bytes_sent > 0 and wire_reply_blake3",
                     ev.seq
                 )));
             }
@@ -1591,6 +1658,23 @@ pub fn verify_receipt_with_options(
                             ev.seq, ev.event_type
                         )));
                     }
+                    if ev.wire_bytes_sent == 0 || ev.wire_reply_blake3.is_none() {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} ({}): client-bound reply must record wire_bytes_sent > 0 and wire_reply_blake3",
+                            ev.seq, ev.event_type
+                        )));
+                    }
+                    if ev.event_type == "initialize" {
+                        if replayed_initialized {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {}: duplicate Allowed initialize event after session already initialized",
+                                ev.seq
+                            )));
+                        }
+                        if !ev.upstream_error_redacted && !ev.upstream_tool_error {
+                            replayed_initialized = true;
+                        }
+                    }
                     if let Some(pre_b) = pre_hop.bounds.remaining_cumulative_bytes {
                         if ev.wire_bytes_sent > pre_b {
                             return Err(StateError::ReceiptVerification(format!(
@@ -1628,6 +1712,12 @@ pub fn verify_receipt_with_options(
                     if ev.timestamp > pre_hop.expires_at {
                         return Err(StateError::ReceiptVerification(format!(
                             "semantic replay seq {}: tools/list allowed after lease expiration",
+                            ev.seq
+                        )));
+                    }
+                    if ev.wire_bytes_sent == 0 || ev.wire_reply_blake3.is_none() {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} (tools/list): FilteredManifest reply must record wire_bytes_sent > 0 and wire_reply_blake3",
                             ev.seq
                         )));
                     }
@@ -1735,6 +1825,7 @@ pub fn verify_receipt_with_options(
             }
         }
 
+        prev_timestamp = ev.timestamp;
         replayed_fsm = ev.fsm_state_after.clone();
         expected_hop = ev.lease_hop_index;
     }
@@ -1765,7 +1856,7 @@ pub struct TrajectoryLedger {
     trajectory_id: String,
     policy_id: String,
     policy_hash: String,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     initial_fsm_state: String,
     current_fsm_state: String,
     active_taints: BTreeSet<String>,
@@ -1786,7 +1877,7 @@ impl TrajectoryLedger {
         root_lease_hash: &str,
         verifying_key_hex: &str,
         initial_fsm_state: String,
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
     ) -> Result<Self, StateError> {
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1816,7 +1907,7 @@ impl TrajectoryLedger {
         root_lease_hash: &str,
         verifying_key_hex: &str,
         initial_fsm_state: String,
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
     ) -> Result<Self, StateError> {
         let conn = Connection::open_in_memory()?;
         Self::init(
@@ -1840,7 +1931,7 @@ impl TrajectoryLedger {
         root_lease_hash: &str,
         verifying_key_hex: &str,
         initial_fsm_state: String,
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
     ) -> Result<Self, StateError> {
         conn.execute_batch(
             "
@@ -1930,7 +2021,7 @@ impl TrajectoryLedger {
                 policy_hash,
                 root_lease_hash,
                 verifying_key_hex,
-                started_at.to_rfc3339(),
+                started_at.to_string(),
             ],
         )?;
 
@@ -2014,7 +2105,7 @@ impl TrajectoryLedger {
     #[allow(clippy::too_many_arguments)]
     pub fn append_event(
         &mut self,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         event_type: impl Into<String>,
         tool_name: Option<String>,
         tool_args: Option<Map<String, Value>>,
@@ -2049,7 +2140,7 @@ impl TrajectoryLedger {
     #[allow(clippy::too_many_arguments)]
     pub fn append_event_with_wire(
         &mut self,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         event_type: impl Into<String>,
         tool_name: Option<String>,
         tool_args: Option<Map<String, Value>>,
@@ -2111,8 +2202,8 @@ impl TrajectoryLedger {
             params![
                 self.trajectory_id,
                 i64::try_from(ev.seq).unwrap_or(i64::MAX),
-                ev.timestamp.to_rfc3339(),
-                ev.eval_timestamp.map(|t| t.to_rfc3339()),
+                ev.timestamp.to_string(),
+                ev.eval_timestamp.map(|t| t.to_string()),
                 ev.event_type,
                 ev.tool_name,
                 ev.tool_args.as_ref().map(serde_json::to_string).transpose()?,
@@ -2151,11 +2242,11 @@ impl TrajectoryLedger {
     pub fn finalize_receipt(
         &mut self,
         lease_chain: &LeaseChain,
-        finished_at: DateTime<Utc>,
+        finished_at: Timestamp,
     ) -> Result<ComplianceReceipt, StateError> {
         self.conn.execute(
             "UPDATE trajectories SET finished_at = ?1 WHERE trajectory_id = ?2",
-            params![finished_at.to_rfc3339(), self.trajectory_id],
+            params![finished_at.to_string(), self.trajectory_id],
         )?;
 
         let (final_fsm_state, active_taints) = match self.events.last() {
@@ -2252,7 +2343,7 @@ mod tests {
 
     #[test]
     fn r8_verify_receipt_handles_uppercase_file_scheme_and_multibyte_utf8() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut allowed_mcp_methods = default_allowed_mcp_methods();
         allowed_mcp_methods.insert("resources/read".to_string());
         let policy = PolicySpec {
@@ -2316,6 +2407,10 @@ mod tests {
             .to_hex()
             .to_string();
 
+        let reply_hash = blake3::hash(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .to_hex()
+            .to_string();
+
         ledger
             .append_event_with_wire(
                 now,
@@ -2327,11 +2422,13 @@ mod tests {
                 BTreeSet::new(),
                 Vec::new(),
                 Some(args_hash),
-                None,
+                Some(PruningReport::default()),
                 None,
                 0,
                 0,
                 WireReplyMeta {
+                    wire_bytes_sent: 37,
+                    wire_reply_blake3: Some(reply_hash.clone()),
                     forwarded_args_hash: Some(fwd_hash),
                     ..WireReplyMeta::default()
                 },
@@ -2358,11 +2455,13 @@ mod tests {
                 BTreeSet::new(),
                 Vec::new(),
                 Some(utf8_args_hash.clone()),
-                None,
+                Some(PruningReport::default()),
                 None,
                 0,
                 0,
                 WireReplyMeta {
+                    wire_bytes_sent: 37,
+                    wire_reply_blake3: Some(reply_hash),
                     forwarded_args_hash: Some(utf8_args_hash),
                     ..WireReplyMeta::default()
                 },
@@ -2376,8 +2475,359 @@ mod tests {
             &VerifyOptions {
                 trusted_pubkey_hex: Some(expected_vk),
                 allow_ephemeral: false,
+                allow_unpruned: false,
             },
         )
         .expect("uppercase FILE:// canonicalized to file:// must pass receipt verification");
+    }
+
+    #[test]
+    fn a8_h5_layer2_replay_rejects_all_five_tampering_vectors() {
+        use jiff::SignedDuration;
+
+        let t0 = Timestamp::now();
+        let t1 = t0 + SignedDuration::from_secs(1);
+        let t2 = t0 + SignedDuration::from_secs(2);
+        let t3 = t0 + SignedDuration::from_secs(3);
+
+        let mut allowed_mcp_methods = default_allowed_mcp_methods();
+        allowed_mcp_methods.insert("resources/read".to_string());
+        let policy = PolicySpec {
+            version: "1".into(),
+            policy_id: "a8_h5_test".into(),
+            description: None,
+            data: DataBounds::default(),
+            scope: ScopeBounds {
+                allowed_prefixes: Some(BTreeSet::from(["/workspace/acme/".to_string()])),
+                ..ScopeBounds::default()
+            },
+            time: TimeBounds {
+                reference_time: Some(t0),
+                ..TimeBounds::default()
+            },
+            tools: ToolBounds {
+                allowed_tools: BTreeSet::from(["get_account".to_string()]),
+                allowed_mcp_methods,
+                allow_resources_read: true,
+                allow_server_sampling: false,
+                allowed_server_notifications: BTreeSet::new(),
+                filter_manifest: true,
+                max_calls: None,
+                initial_state: "init".into(),
+                transitions: Vec::new(),
+                writes_require_untainted: true,
+                tool_rules: BTreeMap::new(),
+            },
+        };
+
+        let reply_hash = blake3::hash(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .to_hex()
+            .to_string();
+
+        let empty_args = Map::new();
+        let empty_args_hash = blake3::hash(&serde_json::to_vec(&empty_args).unwrap())
+            .to_hex()
+            .to_string();
+
+        let build_baseline = || -> (LeaseChain, ComplianceReceipt) {
+            let chain = LeaseChain::new(&policy, "traj_a8_h5".into(), t0);
+            let mut ledger = TrajectoryLedger::open_in_memory(
+                "traj_a8_h5".into(),
+                policy.policy_id.clone(),
+                policy.policy_hash(),
+                &chain.active().lease_hash,
+                &chain.verifying_key_hex(),
+                "init".into(),
+                t0,
+            )
+            .unwrap();
+            // 1. initialize (Allowed)
+            ledger
+                .append_event_with_wire(
+                    t0,
+                    "initialize",
+                    None,
+                    None,
+                    "init".into(),
+                    EventDecision::Allowed,
+                    BTreeSet::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    WireReplyMeta {
+                        wire_bytes_sent: 64,
+                        wire_reply_blake3: Some(reply_hash.clone()),
+                        ..WireReplyMeta::default()
+                    },
+                )
+                .unwrap();
+            // 2. client->server notification (Allowed with wire_bytes_sent = 0!)
+            ledger
+                .append_event_with_wire(
+                    t1,
+                    "client/notification_forwarded",
+                    Some("notifications/initialized".into()),
+                    None,
+                    "init".into(),
+                    EventDecision::Allowed,
+                    BTreeSet::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    WireReplyMeta::default(),
+                )
+                .unwrap();
+            // 3. tools/call (Allowed, non-error, with pruning + eval_timestamp + wire metadata)
+            ledger
+                .append_event_with_wire(
+                    t2,
+                    "tools/call",
+                    Some("get_account".into()),
+                    Some(empty_args.clone()),
+                    "init".into(),
+                    EventDecision::Allowed,
+                    BTreeSet::new(),
+                    Vec::new(),
+                    Some(empty_args_hash.clone()),
+                    Some(PruningReport::default()),
+                    None,
+                    0,
+                    0,
+                    WireReplyMeta {
+                        wire_bytes_sent: 48,
+                        wire_reply_blake3: Some(reply_hash.clone()),
+                        forwarded_args_hash: Some(empty_args_hash.clone()),
+                        eval_timestamp: Some(t1),
+                        ..WireReplyMeta::default()
+                    },
+                )
+                .unwrap();
+            let receipt = ledger.finalize_receipt(&chain, t3).unwrap();
+            (chain, receipt)
+        };
+
+        let resign = |chain: &LeaseChain, mut r: ComplianceReceipt| -> ComplianceReceipt {
+            let mut prev = "GENESIS".to_string();
+            let mut total_wire = 0usize;
+            for ev in &mut r.events {
+                ev.prev_event_hash = prev;
+                ev.event_hash = ev.compute_hash();
+                prev = ev.event_hash.clone();
+                total_wire += ev.wire_bytes_sent;
+            }
+            r.summary.total_wire_bytes_to_client = total_wire;
+            r.receipt_hash = r.compute_hash();
+            r.receipt_signature_hex =
+                hex::encode(chain.signing_key().sign(r.receipt_hash.as_bytes()).to_bytes());
+            r
+        };
+
+        // Baseline valid receipt MUST pass both verify_receipt_detailed and strict VerifyOptions
+        let (chain, base) = build_baseline();
+        let strict_opts = VerifyOptions {
+            trusted_pubkey_hex: Some(chain.verifying_key_hex()),
+            allow_ephemeral: false,
+            allow_unpruned: false,
+        };
+        verify_receipt_detailed(&base).expect("valid baseline receipt must pass detailed check");
+        verify_receipt_with_options(&base, &strict_opts)
+            .expect("valid baseline receipt must pass strict pinned check");
+
+        // Vector 1: response_pruning_enabled = false rejected unless allow_unpruned = true
+        let mut unpruned = base.clone();
+        unpruned.response_pruning_enabled = false;
+        unpruned.events[2].pruning = None;
+        let unpruned = resign(&chain, unpruned);
+        let err_unpruned = verify_receipt_with_options(&unpruned, &strict_opts)
+            .expect_err("unpruned receipt must fail closed without allow_unpruned");
+        assert!(
+            err_unpruned.to_string().contains("--allow-unpruned"),
+            "expected --allow-unpruned hint, got: {err_unpruned}"
+        );
+        assert!(
+            verify_receipt_detailed(&unpruned).is_err(),
+            "verify_receipt_detailed must also fail closed on unpruned receipts"
+        );
+        verify_receipt_with_options(
+            &unpruned,
+            &VerifyOptions {
+                trusted_pubkey_hex: Some(chain.verifying_key_hex()),
+                allow_ephemeral: false,
+                allow_unpruned: true,
+            },
+        )
+        .expect("explicit allow_unpruned=true must accept valid unpruned receipt");
+
+        // Vector 2: pruning = None on Allowed non-error tools/call when response_pruning_enabled = true
+        let mut no_pruning = base.clone();
+        no_pruning.events[2].pruning = None;
+        let no_pruning = resign(&chain, no_pruning);
+        let err_no_pruning = verify_receipt_with_options(&no_pruning, &strict_opts)
+            .expect_err("Allowed non-error tools/call missing pruning must be rejected");
+        assert!(
+            err_no_pruning.to_string().contains("missing pruning report"),
+            "expected missing pruning report error, got: {err_no_pruning}"
+        );
+
+        // Vector 2a: pruning = None on Allowed non-error resources/read when response_pruning_enabled = true
+        let rr_chain = LeaseChain::new(&policy, "traj_a8_h5_rr".into(), t0);
+        let mut rr_ledger = TrajectoryLedger::open_in_memory(
+            "traj_a8_h5_rr".into(),
+            policy.policy_id.clone(),
+            policy.policy_hash(),
+            &rr_chain.active().lease_hash,
+            &rr_chain.verifying_key_hex(),
+            "init".into(),
+            t0,
+        )
+        .unwrap();
+        let mut rr_args = Map::new();
+        rr_args.insert("uri".into(), Value::String("/workspace/acme/doc.txt".into()));
+        let rr_hash = blake3::hash(&serde_json::to_vec(&rr_args).unwrap())
+            .to_hex()
+            .to_string();
+        rr_ledger
+            .append_event_with_wire(
+                t1,
+                "resources/read",
+                None,
+                Some(rr_args),
+                "init".into(),
+                EventDecision::Allowed,
+                BTreeSet::new(),
+                Vec::new(),
+                Some(rr_hash.clone()),
+                None,
+                None,
+                0,
+                0,
+                WireReplyMeta {
+                    wire_bytes_sent: 48,
+                    wire_reply_blake3: Some(reply_hash.clone()),
+                    forwarded_args_hash: Some(rr_hash),
+                    ..WireReplyMeta::default()
+                },
+            )
+            .unwrap();
+        let rr_no_pruning = rr_ledger.finalize_receipt(&rr_chain, t2).unwrap();
+        let err_rr_no_pruning = verify_receipt_detailed(&rr_no_pruning)
+            .expect_err("Allowed non-error resources/read missing pruning must be rejected");
+        assert!(
+            err_rr_no_pruning
+                .to_string()
+                .contains("missing pruning report"),
+            "expected resources/read missing pruning report error, got: {err_rr_no_pruning}"
+        );
+
+        // Vector 2b: missing eval_timestamp on Allowed tools/call
+        let mut no_eval_ts = base.clone();
+        no_eval_ts.events[2].eval_timestamp = None;
+        let no_eval_ts = resign(&chain, no_eval_ts);
+        let err_no_eval_ts = verify_receipt_with_options(&no_eval_ts, &strict_opts)
+            .expect_err("Allowed tools/call missing eval_timestamp must be rejected");
+        assert!(
+            err_no_eval_ts.to_string().contains("missing eval_timestamp"),
+            "expected missing eval_timestamp error, got: {err_no_eval_ts}"
+        );
+
+        // Vector 3: backdated ev.timestamp (non-monotonic regression below prior event timestamp)
+        let mut backdated = base.clone();
+        backdated.events[2].timestamp = t0; // regresses below seq 2's timestamp (t1)
+        backdated.events[2].eval_timestamp = Some(t0);
+        let backdated = resign(&chain, backdated);
+        let err_backdated = verify_receipt_with_options(&backdated, &strict_opts)
+            .expect_err("backdated event timestamp must be rejected");
+        assert!(
+            err_backdated
+                .to_string()
+                .contains("outside valid monotonic range"),
+            "expected monotonic timestamp error, got: {err_backdated}"
+        );
+
+        // Vector 3b: ev.timestamp > receipt.finished_at
+        let mut past_finish = base.clone();
+        past_finish.events[2].timestamp = t3 + SignedDuration::from_secs(5);
+        let past_finish = resign(&chain, past_finish);
+        let err_past_finish = verify_receipt_with_options(&past_finish, &strict_opts)
+            .expect_err("event timestamp beyond finished_at must be rejected");
+        assert!(
+            err_past_finish
+                .to_string()
+                .contains("outside valid monotonic range"),
+            "expected monotonic timestamp range error, got: {err_past_finish}"
+        );
+
+        // Vector 4: wire_bytes_sent = 0 (or missing wire_reply_blake3) on Allowed client-bound reply
+        let mut zero_wire = base.clone();
+        zero_wire.events[2].wire_bytes_sent = 0;
+        let zero_wire = resign(&chain, zero_wire);
+        let err_zero_wire = verify_receipt_with_options(&zero_wire, &strict_opts)
+            .expect_err("Allowed tools/call with wire_bytes_sent=0 must be rejected");
+        assert!(
+            err_zero_wire.to_string().contains("wire_bytes_sent > 0"),
+            "expected wire_bytes_sent > 0 error, got: {err_zero_wire}"
+        );
+
+        let mut missing_blake = base.clone();
+        missing_blake.events[0].wire_reply_blake3 = None;
+        let missing_blake = resign(&chain, missing_blake);
+        let err_missing_blake = verify_receipt_with_options(&missing_blake, &strict_opts)
+            .expect_err("Allowed initialize with wire_reply_blake3=None must be rejected");
+        assert!(
+            err_missing_blake.to_string().contains("wire_reply_blake3"),
+            "expected wire_reply_blake3 error, got: {err_missing_blake}"
+        );
+
+        // Vector 5: duplicate Allowed initialize event
+        let chain_dup = LeaseChain::new(&policy, "traj_a8_h5_dup_init".into(), t0);
+        let mut ledger_dup = TrajectoryLedger::open_in_memory(
+            "traj_a8_h5_dup_init".into(),
+            policy.policy_id.clone(),
+            policy.policy_hash(),
+            &chain_dup.active().lease_hash,
+            &chain_dup.verifying_key_hex(),
+            "init".into(),
+            t0,
+        )
+        .unwrap();
+        for ts in [t0, t1] {
+            ledger_dup
+                .append_event_with_wire(
+                    ts,
+                    "initialize",
+                    None,
+                    None,
+                    "init".into(),
+                    EventDecision::Allowed,
+                    BTreeSet::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    WireReplyMeta {
+                        wire_bytes_sent: 64,
+                        wire_reply_blake3: Some(reply_hash.clone()),
+                        ..WireReplyMeta::default()
+                    },
+                )
+                .unwrap();
+        }
+        let dup_init_receipt = ledger_dup.finalize_receipt(&chain_dup, t2).unwrap();
+        let err_dup_init = verify_receipt_detailed(&dup_init_receipt)
+            .expect_err("duplicate Allowed initialize event must be rejected");
+        assert!(
+            err_dup_init
+                .to_string()
+                .contains("duplicate Allowed initialize"),
+            "expected duplicate Allowed initialize error, got: {err_dup_init}"
+        );
     }
 }

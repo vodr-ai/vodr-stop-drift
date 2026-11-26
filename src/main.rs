@@ -122,6 +122,10 @@ enum Commands {
         /// Allow verifying self-asserted ephemeral-key receipts (default: false, fail closed)
         #[arg(long, default_value_t = false)]
         allow_ephemeral: bool,
+
+        /// Allow verifying receipts recorded with `--no-response-pruning` (default: false, fail closed)
+        #[arg(long, default_value_t = false)]
+        allow_unpruned: bool,
     },
 
     /// Run the built-in Dual-Path Authorization Drift Benchmark across 3 arms
@@ -354,7 +358,13 @@ fn main() -> ExitCode {
             match generate_keypair_files(&out, pub_out.as_deref()) {
                 Ok((vk_hex, pub_path)) => {
                     println!("Operator-pinned Ed25519 keypair generated:");
+                    #[cfg(unix)]
                     println!("  private_key : {} (mode 0600)", out.display());
+                    #[cfg(not(unix))]
+                    println!(
+                        "  private_key : {} (WARNING: OS file ACLs are not automatically restricted on non-Unix; restrict permissions manually)",
+                        out.display()
+                    );
                     println!("  public_key  : {}", pub_path.display());
                     println!("  pubkey_hex  : {vk_hex}");
                     ExitCode::SUCCESS
@@ -471,6 +481,7 @@ fn main() -> ExitCode {
             receipt,
             trusted_pubkey,
             allow_ephemeral,
+            allow_unpruned,
         } => {
             let trusted_pubkey_hex = match trusted_pubkey {
                 Some(raw) => match load_verifying_key_hex(&raw) {
@@ -486,6 +497,7 @@ fn main() -> ExitCode {
             let opts = VerifyOptions {
                 trusted_pubkey_hex,
                 allow_ephemeral,
+                allow_unpruned,
             };
 
             match ComplianceReceipt::read_from_path(&receipt) {
@@ -499,6 +511,10 @@ fn main() -> ExitCode {
                         println!("  policy_hash                  : {}", r.policy_hash);
                         println!("  key_mode                     : {:?}", r.key_mode);
                         println!("  verifying_key_hex            : {}", r.verifying_key_hex);
+                        println!(
+                            "  response_pruning_enabled     : {}",
+                            r.response_pruning_enabled
+                        );
                         println!("  lease_hops_verified          : {}", rep.lease_hops_verified);
                         println!("  events_hash_verified         : {}", rep.events_hash_verified);
                         println!("  tool_calls_replayed          : {}", rep.tool_calls_replayed);

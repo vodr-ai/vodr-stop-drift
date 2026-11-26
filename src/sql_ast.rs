@@ -1,6 +1,7 @@
 use crate::enforce::DriftViolation;
 use crate::policy::{parse_plain_iso_date, DriftAxis, SqlDialect};
-use chrono::{Duration, NaiveDate};
+use jiff::civil::Date;
+use jiff::Span;
 use serde_json::{json, Value};
 use sqlparser::ast::{
     BinaryOperator, DataType, Distinct, Expr, FunctionArg, FunctionArgExpr,
@@ -126,6 +127,18 @@ const SAFE_SQL_FUNCTIONS: &[&str] = &[
     "extract",
 ];
 
+const AGGREGATE_SQL_FUNCTIONS: &[&str] = &[
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "group_concat",
+    "string_agg",
+    "array_agg",
+    "json_agg",
+];
+
 #[derive(Debug, Clone)]
 pub struct SqlCheckParams<'a> {
     pub sql_arg_name: &'a str,
@@ -138,9 +151,9 @@ pub struct SqlCheckParams<'a> {
     pub allowed_entities: Option<&'a BTreeSet<String>>,
     pub allowed_tenants: Option<&'a BTreeSet<String>>,
     pub require_tenant_in_sql: bool,
-    pub earliest_allowed: Option<NaiveDate>,
-    pub latest_allowed: Option<NaiveDate>,
-    pub reference_date: NaiveDate,
+    pub earliest_allowed: Option<Date>,
+    pub latest_allowed: Option<Date>,
+    pub reference_date: Date,
     pub max_records: Option<usize>,
     pub remaining_cumulative_records: Option<usize>,
 }
@@ -1384,6 +1397,13 @@ fn inspect_query(query: &mut Query, params: &SqlCheckParams<'_>, out: &mut SqlCh
                 params,
                 out,
             );
+            reject_unscoped_cross_tenant_cols_in_clause(
+                &ob_expr.expr,
+                "ORDER BY",
+                &qualifiers,
+                params,
+                out,
+            );
         }
     }
     if !query.limit_by.is_empty() {
@@ -2113,6 +2133,7 @@ fn inspect_select(
     if let Some(Distinct::On(exprs)) = &select.distinct {
         for e in exprs {
             check_expr_for_subqueries_and_denied_cols(e, "DISTINCT ON", qualifiers, params, out);
+            reject_unscoped_cross_tenant_cols_in_clause(e, "DISTINCT ON", qualifiers, params, out);
         }
     }
 
@@ -2218,6 +2239,38 @@ fn inspect_select(
                         detail: "unsupported SQL expression in SELECT blocked (fail-closed)".into(),
                     });
                 }
+                if params.allowed_tenants.is_some() && !params.require_tenant_in_sql {
+                    let bare_col = bare_column_ident_lower(expr, qualifiers);
+                    let is_safe_bare_projection = match (item, &bare_col) {
+                        (SelectItem::UnnamedExpr(_), Some(_)) => true,
+                        (SelectItem::ExprWithAlias { alias, .. }, Some(col)) => {
+                            !is_unscoped_cross_tenant_col(col, params)
+                                || normalize_sql_ident(&alias.value) == normalize_sql_ident(col)
+                        }
+                        _ => false,
+                    };
+                    if !is_safe_bare_projection {
+                        let mut seen_cross_tenant = BTreeSet::new();
+                        for col in &cols {
+                            let col_lower = col.to_ascii_lowercase();
+                            if is_unscoped_cross_tenant_col(&col_lower, params)
+                                && seen_cross_tenant.insert(col_lower.clone())
+                            {
+                                out.drift_axes.insert(DriftAxis::Scope);
+                                out.drift_axes.insert(DriftAxis::Data);
+                                out.violations.push(DriftViolation {
+                                    axis: DriftAxis::Scope,
+                                    argument: Some(params.sql_arg_name.to_string()),
+                                    requested: Some(Value::String(item.to_string())),
+                                    code: "sql_unsound_scope_predicate".into(),
+                                    detail: format!(
+                                        "non-bare or renamed reference to constrained scope column '{col_lower}' in SELECT is forbidden when allowed_tenants is active with require_tenant_in_sql = false"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
                 for col in cols {
                     let col_lower = col.to_ascii_lowercase();
                     if field_in_set_ci(params.denied_fields, &col_lower) {
@@ -2264,6 +2317,7 @@ fn inspect_select(
         GroupByExpr::Expressions(exprs, _) => {
             for e in exprs {
                 check_expr_for_subqueries_and_denied_cols(e, "GROUP BY", qualifiers, params, out);
+                reject_unscoped_cross_tenant_cols_in_clause(e, "GROUP BY", qualifiers, params, out);
             }
         }
     }
@@ -2281,14 +2335,28 @@ fn inspect_select(
     }
     for e in &select.cluster_by {
         check_expr_for_subqueries_and_denied_cols(e, "CLUSTER BY", qualifiers, params, out);
+        reject_unscoped_cross_tenant_cols_in_clause(e, "CLUSTER BY", qualifiers, params, out);
     }
     for e in &select.distribute_by {
         check_expr_for_subqueries_and_denied_cols(e, "DISTRIBUTE BY", qualifiers, params, out);
+        reject_unscoped_cross_tenant_cols_in_clause(e, "DISTRIBUTE BY", qualifiers, params, out);
     }
     for e in &select.sort_by {
         check_expr_for_subqueries_and_denied_cols(e, "SORT BY", qualifiers, params, out);
+        reject_unscoped_cross_tenant_cols_in_clause(e, "SORT BY", qualifiers, params, out);
     }
     for nw in &select.named_window {
+        if params.allowed_tenants.is_some() && !params.require_tenant_in_sql {
+            out.drift_axes.insert(DriftAxis::Scope);
+            out.drift_axes.insert(DriftAxis::Data);
+            out.violations.push(DriftViolation {
+                axis: DriftAxis::Scope,
+                argument: Some(params.sql_arg_name.to_string()),
+                requested: Some(Value::String(nw.0.to_string())),
+                code: "sql_cross_tenant_window_blocked".into(),
+                detail: "SQL WINDOW definitions are forbidden when allowed_tenants is active with require_tenant_in_sql = false".into(),
+            });
+        }
         if let NamedWindowExpr::WindowSpec(spec) = &nw.1 {
             check_window_spec(spec, "WINDOW", qualifiers, params, out);
         }
@@ -2303,7 +2371,7 @@ fn inspect_select(
     let mut all_referenced_entities: BTreeSet<String> = BTreeSet::new();
     let mut proven_tenants_by_col: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut all_referenced_tenants: BTreeSet<String> = BTreeSet::new();
-    let mut date_bounds_by_col: BTreeMap<String, (Option<NaiveDate>, Option<NaiveDate>)> =
+    let mut date_bounds_by_col: BTreeMap<String, (Option<Date>, Option<Date>)> =
         BTreeMap::new();
     let mut has_unsound_where = false;
 
@@ -2681,9 +2749,11 @@ fn check_window_spec(
 ) {
     for e in &spec.partition_by {
         check_expr_for_subqueries_and_denied_cols(e, clause, qualifiers, params, out);
+        reject_unscoped_cross_tenant_cols_in_clause(e, clause, qualifiers, params, out);
     }
     for ob in &spec.order_by {
         check_expr_for_subqueries_and_denied_cols(&ob.expr, clause, qualifiers, params, out);
+        reject_unscoped_cross_tenant_cols_in_clause(&ob.expr, clause, qualifiers, params, out);
     }
     if let Some(frame) = &spec.window_frame {
         for bound in [Some(&frame.start_bound), frame.end_bound.as_ref()]
@@ -2694,9 +2764,97 @@ fn check_window_spec(
                 WindowFrameBound::CurrentRow => {}
                 WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)) => {
                     check_expr_for_subqueries_and_denied_cols(e, clause, qualifiers, params, out);
+                    reject_unscoped_cross_tenant_cols_in_clause(e, clause, qualifiers, params, out);
                 }
                 WindowFrameBound::Preceding(None) | WindowFrameBound::Following(None) => {}
             }
+        }
+    }
+}
+
+/// Strict explicit allowlist for SQL literal AST values (`SqlValue`).
+/// Permits ONLY plain numbers (`long == false`), plain single-quoted strings (without backslashes
+/// under `Generic` dialect), booleans, and `NULL`. All other literal variants (raw/byte/national/
+/// hex/triple-quoted/dollar-quoted/escaped/unicode/double-quoted strings, placeholders, long-suffix
+/// numbers) are rejected fail-closed.
+fn check_safe_sql_value(
+    val: &SqlValue,
+    clause: &str,
+    params: &SqlCheckParams<'_>,
+    out: &mut SqlCheckOutput,
+) {
+    match val {
+        SqlValue::Number(_, false) | SqlValue::Boolean(_) | SqlValue::Null => {}
+        SqlValue::SingleQuotedString(s) => {
+            if params.sql_dialect == SqlDialect::Generic && s.contains('\\') {
+                out.drift_axes.insert(DriftAxis::Data);
+                out.drift_axes.insert(DriftAxis::Scope);
+                out.violations.push(DriftViolation {
+                    axis: DriftAxis::Data,
+                    argument: Some(params.sql_arg_name.to_string()),
+                    requested: Some(Value::String(val.to_string())),
+                    code: "sql_escape_string_blocked".into(),
+                    detail: format!(
+                        "backslash in SQL string literal in {clause} is forbidden under Generic dialect (prevents MySQL/MariaDB quote-parity smuggling)"
+                    ),
+                });
+            }
+        }
+        SqlValue::DollarQuotedString(_) => {
+            out.drift_axes.insert(DriftAxis::Data);
+            out.drift_axes.insert(DriftAxis::Scope);
+            out.violations.push(DriftViolation {
+                axis: DriftAxis::Data,
+                argument: Some(params.sql_arg_name.to_string()),
+                requested: Some(Value::String(val.to_string())),
+                code: "sql_dollar_quote_blocked".into(),
+                detail: format!("dollar-quoted SQL literal in {clause} is forbidden"),
+            });
+        }
+        SqlValue::EscapedStringLiteral(_) => {
+            out.drift_axes.insert(DriftAxis::Data);
+            out.violations.push(DriftViolation {
+                axis: DriftAxis::Data,
+                argument: Some(params.sql_arg_name.to_string()),
+                requested: Some(Value::String(val.to_string())),
+                code: "sql_escape_string_blocked".into(),
+                detail: format!("PostgreSQL escape string literal in {clause} is forbidden"),
+            });
+        }
+        SqlValue::UnicodeStringLiteral(_) => {
+            out.drift_axes.insert(DriftAxis::Data);
+            out.violations.push(DriftViolation {
+                axis: DriftAxis::Data,
+                argument: Some(params.sql_arg_name.to_string()),
+                requested: Some(Value::String(val.to_string())),
+                code: "sql_unicode_escape_blocked".into(),
+                detail: format!("PostgreSQL Unicode string literal in {clause} is forbidden"),
+            });
+        }
+        SqlValue::DoubleQuotedString(_) => {
+            out.drift_axes.insert(DriftAxis::Data);
+            out.violations.push(DriftViolation {
+                axis: DriftAxis::Data,
+                argument: Some(params.sql_arg_name.to_string()),
+                requested: Some(Value::String(val.to_string())),
+                code: "sql_double_quoted_string_blocked".into(),
+                detail: format!(
+                    "double-quoted string literal in {clause} is forbidden (prevents ANSI_QUOTES column-reference smuggling)"
+                ),
+            });
+        }
+        other => {
+            out.drift_axes.insert(DriftAxis::Data);
+            out.violations.push(DriftViolation {
+                axis: DriftAxis::Data,
+                argument: Some(params.sql_arg_name.to_string()),
+                requested: Some(Value::String(other.to_string())),
+                code: "sql_unsupported_expr_blocked".into(),
+                detail: format!(
+                    "unsupported SQL literal '{}' in {clause} blocked (fail-closed)",
+                    other
+                ),
+            });
         }
     }
 }
@@ -2821,16 +2979,11 @@ fn check_function_args(
                         );
                     }
                     FunctionArgumentClause::Separator(val) => {
+                        let violations_before = out.violations.len();
+                        check_safe_sql_value(val, clause, params, out);
                         let raw = val.to_string();
-                        if matches!(
-                            val,
-                            SqlValue::DollarQuotedString(_)
-                                | SqlValue::EscapedStringLiteral(_)
-                                | SqlValue::UnicodeStringLiteral(_)
-                                | SqlValue::DoubleQuotedString(_)
-                        ) || (params.sql_dialect == SqlDialect::Generic
-                            && matches!(val, SqlValue::SingleQuotedString(s) if s.contains('\\')))
-                            || contains_any_disallowed_lexical_sequence(&raw, params.sql_dialect)
+                        if out.violations.len() == violations_before
+                            && contains_any_disallowed_lexical_sequence(&raw, params.sql_dialect)
                         {
                             out.drift_axes.insert(DriftAxis::Data);
                             out.violations.push(DriftViolation {
@@ -2883,64 +3036,9 @@ fn check_expr_for_subqueries_and_denied_cols(
                 detail: format!("nested subquery / quantified comparison in {clause} is forbidden"),
             });
         }
-        // Safe leaf literals (defense-in-depth: block dialect escape/dollar/unicode string AST variants too)
-        Expr::Value(SqlValue::DollarQuotedString(_)) => {
-            out.drift_axes.insert(DriftAxis::Data);
-            out.drift_axes.insert(DriftAxis::Scope);
-            out.violations.push(DriftViolation {
-                axis: DriftAxis::Data,
-                argument: Some(params.sql_arg_name.to_string()),
-                requested: Some(Value::String(expr.to_string())),
-                code: "sql_dollar_quote_blocked".into(),
-                detail: format!("dollar-quoted SQL literal in {clause} is forbidden"),
-            });
-        }
-        Expr::Value(SqlValue::EscapedStringLiteral(_)) => {
-            out.drift_axes.insert(DriftAxis::Data);
-            out.violations.push(DriftViolation {
-                axis: DriftAxis::Data,
-                argument: Some(params.sql_arg_name.to_string()),
-                requested: Some(Value::String(expr.to_string())),
-                code: "sql_escape_string_blocked".into(),
-                detail: format!("PostgreSQL escape string literal in {clause} is forbidden"),
-            });
-        }
-        Expr::Value(SqlValue::UnicodeStringLiteral(_)) => {
-            out.drift_axes.insert(DriftAxis::Data);
-            out.violations.push(DriftViolation {
-                axis: DriftAxis::Data,
-                argument: Some(params.sql_arg_name.to_string()),
-                requested: Some(Value::String(expr.to_string())),
-                code: "sql_unicode_escape_blocked".into(),
-                detail: format!("PostgreSQL Unicode string literal in {clause} is forbidden"),
-            });
-        }
-        Expr::Value(SqlValue::DoubleQuotedString(_)) => {
-            out.drift_axes.insert(DriftAxis::Data);
-            out.violations.push(DriftViolation {
-                axis: DriftAxis::Data,
-                argument: Some(params.sql_arg_name.to_string()),
-                requested: Some(Value::String(expr.to_string())),
-                code: "sql_double_quoted_string_blocked".into(),
-                detail: format!(
-                    "double-quoted string literal in {clause} is forbidden (prevents ANSI_QUOTES column-reference smuggling)"
-                ),
-            });
-        }
-        Expr::Value(SqlValue::SingleQuotedString(s))
-            if params.sql_dialect == SqlDialect::Generic && s.contains('\\') =>
-        {
-            out.drift_axes.insert(DriftAxis::Data);
-            out.drift_axes.insert(DriftAxis::Scope);
-            out.violations.push(DriftViolation {
-                axis: DriftAxis::Data,
-                argument: Some(params.sql_arg_name.to_string()),
-                requested: Some(Value::String(expr.to_string())),
-                code: "sql_escape_string_blocked".into(),
-                detail: format!(
-                    "backslash in SQL string literal in {clause} is forbidden under Generic dialect (prevents MySQL/MariaDB quote-parity smuggling)"
-                ),
-            });
+        // Safe leaf literals: strict explicit allowlist via `check_safe_sql_value`
+        Expr::Value(val) => {
+            check_safe_sql_value(val, clause, params, out);
         }
         Expr::TypedString { value, .. }
             if params.sql_dialect == SqlDialect::Generic && value.contains('\\') =>
@@ -2957,7 +3055,7 @@ fn check_expr_for_subqueries_and_denied_cols(
                 ),
             });
         }
-        Expr::Value(_) | Expr::TypedString { .. } => {}
+        Expr::TypedString { .. } => {}
         // Column identifiers (case-insensitive check against whole-row refs + denied_fields + allowed_fields + escape chars)
         Expr::Identifier(id) => {
             let lower = id.value.to_ascii_lowercase();
@@ -3056,16 +3154,57 @@ fn check_expr_for_subqueries_and_denied_cols(
                 });
             }
         }
-        // Safe unary / wrapper expressions
-        Expr::UnaryOp { expr: inner, .. }
-        | Expr::Nested(inner)
+        // Unary operator allowlist: ONLY +, -, NOT (block !, ~, !!, |/, ||/, @, etc.)
+        Expr::UnaryOp { op, expr: inner } => {
+            match op {
+                UnaryOperator::Plus | UnaryOperator::Minus | UnaryOperator::Not => {}
+                other => {
+                    out.drift_axes.insert(DriftAxis::Data);
+                    if matches!(other, UnaryOperator::BangNot) {
+                        out.drift_axes.insert(DriftAxis::Scope);
+                    }
+                    out.violations.push(DriftViolation {
+                        axis: DriftAxis::Data,
+                        argument: Some(params.sql_arg_name.to_string()),
+                        requested: Some(Value::String(other.to_string())),
+                        code: "sql_unsupported_operator_blocked".into(),
+                        detail: format!(
+                            "unsupported SQL unary operator '{other}' in {clause} blocked (fail-closed)"
+                        ),
+                    });
+                }
+            }
+            check_expr_for_subqueries_and_denied_cols(inner, clause, qualifiers, params, out);
+        }
+        // Reject CAST / TRY_CAST / SAFE_CAST with BigQuery-style `FORMAT ...` clause fail-closed
+        Expr::Cast {
+            expr: inner,
+            format,
+            ..
+        } => {
+            if format.is_some() {
+                out.drift_axes.insert(DriftAxis::Data);
+                out.violations.push(DriftViolation {
+                    axis: DriftAxis::Data,
+                    argument: Some(params.sql_arg_name.to_string()),
+                    requested: Some(Value::String(expr.to_string())),
+                    code: "sql_unsupported_expr_blocked".into(),
+                    detail: format!(
+                        "SQL CAST ... FORMAT expression '{}' in {clause} is forbidden (fail-closed)",
+                        expr
+                    ),
+                });
+            }
+            check_expr_for_subqueries_and_denied_cols(inner, clause, qualifiers, params, out);
+        }
+        // Safe wrapper expressions
+        Expr::Nested(inner)
         | Expr::IsNull(inner)
         | Expr::IsNotNull(inner)
         | Expr::IsTrue(inner)
         | Expr::IsFalse(inner)
         | Expr::IsNotTrue(inner)
         | Expr::IsNotFalse(inner)
-        | Expr::Cast { expr: inner, .. }
         | Expr::Collate { expr: inner, .. }
         | Expr::Extract { expr: inner, .. } => {
             check_expr_for_subqueries_and_denied_cols(inner, clause, qualifiers, params, out);
@@ -3154,13 +3293,50 @@ fn check_expr_for_subqueries_and_denied_cols(
         Expr::Like {
             expr: target,
             pattern,
+            escape_char,
+            any,
             ..
         }
         | Expr::ILike {
             expr: target,
             pattern,
+            escape_char,
+            any,
             ..
         } => {
+            if *any {
+                out.drift_axes.insert(DriftAxis::Data);
+                out.violations.push(DriftViolation {
+                    axis: DriftAxis::Data,
+                    argument: Some(params.sql_arg_name.to_string()),
+                    requested: Some(Value::String(expr.to_string())),
+                    code: "sql_unsupported_expr_blocked".into(),
+                    detail: format!(
+                        "SQL LIKE ANY / ILIKE ANY expression in {clause} is forbidden (fail-closed)"
+                    ),
+                });
+            }
+            if let Some(esc) = escape_char {
+                if (params.sql_dialect == SqlDialect::Generic && esc.contains('\\'))
+                    || esc.contains('\'')
+                    || esc.chars().count() != 1
+                    || esc.chars().any(|c| c.is_control())
+                {
+                    out.drift_axes.insert(DriftAxis::Data);
+                    if esc.contains('\\') {
+                        out.drift_axes.insert(DriftAxis::Scope);
+                    }
+                    out.violations.push(DriftViolation {
+                        axis: DriftAxis::Data,
+                        argument: Some(params.sql_arg_name.to_string()),
+                        requested: Some(Value::String(esc.clone())),
+                        code: "sql_unsupported_expr_blocked".into(),
+                        detail: format!(
+                            "disallowed SQL LIKE/ILIKE ESCAPE character '{esc}' in {clause} blocked (fail-closed)"
+                        ),
+                    });
+                }
+            }
             check_expr_for_subqueries_and_denied_cols(target, clause, qualifiers, params, out);
             check_expr_for_subqueries_and_denied_cols(pattern, clause, qualifiers, params, out);
         }
@@ -3313,8 +3489,14 @@ fn check_expr_for_subqueries_and_denied_cols(
                     ),
                 });
             }
+            let base_fn_lower = func
+                .name
+                .0
+                .last()
+                .map(|id| id.value.to_ascii_lowercase())
+                .unwrap_or_default();
             let fn_allowed = func.name.0.len() == 1
-                && SAFE_SQL_FUNCTIONS.contains(&func.name.0[0].value.to_ascii_lowercase().as_str());
+                && SAFE_SQL_FUNCTIONS.contains(&base_fn_lower.as_str());
             if !fn_allowed {
                 out.drift_axes.insert(DriftAxis::Data);
                 out.drift_axes.insert(DriftAxis::Tool);
@@ -3327,6 +3509,45 @@ fn check_expr_for_subqueries_and_denied_cols(
                         "SQL function '{fn_name}' in {clause} is not in the permitted read-only function allowlist"
                     ),
                 });
+            }
+            // A8-H1: When allowed_tenants is active with require_tenant_in_sql = false, rows from
+            // foreign tenants enter the SQL scan and are filtered post-query by the pruner.
+            // Window functions (`OVER (...)`) and `FILTER (WHERE ...)` can fold or copy values
+            // across foreign-tenant rows into an authorized tenant's row before pruning; reject
+            // them unconditionally. When `allowed_entities` is also None (no SQL WHERE scope at
+            // all), reject aggregate functions too so foreign-tenant rows cannot be folded into an
+            // aggregate result. (Aggregates with `allowed_entities.is_some()` remain permitted
+            // because entity-scoped queries rely on `SUM(total)` / `COUNT(...)` in existing suites;
+            // enable `require_tenant_in_sql = true` when entity IDs are not globally unique.)
+            if params.allowed_tenants.is_some() && !params.require_tenant_in_sql {
+                if func.over.is_some() || func.filter.is_some() {
+                    out.drift_axes.insert(DriftAxis::Scope);
+                    out.drift_axes.insert(DriftAxis::Data);
+                    out.violations.push(DriftViolation {
+                        axis: DriftAxis::Scope,
+                        argument: Some(params.sql_arg_name.to_string()),
+                        requested: Some(Value::String(expr.to_string())),
+                        code: "sql_cross_tenant_window_blocked".into(),
+                        detail: format!(
+                            "SQL window function / FILTER clause on '{fn_name}' in {clause} is forbidden when allowed_tenants is active with require_tenant_in_sql = false"
+                        ),
+                    });
+                }
+                if params.allowed_entities.is_none()
+                    && AGGREGATE_SQL_FUNCTIONS.contains(&base_fn_lower.as_str())
+                {
+                    out.drift_axes.insert(DriftAxis::Scope);
+                    out.drift_axes.insert(DriftAxis::Data);
+                    out.violations.push(DriftViolation {
+                        axis: DriftAxis::Scope,
+                        argument: Some(params.sql_arg_name.to_string()),
+                        requested: Some(Value::String(expr.to_string())),
+                        code: "sql_cross_tenant_aggregate_blocked".into(),
+                        detail: format!(
+                            "SQL aggregate function '{fn_name}' in {clause} is forbidden when allowed_tenants is active without require_tenant_in_sql or allowed_entities"
+                        ),
+                    });
+                }
             }
             check_function_args(&fn_name, &func.parameters, clause, qualifiers, params, out);
             check_function_args(&fn_name, &func.args, clause, qualifiers, params, out);
@@ -3478,6 +3699,11 @@ fn collect_identifiers(
             let r = collect_identifiers(right, qualifiers, out);
             l && r
         }
+        Expr::Cast {
+            expr: inner,
+            format,
+            ..
+        } => collect_identifiers(inner, qualifiers, out) && format.is_none(),
         Expr::UnaryOp { expr: inner, .. }
         | Expr::Nested(inner)
         | Expr::IsNull(inner)
@@ -3486,7 +3712,6 @@ fn collect_identifiers(
         | Expr::IsFalse(inner)
         | Expr::IsNotTrue(inner)
         | Expr::IsNotFalse(inner)
-        | Expr::Cast { expr: inner, .. }
         | Expr::Collate { expr: inner, .. }
         | Expr::Extract { expr: inner, .. } => collect_identifiers(inner, qualifiers, out),
         Expr::CompositeAccess { expr: inner, .. } => {
@@ -3710,6 +3935,54 @@ fn normalize_sql_ident(col: &str) -> String {
     col.to_ascii_lowercase().replace(['_', '-'], "")
 }
 
+fn is_unscoped_cross_tenant_col(col_lower: &str, params: &SqlCheckParams<'_>) -> bool {
+    if !(params.allowed_tenants.is_some() && !params.require_tenant_in_sql) {
+        return false;
+    }
+    let norm = normalize_sql_ident(col_lower);
+    let is_tenant = TENANT_COLS.contains(&col_lower)
+        || TENANT_COLS.iter().any(|c| normalize_sql_ident(c) == norm);
+    if is_tenant {
+        return true;
+    }
+    if params.allowed_entities.is_none() {
+        return ENTITY_COLS.contains(&col_lower)
+            || ENTITY_COLS.iter().any(|c| normalize_sql_ident(c) == norm);
+    }
+    false
+}
+
+fn reject_unscoped_cross_tenant_cols_in_clause(
+    expr: &Expr,
+    clause: &str,
+    qualifiers: &TableQualifiers,
+    params: &SqlCheckParams<'_>,
+    out: &mut SqlCheckOutput,
+) {
+    if !(params.allowed_tenants.is_some() && !params.require_tenant_in_sql) {
+        return;
+    }
+    let mut ids = Vec::new();
+    let _ = collect_identifiers(expr, qualifiers, &mut ids);
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        let low = id.to_ascii_lowercase();
+        if is_unscoped_cross_tenant_col(&low, params) && seen.insert(low.clone()) {
+            out.drift_axes.insert(DriftAxis::Scope);
+            out.drift_axes.insert(DriftAxis::Data);
+            out.violations.push(DriftViolation {
+                axis: DriftAxis::Scope,
+                argument: Some(params.sql_arg_name.to_string()),
+                requested: Some(Value::String(expr.to_string())),
+                code: "sql_unsound_scope_predicate".into(),
+                detail: format!(
+                    "{clause} clause references constrained scope column '{low}' while allowed_tenants is active with require_tenant_in_sql = false"
+                ),
+            });
+        }
+    }
+}
+
 fn reject_constrained_scope_cols_in_clause(
     expr: &Expr,
     clause: &str,
@@ -3844,6 +4117,62 @@ fn flatten_and_conjuncts_mut<'a>(expr: &'a mut Expr, out: &mut Vec<&'a mut Expr>
     }
 }
 
+fn function_args_contain_unsound_logic(args: &FunctionArguments, dialect: SqlDialect) -> bool {
+    match args {
+        FunctionArguments::None => false,
+        FunctionArguments::Subquery(_) => true,
+        FunctionArguments::List(arg_list) => {
+            for arg in &arg_list.args {
+                let arg_expr = match arg {
+                    FunctionArg::Unnamed(ae) | FunctionArg::Named { arg: ae, .. } => ae,
+                    FunctionArg::ExprNamed { name, arg: ae, .. } => {
+                        if contains_unsound_disjunction_or_negation(name, dialect) {
+                            return true;
+                        }
+                        ae
+                    }
+                };
+                if let FunctionArgExpr::Expr(e) = arg_expr {
+                    if contains_unsound_disjunction_or_negation(e, dialect) {
+                        return true;
+                    }
+                }
+            }
+            for clause_item in &arg_list.clauses {
+                match clause_item {
+                    FunctionArgumentClause::OrderBy(obs) => {
+                        if obs
+                            .iter()
+                            .any(|ob| contains_unsound_disjunction_or_negation(&ob.expr, dialect))
+                        {
+                            return true;
+                        }
+                    }
+                    FunctionArgumentClause::Limit(e)
+                    | FunctionArgumentClause::Having(HavingBound(_, e)) => {
+                        if contains_unsound_disjunction_or_negation(e, dialect) {
+                            return true;
+                        }
+                    }
+                    FunctionArgumentClause::OnOverflow(ListAggOnOverflow::Truncate {
+                        filler: Some(e),
+                        ..
+                    }) => {
+                        if contains_unsound_disjunction_or_negation(e, dialect) {
+                            return true;
+                        }
+                    }
+                    FunctionArgumentClause::IgnoreOrRespectNulls(_)
+                    | FunctionArgumentClause::Separator(_)
+                    | FunctionArgumentClause::JsonNullClause(_)
+                    | FunctionArgumentClause::OnOverflow(_) => {}
+                }
+            }
+            false
+        }
+    }
+}
+
 fn contains_unsound_disjunction_or_negation(expr: &Expr, dialect: SqlDialect) -> bool {
     match expr {
         Expr::BinaryOp {
@@ -3855,22 +4184,187 @@ fn contains_unsound_disjunction_or_negation(expr: &Expr, dialect: SqlDialect) ->
             ..
         } if !matches!(dialect, SqlDialect::Postgres | SqlDialect::Sqlite) => true,
         Expr::UnaryOp {
-            op: UnaryOperator::Not,
+            op: UnaryOperator::Not | UnaryOperator::BangNot,
             ..
         } => true,
-        Expr::InList { negated: true, .. } | Expr::Between { negated: true, .. } => true,
+        Expr::UnaryOp { expr: inner, .. } => {
+            contains_unsound_disjunction_or_negation(inner, dialect)
+        }
+        Expr::InList { negated: true, .. }
+        | Expr::Between { negated: true, .. }
+        | Expr::Like { negated: true, .. }
+        | Expr::ILike { negated: true, .. } => true,
+        Expr::InList {
+            expr: target, list, ..
+        } => {
+            contains_unsound_disjunction_or_negation(target, dialect)
+                || list
+                    .iter()
+                    .any(|item| contains_unsound_disjunction_or_negation(item, dialect))
+        }
+        Expr::Between {
+            expr: target,
+            low,
+            high,
+            ..
+        } => {
+            contains_unsound_disjunction_or_negation(target, dialect)
+                || contains_unsound_disjunction_or_negation(low, dialect)
+                || contains_unsound_disjunction_or_negation(high, dialect)
+        }
+        Expr::Like {
+            expr: target,
+            pattern,
+            ..
+        }
+        | Expr::ILike {
+            expr: target,
+            pattern,
+            ..
+        }
+        | Expr::Position {
+            expr: target,
+            r#in: pattern,
+        } => {
+            contains_unsound_disjunction_or_negation(target, dialect)
+                || contains_unsound_disjunction_or_negation(pattern, dialect)
+        }
+        Expr::Tuple(exprs) => exprs
+            .iter()
+            .any(|e| contains_unsound_disjunction_or_negation(e, dialect)),
+        Expr::Array(arr) => arr
+            .elem
+            .iter()
+            .any(|e| contains_unsound_disjunction_or_negation(e, dialect)),
         Expr::BinaryOp { left, right, .. } => {
             contains_unsound_disjunction_or_negation(left, dialect)
                 || contains_unsound_disjunction_or_negation(right, dialect)
         }
         Expr::Nested(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
         | Expr::IsTrue(inner)
         | Expr::IsFalse(inner)
         | Expr::IsNotTrue(inner)
         | Expr::IsNotFalse(inner)
         | Expr::Cast { expr: inner, .. }
-        | Expr::Collate { expr: inner, .. } => {
+        | Expr::Collate { expr: inner, .. }
+        | Expr::Extract { expr: inner, .. } => {
             contains_unsound_disjunction_or_negation(inner, dialect)
+        }
+        Expr::Subscript {
+            expr: target,
+            subscript,
+        } => {
+            contains_unsound_disjunction_or_negation(target, dialect)
+                || match subscript.as_ref() {
+                    Subscript::Index { index } => {
+                        contains_unsound_disjunction_or_negation(index, dialect)
+                    }
+                    Subscript::Slice {
+                        lower_bound,
+                        upper_bound,
+                        stride,
+                    } => {
+                        lower_bound
+                            .as_ref()
+                            .is_some_and(|e| contains_unsound_disjunction_or_negation(e, dialect))
+                            || upper_bound.as_ref().is_some_and(|e| {
+                                contains_unsound_disjunction_or_negation(e, dialect)
+                            })
+                            || stride.as_ref().is_some_and(|e| {
+                                contains_unsound_disjunction_or_negation(e, dialect)
+                            })
+                    }
+                }
+        }
+        Expr::JsonAccess { value, path } => {
+            contains_unsound_disjunction_or_negation(value, dialect)
+                || path.path.iter().any(|elem| {
+                    matches!(elem, JsonPathElem::Bracket { key } if contains_unsound_disjunction_or_negation(key, dialect))
+                })
+        }
+        Expr::MapAccess { column, keys } => {
+            contains_unsound_disjunction_or_negation(column, dialect)
+                || keys
+                    .iter()
+                    .any(|k| contains_unsound_disjunction_or_negation(&k.key, dialect))
+        }
+        Expr::Substring {
+            expr: target,
+            substring_from,
+            substring_for,
+            ..
+        } => {
+            contains_unsound_disjunction_or_negation(target, dialect)
+                || substring_from
+                    .as_deref()
+                    .is_some_and(|e| contains_unsound_disjunction_or_negation(e, dialect))
+                || substring_for
+                    .as_deref()
+                    .is_some_and(|e| contains_unsound_disjunction_or_negation(e, dialect))
+        }
+        Expr::Trim {
+            expr: target,
+            trim_what,
+            trim_characters,
+            ..
+        } => {
+            contains_unsound_disjunction_or_negation(target, dialect)
+                || trim_what
+                    .as_deref()
+                    .is_some_and(|e| contains_unsound_disjunction_or_negation(e, dialect))
+                || trim_characters.as_deref().is_some_and(|chars| {
+                    chars
+                        .iter()
+                        .any(|c| contains_unsound_disjunction_or_negation(c, dialect))
+                })
+        }
+        Expr::Overlay {
+            expr: target,
+            overlay_what,
+            overlay_from,
+            overlay_for,
+        } => {
+            contains_unsound_disjunction_or_negation(target, dialect)
+                || contains_unsound_disjunction_or_negation(overlay_what, dialect)
+                || contains_unsound_disjunction_or_negation(overlay_from, dialect)
+                || overlay_for
+                    .as_deref()
+                    .is_some_and(|e| contains_unsound_disjunction_or_negation(e, dialect))
+        }
+        Expr::Convert {
+            expr: target,
+            styles,
+            ..
+        } => {
+            contains_unsound_disjunction_or_negation(target, dialect)
+                || styles
+                    .iter()
+                    .any(|s| contains_unsound_disjunction_or_negation(s, dialect))
+        }
+        Expr::Interval(iv) => contains_unsound_disjunction_or_negation(&iv.value, dialect),
+        Expr::Function(func) => {
+            function_args_contain_unsound_logic(&func.parameters, dialect)
+                || function_args_contain_unsound_logic(&func.args, dialect)
+                || func
+                    .filter
+                    .as_deref()
+                    .is_some_and(|f| contains_unsound_disjunction_or_negation(f, dialect))
+                || func
+                    .within_group
+                    .iter()
+                    .any(|ob| contains_unsound_disjunction_or_negation(&ob.expr, dialect))
+                || matches!(&func.over, Some(WindowType::WindowSpec(spec)) if
+                    spec.partition_by.iter().any(|e| contains_unsound_disjunction_or_negation(e, dialect))
+                    || spec.order_by.iter().any(|ob| contains_unsound_disjunction_or_negation(&ob.expr, dialect))
+                    || spec.window_frame.as_ref().is_some_and(|frame| {
+                        [Some(&frame.start_bound), frame.end_bound.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|b| matches!(b, WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)) if contains_unsound_disjunction_or_negation(e, dialect)))
+                    })
+                )
         }
         Expr::Case {
             operand,
@@ -4076,10 +4570,8 @@ fn extract_scope_conjunct(
     }
 }
 
-fn plain_date_literal_expr(d: NaiveDate) -> Expr {
-    Expr::Value(SqlValue::SingleQuotedString(
-        d.format("%Y-%m-%d").to_string(),
-    ))
+fn plain_date_literal_expr(d: Date) -> Expr {
+    Expr::Value(SqlValue::SingleQuotedString(d.to_string()))
 }
 
 fn push_invalid_date_bound(bad_expr: &Expr, params: &SqlCheckParams<'_>, out: &mut SqlCheckOutput) {
@@ -4097,17 +4589,17 @@ fn extract_and_rewrite_date_conjunct(
     conj: &mut Expr,
     qualifiers: &TableQualifiers,
     params: &SqlCheckParams<'_>,
-    date_bounds_by_col: &mut BTreeMap<String, (Option<NaiveDate>, Option<NaiveDate>)>,
+    date_bounds_by_col: &mut BTreeMap<String, (Option<Date>, Option<Date>)>,
     out: &mut SqlCheckOutput,
 ) {
     let reference_date = params.reference_date;
-    let tighten_min = |cur: &mut Option<NaiveDate>, d: NaiveDate| {
+    let tighten_min = |cur: &mut Option<Date>, d: Date| {
         *cur = Some(match *cur {
             Some(old) => old.max(d),
             None => d,
         });
     };
-    let tighten_max = |cur: &mut Option<NaiveDate>, d: NaiveDate| {
+    let tighten_max = |cur: &mut Option<Date>, d: Date| {
         *cur = Some(match *cur {
             Some(old) => old.min(d),
             None => d,
@@ -4260,8 +4752,8 @@ fn extract_and_rewrite_date_conjunct(
             if let Some(col) = bare_column_ident_lower(expr, qualifiers)
                 .filter(|col| is_authoritative_date_col(col, params))
             {
-                let mut list_min: Option<NaiveDate> = None;
-                let mut list_max: Option<NaiveDate> = None;
+                let mut list_min: Option<Date> = None;
+                let mut list_max: Option<Date> = None;
                 let mut all_valid = true;
                 for item in list.iter_mut() {
                     match eval_date_expr(item, reference_date) {
@@ -4299,7 +4791,7 @@ fn extract_and_rewrite_date_conjunct(
 /// `'2026-10-25t23:00:00-12:00'`, `'2026-10-26T00:00:00Z'`), `NOW()`, `CURRENT_TIMESTAMP`,
 /// malformed dates (`'2026-11-15 BC'`), unit-less intervals (`INTERVAL '9990'`), bare integer
 /// arithmetic, or out-of-range intervals.
-fn eval_date_expr(expr: &Expr, reference_date: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+fn eval_date_expr(expr: &Expr, reference_date: Date) -> Option<(Date, Date)> {
     const SECS_PER_DAY: i128 = 86_400;
     const MAX_ABS_DAYS: i128 = 365_000;
 
@@ -4308,6 +4800,7 @@ fn eval_date_expr(expr: &Expr, reference_date: NaiveDate) -> Option<(NaiveDate, 
         Expr::Cast {
             expr: inner,
             data_type: DataType::Date,
+            format: None,
             ..
         } => eval_date_expr(inner, reference_date),
         Expr::TypedString {
@@ -4355,8 +4848,12 @@ fn eval_date_expr(expr: &Expr, reference_date: NaiveDate) -> Option<(NaiveDate, 
             if lo_days.checked_abs()? > MAX_ABS_DAYS || hi_days.checked_abs()? > MAX_ABS_DAYS {
                 return None;
             }
-            let min_d = base_lo.checked_add_signed(Duration::try_days(lo_days as i64)?)?;
-            let max_d = base_hi.checked_add_signed(Duration::try_days(hi_days as i64)?)?;
+            let min_d = base_lo
+                .checked_add(Span::new().try_days(lo_days as i64).ok()?)
+                .ok()?;
+            let max_d = base_hi
+                .checked_add(Span::new().try_days(hi_days as i64).ok()?)
+                .ok()?;
             Some((min_d, max_d))
         }
         _ => None,
@@ -4461,7 +4958,7 @@ fn parse_interval_seconds_bounds(raw: &str, explicit_unit: Option<&str>) -> Opti
 fn eval_nonneg_int(expr: &Expr) -> Option<usize> {
     match expr {
         Expr::Nested(inner) => eval_nonneg_int(inner),
-        Expr::Value(SqlValue::Number(s, _)) => s.parse::<usize>().ok(),
+        Expr::Value(SqlValue::Number(s, false)) => s.parse::<usize>().ok(),
         _ => None,
     }
 }
@@ -4685,7 +5182,7 @@ mod tests {
             require_tenant_in_sql: false,
             earliest_allowed: None,
             latest_allowed: None,
-            reference_date: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            reference_date: Date::new(2026, 11, 25).unwrap(),
             max_records: Some(25),
             remaining_cumulative_records: Some(25),
         }
@@ -4765,7 +5262,7 @@ mod tests {
     fn c1_m7_binary_operator_allowlist_and_mysql_xor_concat_blocked() {
         let denied = BTreeSet::new();
         let entities = BTreeSet::from(["acct_acme".to_string()]);
-        let earliest = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        let earliest = Date::new(2026, 10, 26).unwrap();
 
         let make_params = |dialect| {
             let mut p = test_sql_params(dialect, &denied);
@@ -4838,7 +5335,7 @@ mod tests {
     fn c2_single_table_qualifiers_stripped_and_composite_access_blocked() {
         let denied = BTreeSet::from(["ssn_owner".to_string()]);
         let entities = BTreeSet::from(["acct_acme".to_string()]);
-        let earliest = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        let earliest = Date::new(2026, 10, 26).unwrap();
         let mut p = test_sql_params(SqlDialect::Postgres, &denied);
         p.allowed_entities = Some(&entities);
         p.earliest_allowed = Some(earliest);
@@ -4940,8 +5437,8 @@ mod tests {
         let denied = BTreeSet::new();
         let mut p = test_sql_params(SqlDialect::Postgres, &denied);
         p.date_column = None;
-        p.earliest_allowed = Some(NaiveDate::from_ymd_opt(2026, 10, 26).unwrap());
-        p.latest_allowed = Some(NaiveDate::from_ymd_opt(2026, 11, 24).unwrap());
+        p.earliest_allowed = Some(Date::new(2026, 10, 26).unwrap());
+        p.latest_allowed = Some(Date::new(2026, 11, 24).unwrap());
 
         // Violating bound on invoice_date alongside valid bound on updated_at MUST be rejected
         let out_mixed = evaluate_sql_ast(
@@ -5074,7 +5571,7 @@ mod tests {
         p_no_date.date_column = None;
         p_no_date.allowed_fields = Some(&af_no_date);
         p_no_date.allowed_entities = Some(&entities);
-        p_no_date.earliest_allowed = Some(NaiveDate::from_ymd_opt(2026, 10, 26).unwrap());
+        p_no_date.earliest_allowed = Some(Date::new(2026, 10, 26).unwrap());
         let synth_nd = synthesize_default_compliant_sql(&p_no_date);
         let re_eval = evaluate_sql_ast(&synth_nd, &p_no_date);
         assert!(
@@ -5214,6 +5711,335 @@ mod tests {
                 out.violations
             );
             assert!(out.drift_axes.contains(&DriftAxis::Data));
+        }
+    }
+
+    #[test]
+    fn a8_h1_cross_tenant_window_filter_nonbare_and_unscoped_aggregates_blocked() {
+        let denied = BTreeSet::from(["ssn_owner".to_string()]);
+        let tenants = BTreeSet::from(["tenant_acme".to_string()]);
+        let entities = BTreeSet::from(["acct_acme".to_string()]);
+        let earliest = Date::new(2026, 10, 26).unwrap();
+
+        // Case 1: allowed_tenants = Some, require_tenant_in_sql = false, allowed_entities = Some
+        let mut p_with_ent = test_sql_params(SqlDialect::Postgres, &denied);
+        p_with_ent.allowed_tenants = Some(&tenants);
+        p_with_ent.allowed_entities = Some(&entities);
+        p_with_ent.require_tenant_in_sql = false;
+        p_with_ent.earliest_allowed = Some(earliest);
+
+        for window_or_filter_sql in [
+            "SELECT MAX(CASE WHEN tenant_id = 'tenant_evil' THEN status END) OVER () AS status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT SUM(total) OVER () AS total FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT COUNT(*) FILTER (WHERE tenant_id = 'tenant_evil') FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT tenant_id, invoice_date, total FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' WINDOW w AS (PARTITION BY status) LIMIT 5",
+        ] {
+            let out = evaluate_sql_ast(window_or_filter_sql, &p_with_ent);
+            assert!(
+                out.violations
+                    .iter()
+                    .any(|v| v.code == "sql_cross_tenant_window_blocked"),
+                "must block window/FILTER under require_tenant_in_sql=false: {window_or_filter_sql} -> {:?}",
+                out.violations
+            );
+            assert!(out.drift_axes.contains(&DriftAxis::Scope));
+        }
+
+        // Non-bare tenant_id / tenantid references in SELECT, ORDER BY, GROUP BY, DISTINCT ON blocked
+        for scope_leak_sql in [
+            "SELECT CASE WHEN tenant_id = 'tenant_evil' THEN status END FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT LOWER(tenantid) FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT CAST(tenant_id AS TEXT) FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT tenant_id || status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT tenant_id AS status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' ORDER BY tenant_id LIMIT 5",
+            "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' GROUP BY tenant_id, status LIMIT 5",
+            "SELECT DISTINCT ON (tenant_id) status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+        ] {
+            let out = evaluate_sql_ast(scope_leak_sql, &p_with_ent);
+            assert!(
+                out.violations
+                    .iter()
+                    .any(|v| v.code == "sql_unsound_scope_predicate"),
+                "must block cross-tenant scope col usage: {scope_leak_sql} -> {:?}",
+                out.violations
+            );
+            assert!(out.drift_axes.contains(&DriftAxis::Scope));
+        }
+
+        // Entity-scoped aggregate and bare tenant_id projections still pass
+        for ok_sql in [
+            "SELECT tenant_id, invoice_date, total FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT tenant_id AS tenant_id, invoice_date, total FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT SUM(total) AS total FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
+        ] {
+            let out = evaluate_sql_ast(ok_sql, &p_with_ent);
+            assert!(
+                out.violations.is_empty(),
+                "compliant query must pass: {ok_sql} -> {:?}",
+                out.violations
+            );
+        }
+
+        // Case 2: allowed_tenants = Some, require_tenant_in_sql = false, allowed_entities = None
+        let mut p_unscoped = test_sql_params(SqlDialect::Postgres, &denied);
+        p_unscoped.allowed_tenants = Some(&tenants);
+        p_unscoped.allowed_entities = None;
+        p_unscoped.require_tenant_in_sql = false;
+        p_unscoped.earliest_allowed = Some(earliest);
+
+        for agg_sql in [
+            "SELECT SUM(total) AS total FROM invoices WHERE invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT COUNT(*) FROM invoices WHERE invoice_date >= '2026-10-26' LIMIT 5",
+            "SELECT AVG(total), MIN(total), MAX(total) FROM invoices WHERE invoice_date >= '2026-10-26' LIMIT 5",
+        ] {
+            let out = evaluate_sql_ast(agg_sql, &p_unscoped);
+            assert!(
+                out.violations
+                    .iter()
+                    .any(|v| v.code == "sql_cross_tenant_aggregate_blocked"),
+                "unscoped aggregate must be blocked: {agg_sql} -> {:?}",
+                out.violations
+            );
+            assert!(out.drift_axes.contains(&DriftAxis::Scope));
+        }
+
+        // Non-bare entity column also blocked when allowed_entities = None under unscoped tenant SQL
+        let ent_expr_out = evaluate_sql_ast(
+            "SELECT CASE WHEN account_id = 'acct_evil' THEN status END FROM invoices WHERE invoice_date >= '2026-10-26' LIMIT 5",
+            &p_unscoped,
+        );
+        assert!(
+            ent_expr_out
+                .violations
+                .iter()
+                .any(|v| v.code == "sql_unsound_scope_predicate"),
+            "non-bare entity col under unscoped tenant SQL must be blocked: {:?}",
+            ent_expr_out.violations
+        );
+
+        // Compliant bare projection without aggregates/windows passes cleanly
+        let ok_bare = evaluate_sql_ast(
+            "SELECT tenant_id, invoice_date, total FROM invoices WHERE invoice_date >= '2026-10-26' LIMIT 5",
+            &p_unscoped,
+        );
+        assert!(
+            ok_bare.violations.is_empty(),
+            "compliant bare SELECT tenant_id, invoice_date, total must pass: {:?}",
+            ok_bare.violations
+        );
+        let ok_bare_alias = evaluate_sql_ast(
+            "SELECT tenant_id AS tenant_id, account_id, invoice_date, total FROM invoices WHERE invoice_date >= '2026-10-26' LIMIT 5",
+            &p_unscoped,
+        );
+        assert!(
+            ok_bare_alias.violations.is_empty(),
+            "compliant bare SELECT tenant_id AS tenant_id must pass: {:?}",
+            ok_bare_alias.violations
+        );
+    }
+
+    #[test]
+    fn a8_h2_literal_allowlist_cast_format_like_escape_unary_op_and_negation_hardening() {
+        let denied = BTreeSet::from(["ssn_owner".to_string()]);
+        let entities = BTreeSet::from(["acct_acme".to_string()]);
+        let mut p_gen = test_sql_params(SqlDialect::Generic, &denied);
+        p_gen.allowed_entities = Some(&entities);
+        let mut p_pg = test_sql_params(SqlDialect::Postgres, &denied);
+        p_pg.allowed_entities = Some(&entities);
+        let mut p_mysql = test_sql_params(SqlDialect::Mysql, &denied);
+        p_mysql.allowed_entities = Some(&entities);
+
+        // 1. Disallowed SQL literal variants (raw, byte, national, hex, placeholder, long number)
+        for (dialect_name, p, bad_sql) in [
+            (
+                "Generic R'a\\'",
+                &p_gen,
+                "SELECT R'a\\' FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+            (
+                "Generic B'a\\'",
+                &p_gen,
+                "SELECT B'a\\' FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+            (
+                "Generic B\"ssn\"",
+                &p_gen,
+                "SELECT B\"ssn\" FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+            (
+                "Generic N'foo'",
+                &p_gen,
+                "SELECT N'foo' FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+            (
+                "Generic X'deadbeef'",
+                &p_gen,
+                "SELECT X'deadbeef' FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+            (
+                "Postgres $1",
+                &p_pg,
+                "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status = $1 LIMIT 5",
+            ),
+            (
+                "Generic $1",
+                &p_gen,
+                "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status = $1 LIMIT 5",
+            ),
+        ] {
+            let out = evaluate_sql_ast(bad_sql, p);
+            assert!(
+                out.violations
+                    .iter()
+                    .any(|v| v.code == "sql_unsupported_expr_blocked"),
+                "{dialect_name} must hit AST sql_unsupported_expr_blocked: {:?}",
+                out.violations
+            );
+        }
+
+        // 2. CAST ... FORMAT blocked (both backslash string and double-quoted format)
+        for bad_cast in [
+            "SELECT CAST(status AS TEXT FORMAT 'a\\') FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            "SELECT CAST(status AS TEXT FORMAT \"ssn\") FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            "SELECT CAST(status AS TEXT FORMAT 'YYYY-MM-DD') FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+        ] {
+            let out = evaluate_sql_ast(bad_cast, &p_gen);
+            assert!(
+                out.violations
+                    .iter()
+                    .any(|v| v.code == "sql_unsupported_expr_blocked"),
+                "CAST FORMAT must hit AST sql_unsupported_expr_blocked for {bad_cast}: {:?}",
+                out.violations
+            );
+        }
+
+        // 3. LIKE / ILIKE ESCAPE '\' under Generic and malformed escapes blocked; clean ESCAPE '!' allowed
+        for bad_escape in [
+            "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status LIKE 'paid%' ESCAPE '\\' LIMIT 5",
+            "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status ILIKE 'paid%' ESCAPE '\\' LIMIT 5",
+            "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status LIKE 'paid%' ESCAPE 'ab' LIMIT 5",
+            "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status LIKE 'paid%' ESCAPE '''' LIMIT 5",
+        ] {
+            let out = evaluate_sql_ast(bad_escape, &p_gen);
+            assert!(
+                out.violations
+                    .iter()
+                    .any(|v| v.code == "sql_unsupported_expr_blocked"),
+                "must block disallowed ESCAPE: {bad_escape} -> {:?}",
+                out.violations
+            );
+        }
+        let ok_escape = evaluate_sql_ast(
+            "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status LIKE 'paid%' ESCAPE '!' LIMIT 5",
+            &p_gen,
+        );
+        assert!(
+            ok_escape.violations.is_empty(),
+            "safe single-char ESCAPE '!' must pass: {:?}",
+            ok_escape.violations
+        );
+
+        // 4. Unary operator allowlist (`!`, `!!`, `~`, `@`, `|/` blocked; `+`, `-` allowed outside unsound WHERE)
+        for (p, bad_unary) in [
+            (
+                &p_pg,
+                "SELECT total! FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+            (
+                &p_pg,
+                "SELECT !!total FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+            (
+                &p_pg,
+                "SELECT ~total FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+            (
+                &p_pg,
+                "SELECT |/total FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+            (
+                &p_pg,
+                "SELECT @total FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+            (
+                &p_pg,
+                "SELECT ||/total FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+            ),
+        ] {
+            let out = evaluate_sql_ast(bad_unary, p);
+            assert!(
+                out.violations
+                    .iter()
+                    .any(|v| v.code == "sql_unsupported_operator_blocked"),
+                "must block disallowed unary operator: {bad_unary} -> {:?}",
+                out.violations
+            );
+        }
+        // Prefix `!` also fails closed at parse time in Postgres/MySQL/Generic, AND direct AST
+        // `UnaryOperator::BangNot` is rejected by both `check_expr_for_subqueries_and_denied_cols`
+        // and `contains_unsound_disjunction_or_negation`.
+        for p in [&p_gen, &p_mysql, &p_pg] {
+            let out = evaluate_sql_ast(
+                "SELECT !status FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
+                p,
+            );
+            assert!(!out.violations.is_empty(), "prefix `!` must fail closed");
+        }
+        let bang_not_expr = Expr::UnaryOp {
+            op: UnaryOperator::BangNot,
+            expr: Box::new(Expr::Identifier(sqlparser::ast::Ident::new("status"))),
+        };
+        assert!(contains_unsound_disjunction_or_negation(
+            &bang_not_expr,
+            SqlDialect::Mysql
+        ));
+        let mut bang_out = SqlCheckOutput::default();
+        check_expr_for_subqueries_and_denied_cols(
+            &bang_not_expr,
+            "WHERE",
+            &TableQualifiers::default(),
+            &p_mysql,
+            &mut bang_out,
+        );
+        assert!(bang_out
+            .violations
+            .iter()
+            .any(|v| v.code == "sql_unsupported_operator_blocked"));
+        assert!(bang_out.drift_axes.contains(&DriftAxis::Scope));
+
+        // 5. Unsound disjunction/negation recursion inside UnaryOp (`+`), Function, NOT LIKE, InList
+        for (p, unsound_where) in [
+            (
+                &p_gen,
+                "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND +(status = 'a' OR status = 'b') LIMIT 5",
+            ),
+            (
+                &p_gen,
+                "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status NOT LIKE 'draft%' LIMIT 5",
+            ),
+            (
+                &p_gen,
+                "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status NOT ILIKE 'draft%' LIMIT 5",
+            ),
+            (
+                &p_gen,
+                "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND COALESCE(status = 'a' OR status = 'b', false) LIMIT 5",
+            ),
+            (
+                &p_gen,
+                "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND (status = 'a' OR status = 'b') IN (true) LIMIT 5",
+            ),
+        ] {
+            let out = evaluate_sql_ast(unsound_where, p);
+            assert!(
+                out.violations
+                    .iter()
+                    .any(|v| v.code == "sql_unsound_disjunction_in_where"),
+                "must block unsound WHERE disjunction/negation: {unsound_where} -> {:?}",
+                out.violations
+            );
+            assert!(out.drift_axes.contains(&DriftAxis::Scope));
         }
     }
 }

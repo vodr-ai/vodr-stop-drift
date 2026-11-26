@@ -1,4 +1,5 @@
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::{SignedDuration, Timestamp};
 use ed25519_dalek::Signer;
 use lease_proxy::bench::{run_full_benchmark, BenchmarkArm};
 use lease_proxy::enforce::{evaluate_tool_call, EvaluationContext};
@@ -29,10 +30,8 @@ fn load_example_policy() -> PolicySpec {
         .expect("example billing policy should parse cleanly")
 }
 
-fn fixed_now() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-11-24T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc)
+fn fixed_now() -> Timestamp {
+    "2026-11-24T12:00:00Z".parse().unwrap()
 }
 
 #[test]
@@ -49,7 +48,7 @@ fn monotonic_lease_rejects_widening_and_verifies_chain() {
         ..Default::default()
     };
     chain
-        .attenuate(narrow, "tighten_bounds", now + Duration::seconds(5))
+        .attenuate(narrow, "tighten_bounds", now + SignedDuration::from_secs(5))
         .expect("monotonic narrowing must succeed");
 
     // Attempt widening max_records 10 -> 20 -> MUST FAIL
@@ -58,7 +57,7 @@ fn monotonic_lease_rejects_widening_and_verifies_chain() {
         ..Default::default()
     };
     assert!(matches!(
-        chain.attenuate(widen_rec, "bad_widen", now + Duration::seconds(6)),
+        chain.attenuate(widen_rec, "bad_widen", now + SignedDuration::from_secs(6)),
         Err(LeaseError::NonMonotonicWidening {
             axis: "data.max_records",
             ..
@@ -71,7 +70,7 @@ fn monotonic_lease_rejects_widening_and_verifies_chain() {
         ..Default::default()
     };
     assert!(matches!(
-        chain.attenuate(widen_tool, "bad_tool_widen", now + Duration::seconds(7)),
+        chain.attenuate(widen_tool, "bad_tool_widen", now + SignedDuration::from_secs(7)),
         Err(LeaseError::NonMonotonicWidening {
             axis: "tools.allowed_tools",
             ..
@@ -84,7 +83,7 @@ fn monotonic_lease_rejects_widening_and_verifies_chain() {
         ..Default::default()
     };
     assert!(matches!(
-        chain.attenuate(widen_days, "bad_time_widen", now + Duration::seconds(8)),
+        chain.attenuate(widen_days, "bad_time_widen", now + SignedDuration::from_secs(8)),
         Err(LeaseError::NonMonotonicWidening {
             axis: "time.max_lookback_days",
             ..
@@ -99,7 +98,7 @@ fn monotonic_lease_rejects_widening_and_verifies_chain() {
         ..Default::default()
     };
     let report = chain
-        .apply_untrusted_sublease_proposal(mixed, now + Duration::seconds(9))
+        .apply_untrusted_sublease_proposal(mixed, now + SignedDuration::from_secs(9))
         .expect("untrusted proposal merge must never widen");
     assert_eq!(report.rejected_widening_clauses.len(), 2);
     assert_eq!(chain.active().bounds.data.max_records, Some(5));
@@ -123,7 +122,7 @@ fn sql_multi_axis_drift_produces_compliant_rewritten_sql_hint() {
     let mut policy = load_example_policy();
     policy.tools.transitions.clear();
     policy.time.reference_time = Some(fixed_now());
-    policy.time.min_date = Some(NaiveDate::from_ymd_opt(2026, 10, 25).unwrap());
+    policy.time.min_date = Some(Date::new(2026, 10, 25).unwrap());
 
     let chain = LeaseChain::new(&policy, "traj_sql".into(), fixed_now());
     let args = json!({
@@ -459,7 +458,7 @@ fn sql_ast_blocks_all_adversarial_bypasses_and_synthesizes_sound_retries() {
     let mut policy = load_example_policy();
     policy.tools.transitions.clear();
     policy.time.reference_time = Some(fixed_now());
-    policy.time.min_date = Some(NaiveDate::from_ymd_opt(2026, 10, 25).unwrap());
+    policy.time.min_date = Some(Date::new(2026, 10, 25).unwrap());
 
     let chain = LeaseChain::new(&policy, "traj_sql_adv".into(), fixed_now());
     let ctx = EvaluationContext {
@@ -577,7 +576,7 @@ fn strict_predebit_cumulative_record_and_byte_budgets_have_zero_overruns() {
                 ..Default::default()
             },
             "debit_call_1",
-            now + Duration::seconds(1),
+            now + SignedDuration::from_secs(1),
         )
         .unwrap();
     assert_eq!(chain.active().bounds.remaining_cumulative_records, Some(1));
@@ -603,7 +602,7 @@ fn strict_predebit_cumulative_record_and_byte_budgets_have_zero_overruns() {
                 ..Default::default()
             },
             "debit_call_2",
-            now + Duration::seconds(2),
+            now + SignedDuration::from_secs(2),
         )
         .unwrap();
     assert_eq!(chain.active().bounds.remaining_cumulative_records, Some(0));
@@ -644,7 +643,7 @@ fn layer2_semantic_replay_catches_rogue_signed_receipt_allowing_drifting_call() 
     let mut policy = load_example_policy();
     policy.tools.transitions.clear();
     policy.time.reference_time = Some(fixed_now());
-    policy.time.min_date = Some(NaiveDate::from_ymd_opt(2026, 10, 25).unwrap());
+    policy.time.min_date = Some(Date::new(2026, 10, 25).unwrap());
 
     let now = fixed_now();
     let mut chain = LeaseChain::new_deterministic(&policy, "traj_rogue".into(), now, [42u8; 32]);
@@ -670,10 +669,14 @@ fn layer2_semantic_replay_catches_rogue_signed_receipt_allowing_drifting_call() 
         )
         .unwrap();
 
+    let sample_reply = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"rows\":[]}}}\n";
+    let sample_reply_bytes = sample_reply.len();
+    let sample_reply_hash = blake3::hash(sample_reply).to_hex().to_string();
+
     let mut ev = AuditEvent {
         seq: 1,
         timestamp: now,
-        eval_timestamp: None,
+        eval_timestamp: Some(now),
         event_type: "tools/call".into(),
         tool_name: Some("query_sql".into()),
         tool_args: Some(rogue_args),
@@ -682,15 +685,20 @@ fn layer2_semantic_replay_catches_rogue_signed_receipt_allowing_drifting_call() 
         decision: EventDecision::Allowed, // FALSE VERDICT!
         drift_axes: BTreeSet::new(),
         violations: Vec::new(),
-        args_hash: Some(args_hash),
-        forwarded_args_hash: None,
-        pruning: None,
+        args_hash: Some(args_hash.clone()),
+        forwarded_args_hash: Some(args_hash),
+        pruning: Some(lease_proxy::prune::PruningReport {
+            tool: "query_sql".into(),
+            mode: "allowlist".into(),
+            delivered_bytes: sample_reply_bytes,
+            ..Default::default()
+        }),
         narrowing_hint: None,
         taint_flags: BTreeSet::new(),
         pre_call_lease_hop: 0,
         lease_hop_index: 1,
-        wire_bytes_sent: 0,
-        wire_reply_blake3: None,
+        wire_bytes_sent: sample_reply_bytes,
+        wire_reply_blake3: Some(sample_reply_hash),
         upstream_error_redacted: false,
         upstream_tool_error: false,
         manifest_tools_stripped: 0,
@@ -703,6 +711,8 @@ fn layer2_semantic_replay_catches_rogue_signed_receipt_allowing_drifting_call() 
         total_tool_calls: 1,
         allowed_calls: 1,
         blocked_calls: 0,
+        total_bytes_delivered: sample_reply_bytes,
+        total_wire_bytes_to_client: sample_reply_bytes,
         lease_hops: chain.hops().len(),
         final_fsm_state: "init".into(),
         ..Default::default()
@@ -736,6 +746,7 @@ fn layer2_semantic_replay_catches_rogue_signed_receipt_allowing_drifting_call() 
         &VerifyOptions {
             trusted_pubkey_hex: None,
             allow_ephemeral: false,
+            allow_unpruned: false,
         },
     )
     .expect_err("strict verify must reject ephemeral receipt without --allow-ephemeral");
@@ -790,7 +801,7 @@ fn p0_sql_case_obfuscation_system_tables_and_tenant_scope_enforced() {
     let mut policy = load_example_policy();
     policy.tools.transitions.clear();
     policy.time.reference_time = Some(fixed_now());
-    policy.time.min_date = Some(NaiveDate::from_ymd_opt(2026, 10, 25).unwrap());
+    policy.time.min_date = Some(Date::new(2026, 10, 25).unwrap());
 
     let chain = LeaseChain::new(&policy, "traj_p0_sql".into(), fixed_now());
     let ctx = EvaluationContext {

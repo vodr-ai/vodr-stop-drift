@@ -1,4 +1,5 @@
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::{Timestamp, ToSpan};
 use ed25519_dalek::{Signer, SigningKey};
 use lease_proxy::enforce::{evaluate_tool_call, EvaluationContext};
 use lease_proxy::lease::{
@@ -35,13 +36,11 @@ fn load_example_policy() -> PolicySpec {
         .expect("billing_minimal.toml should parse")
 }
 
-fn fixed_now() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-11-24T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc)
+fn fixed_now() -> Timestamp {
+    "2026-11-24T12:00:00Z".parse().unwrap()
 }
 
-fn base_ctx(now: DateTime<Utc>) -> EvaluationContext {
+fn base_ctx(now: Timestamp) -> EvaluationContext {
     EvaluationContext {
         current_fsm_state: "init".into(),
         active_taints: BTreeSet::new(),
@@ -54,8 +53,8 @@ fn flat_sql_policy() -> PolicySpec {
     let mut policy = load_example_policy();
     policy.tools.transitions.clear();
     policy.time.reference_time = Some(fixed_now());
-    policy.time.min_date = Some(NaiveDate::from_ymd_opt(2026, 10, 25).unwrap());
-    policy.time.max_date = Some(NaiveDate::from_ymd_opt(2026, 11, 24).unwrap());
+    policy.time.min_date = Some(Date::new(2026, 10, 25).unwrap());
+    policy.time.max_date = Some(Date::new(2026, 11, 24).unwrap());
     policy
 }
 
@@ -360,6 +359,7 @@ fn verified_05_sigterm_flushes_receipt_and_reaps_child() {
         &VerifyOptions {
             trusted_pubkey_hex: Some(vk_hex),
             allow_ephemeral: false,
+            allow_unpruned: false,
         },
     )
     .expect("SIGTERM receipt must verify against pinned pubkey");
@@ -725,7 +725,7 @@ fn verified_13_layer2_replay_catches_rogue_resource_read_and_missing_global_debi
     );
 
     // Case B: Rogue signed receipt allowing get_account WITHOUT decrementing remaining_global_calls
-    let chain_b = LeaseChain::new_deterministic(&policy, "traj_no_debit".into(), now, [12u8; 32]);
+    let mut chain_b = LeaseChain::new_deterministic(&policy, "traj_no_debit".into(), now, [12u8; 32]);
     let args_b: Map<String, Value> = json!({ "account_id": "acct_acme" })
         .as_object()
         .unwrap()
@@ -733,10 +733,23 @@ fn verified_13_layer2_replay_catches_rogue_resource_read_and_missing_global_debi
     let args_b_hash = blake3::hash(&serde_json::to_vec(&args_b).unwrap())
         .to_hex()
         .to_string();
+    let reply_b = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"account_id\":\"acct_acme\"}}}\n";
+    let reply_b_bytes = reply_b.len();
+    let reply_b_hash = blake3::hash(reply_b).to_hex().to_string();
+    chain_b
+        .attenuate(
+            lease_proxy::lease::AttenuationDelta {
+                debit_bytes: reply_b_bytes,
+                ..Default::default()
+            },
+            "byte_debit_only_missing_global_call_debit",
+            now,
+        )
+        .unwrap();
     let mut ev_b = AuditEvent {
         seq: 1,
         timestamp: now,
-        eval_timestamp: None,
+        eval_timestamp: Some(now),
         event_type: "tools/call".into(),
         tool_name: Some("get_account".into()),
         tool_args: Some(args_b),
@@ -747,13 +760,18 @@ fn verified_13_layer2_replay_catches_rogue_resource_read_and_missing_global_debi
         violations: Vec::new(),
         args_hash: Some(args_b_hash.clone()),
         forwarded_args_hash: Some(args_b_hash),
-        pruning: None,
+        pruning: Some(lease_proxy::prune::PruningReport {
+            tool: "get_account".into(),
+            mode: "allowlist".into(),
+            delivered_bytes: reply_b_bytes,
+            ..Default::default()
+        }),
         narrowing_hint: None,
         taint_flags: BTreeSet::new(),
         pre_call_lease_hop: 0,
-        lease_hop_index: 0, // NO call debit hop!
-        wire_bytes_sent: 0,
-        wire_reply_blake3: None,
+        lease_hop_index: 1, // Debits bytes only — NO global call debit!
+        wire_bytes_sent: reply_b_bytes,
+        wire_reply_blake3: Some(reply_b_hash),
         upstream_error_redacted: false,
         upstream_tool_error: false,
         manifest_tools_stripped: 0,
@@ -774,7 +792,9 @@ fn verified_13_layer2_replay_catches_rogue_resource_read_and_missing_global_debi
         summary: ReceiptSummary {
             total_tool_calls: 1,
             allowed_calls: 1,
-            lease_hops: 1,
+            total_bytes_delivered: reply_b_bytes,
+            total_wire_bytes_to_client: reply_b_bytes,
+            lease_hops: chain_b.hops().len(),
             final_fsm_state: "init".into(),
             ..Default::default()
         },
@@ -1302,7 +1322,7 @@ fn finding_p0_07_prune_multiple_content_items_bypass_max_and_cumulative_records(
 fn finding_p0_08_prune_nested_object_scope_and_single_record_time_horizon_bypass() {
     let mut policy = load_example_policy();
     policy.time.reference_time = Some(fixed_now());
-    policy.time.min_date = Some(NaiveDate::from_ymd_opt(2026, 10, 25).unwrap());
+    policy.time.min_date = Some(Date::new(2026, 10, 25).unwrap());
     // Allow a nested `details` object field while keeping outer record strictly in scope
     if let Some(r) = policy.tools.tool_rules.get_mut("list_invoices") {
         if let Some(af) = &mut r.allowed_fields {
@@ -1408,6 +1428,7 @@ fn finding_p0_09_forged_operator_pinned_receipt_bypasses_default_verify() {
         &VerifyOptions {
             trusted_pubkey_hex: None,
             allow_ephemeral: false,
+            allow_unpruned: false,
         },
     );
     assert!(
@@ -1659,7 +1680,7 @@ fn finding_p1_06_layer2_missing_tool_call_debit_mcp_method_and_monotonic_gaps() 
     );
 
     // 2. Layer 2 replay: allowed `get_account` without decrementing remaining_tool_calls["get_account"]
-    let chain = LeaseChain::new_deterministic(&policy, "traj_tool_debit".into(), now, [55u8; 32]);
+    let mut chain = LeaseChain::new_deterministic(&policy, "traj_tool_debit".into(), now, [55u8; 32]);
     let args: Map<String, Value> = json!({ "account_id": "acct_acme" })
         .as_object()
         .unwrap()
@@ -1667,10 +1688,23 @@ fn finding_p1_06_layer2_missing_tool_call_debit_mcp_method_and_monotonic_gaps() 
     let args_hash = blake3::hash(&serde_json::to_vec(&args).unwrap())
         .to_hex()
         .to_string();
+    let sample_reply = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"account_id\":\"acct_acme\"}}}\n";
+    let sample_reply_bytes = sample_reply.len();
+    let sample_reply_hash = blake3::hash(sample_reply).to_hex().to_string();
+    chain
+        .attenuate(
+            lease_proxy::lease::AttenuationDelta {
+                debit_bytes: sample_reply_bytes,
+                ..Default::default()
+            },
+            "byte_debit_only_missing_tool_debit",
+            now,
+        )
+        .unwrap();
     let mut ev = AuditEvent {
         seq: 1,
         timestamp: now,
-        eval_timestamp: None,
+        eval_timestamp: Some(now),
         event_type: "tools/call".into(),
         tool_name: Some("get_account".into()),
         tool_args: Some(args),
@@ -1681,13 +1715,18 @@ fn finding_p1_06_layer2_missing_tool_call_debit_mcp_method_and_monotonic_gaps() 
         violations: Vec::new(),
         args_hash: Some(args_hash.clone()),
         forwarded_args_hash: Some(args_hash),
-        pruning: None,
+        pruning: Some(lease_proxy::prune::PruningReport {
+            tool: "get_account".into(),
+            mode: "allowlist".into(),
+            delivered_bytes: sample_reply_bytes,
+            ..Default::default()
+        }),
         narrowing_hint: None,
         taint_flags: BTreeSet::new(),
         pre_call_lease_hop: 0,
-        lease_hop_index: 0, // NO per-tool debit!
-        wire_bytes_sent: 0,
-        wire_reply_blake3: None,
+        lease_hop_index: 1, // Debits bytes only — NO per-tool debit!
+        wire_bytes_sent: sample_reply_bytes,
+        wire_reply_blake3: Some(sample_reply_hash),
         upstream_error_redacted: false,
         upstream_tool_error: false,
         manifest_tools_stripped: 0,
@@ -1708,7 +1747,9 @@ fn finding_p1_06_layer2_missing_tool_call_debit_mcp_method_and_monotonic_gaps() 
         summary: ReceiptSummary {
             total_tool_calls: 1,
             allowed_calls: 1,
-            lease_hops: 1,
+            total_bytes_delivered: sample_reply_bytes,
+            total_wire_bytes_to_client: sample_reply_bytes,
+            lease_hops: chain.hops().len(),
             final_fsm_state: "init".into(),
             ..Default::default()
         },
@@ -1870,12 +1911,12 @@ fn _direct_sql_ast_smoke() {
         require_tenant_in_sql: false,
         earliest_allowed: None,
         latest_allowed: None,
-        reference_date: NaiveDate::from_ymd_opt(2026, 11, 24).unwrap(),
+        reference_date: Date::new(2026, 11, 24).unwrap(),
         max_records: Some(5),
         remaining_cumulative_records: None,
     };
     let _ = evaluate_sql_ast("SELECT id FROM invoices LIMIT 5", &params);
-    let _ = Duration::days(1);
+    let _ = 1.day();
     let _ = PiiClass::Ssn;
     let _ = DriftAxis::Data;
     let _ = AttenuationDelta::default();

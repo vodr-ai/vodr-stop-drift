@@ -1,4 +1,7 @@
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::fmt::temporal::DateTimeParser;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -262,12 +265,12 @@ pub struct TimeBounds {
     #[serde(default)]
     pub max_lookback_days: Option<i64>,
     #[serde(default)]
-    pub min_date: Option<NaiveDate>,
+    pub min_date: Option<Date>,
     #[serde(default)]
-    pub max_date: Option<NaiveDate>,
+    pub max_date: Option<Date>,
     /// Optional fixed clock anchor for reproducible benchmark & CI runs.
     #[serde(default)]
-    pub reference_time: Option<DateTime<Utc>>,
+    pub reference_time: Option<Timestamp>,
     /// Lease wall-clock TTL in seconds.
     #[serde(default = "default_ttl_secs")]
     pub lease_ttl_secs: u64,
@@ -406,11 +409,17 @@ pub struct PostCallAttenuation {
     pub tighten_max_records: Option<usize>,
 }
 
+/// Extract the UTC calendar date of a [`Timestamp`].
+#[inline]
+pub fn utc_date(ts: Timestamp) -> Date {
+    TimeZone::UTC.to_datetime(ts).date()
+}
+
 /// Strict plain calendar date parser (`YYYY-MM-DD`, exact 10 ASCII bytes, no time or offset).
 ///
 /// Used for SQL date bounds so database engines (such as PostgreSQL `DATE` columns) cannot ignore
 /// a timezone offset or shift a date boundary by a day.
-pub fn parse_plain_iso_date(raw: &str) -> Option<NaiveDate> {
+pub fn parse_plain_iso_date(raw: &str) -> Option<Date> {
     let bytes = raw.as_bytes();
     if bytes.len() == 10
         && bytes[4] == b'-'
@@ -419,10 +428,80 @@ pub fn parse_plain_iso_date(raw: &str) -> Option<NaiveDate> {
         && bytes[5..7].iter().all(u8::is_ascii_digit)
         && bytes[8..10].iter().all(u8::is_ascii_digit)
     {
-        NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()
+        let year: i16 = raw[0..4].parse().ok()?;
+        let month: i8 = raw[5..7].parse().ok()?;
+        let day: i8 = raw[8..10].parse().ok()?;
+        Date::new(year, month, day).ok()
     } else {
         None
     }
+}
+
+/// Strict RFC-3339 parser (`YYYY-MM-DD(T|t| )HH:MM:SS(.frac)?(Z|z|+HH:MM|-HH:MM)`),
+/// rejecting RFC-9557 `[Zone]` annotations, compact forms, omitted seconds, and extended years,
+/// returning `(local_date, utc_timestamp)`.
+fn parse_strict_rfc3339(raw: &str) -> Option<(Date, Timestamp)> {
+    let bytes = raw.as_bytes();
+    // Minimum RFC-3339 timestamp: "YYYY-MM-DDTHH:MM:SSZ" (20 bytes)
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    if !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if bytes[13] != b':'
+        || bytes[16] != b':'
+        || !bytes[11..13].iter().all(u8::is_ascii_digit)
+        || !bytes[14..16].iter().all(u8::is_ascii_digit)
+        || !bytes[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let mut pos = 19;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+    let valid_offset = match &bytes[pos..] {
+        [b'Z'] | [b'z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2]
+            if h1.is_ascii_digit()
+                && h2.is_ascii_digit()
+                && m1.is_ascii_digit()
+                && m2.is_ascii_digit() =>
+        {
+            let oh = (h1 - b'0') * 10 + (h2 - b'0');
+            let om = (m1 - b'0') * 10 + (m2 - b'0');
+            oh <= 23 && om <= 59
+        }
+        _ => false,
+    };
+    if !valid_offset {
+        return None;
+    }
+    let pieces = DateTimeParser::new().parse_pieces(raw).ok()?;
+    if pieces.time_zone_annotation().is_some() {
+        return None;
+    }
+    let time = pieces.time()?;
+    let offset = pieces.to_numeric_offset()?;
+    let local_d = pieces.date();
+    let ts = offset.to_timestamp(local_d.to_datetime(time)).ok()?;
+    Some((local_d, ts))
 }
 
 /// Strict ISO-8601 date-interval parser shared by argument evaluation and wire response pruning.
@@ -431,27 +510,24 @@ pub fn parse_plain_iso_date(raw: &str) -> Option<NaiveDate> {
 /// or exact full RFC-3339 timestamps, returning `(min(local_date, utc_date), max(local_date, utc_date))`.
 /// Checking both local and UTC calendar dates defeats both positive-offset (`+14:00`) and
 /// negative-offset (`-12:00`) boundary shifts.
-pub fn parse_strict_iso_date_bounds(raw: &str) -> Option<(NaiveDate, NaiveDate)> {
+pub fn parse_strict_iso_date_bounds(raw: &str) -> Option<(Date, Date)> {
     let trimmed = raw.trim();
     if let Some(d) = parse_plain_iso_date(trimmed) {
         return Some((d, d));
     }
-    DateTime::parse_from_rfc3339(trimmed).ok().map(|dt| {
-        let local_d = dt.date_naive();
-        let utc_d = dt.with_timezone(&Utc).date_naive();
+    parse_strict_rfc3339(trimmed).map(|(local_d, ts)| {
+        let utc_d = utc_date(ts);
         (local_d.min(utc_d), local_d.max(utc_d))
     })
 }
 
 /// Strict ISO-8601 date parser returning the UTC calendar date for exact `YYYY-MM-DD` or RFC-3339.
-pub fn parse_strict_iso_date(raw: &str) -> Option<NaiveDate> {
+pub fn parse_strict_iso_date(raw: &str) -> Option<Date> {
     let trimmed = raw.trim();
     if let Some(d) = parse_plain_iso_date(trimmed) {
         return Some(d);
     }
-    DateTime::parse_from_rfc3339(trimmed)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc).date_naive())
+    parse_strict_rfc3339(trimmed).map(|(_, ts)| utc_date(ts))
 }
 
 fn contains_disallowed_path_unicode(s: &str) -> bool {
@@ -500,14 +576,44 @@ fn split_uri_scheme(raw: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn is_windows_drive_root(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_windows_drive_root_slash(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+}
+
+fn has_windows_drive_prefix_with_tail(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_file_uri_windows_drive_leading_slash(unified: &str) -> &str {
+    let bytes = unified.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && bytes[3] == b'/'
+    {
+        &unified[1..]
+    } else {
+        unified
+    }
+}
+
 /// Deterministic percent-decoding (multi-pass to fixed point to defeat `%252e%252e` double encoding)
 /// plus lexical path normalization and strict segment-boundary prefix checking.
 ///
 /// Prevents `/./`, `//`, `\`, `%2e%2e`, NUL bytes, query/fragment delimiters (`?`, `#`, `%3f`, `%23`),
-/// Unicode dot/slash confusables (`．．`, `／`, `＼`), sibling-prefix escapes
+/// Unicode dot/slash confusables (`．．`, `／`, `＼`), Windows drive-relative paths (`C:..`, `C:..\secret`,
+/// `C:.`, `C:foo`, bare `C:`), NTFS alternate data streams (`invoice.txt:secret`), sibling-prefix escapes
 /// (`/workspace/acme/billing_evil`), and non-`file://` URI scheme backslashes (`\`, `%5c`) or
 /// authority userinfo (`@`, `%40`) confusion, while preserving non-`file://` URI schemes
-/// (`s3://`, `https://`, `mcp://`).
+/// (`s3://`, `https://`, `mcp://`) and normalizing `file:///C:/...` consistently with `C:/...`.
 pub fn check_normalized_resource_prefix(
     raw_resource: &str,
     allowed_prefixes: Option<&BTreeSet<String>>,
@@ -521,10 +627,10 @@ pub fn check_normalized_resource_prefix(
 
     // Strip `file://` scheme (case-insensitive) or temporarily strip & preserve any other valid
     // RFC 3986 `<scheme>://` across path normalization.
-    let (preserved_scheme, stripped) = match split_uri_scheme(raw_resource) {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => (None, rest),
-        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
-        None => (None, raw_resource),
+    let (preserved_scheme, had_file_scheme, stripped) = match split_uri_scheme(raw_resource) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => (None, true, rest),
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), false, rest),
+        None => (None, false, raw_resource),
     };
 
     // Multi-pass percent-decode up to 4 rounds; fail closed on invalid UTF-8 or non-fixed-point
@@ -553,16 +659,36 @@ pub fn check_normalized_resource_prefix(
         }
     }
 
-    // Reject Windows/mixed backslash separators & any explicit `..` segment before normalization
+    // Reject Windows/mixed backslash separators, drive-relative paths, NTFS ADS colons,
+    // and any explicit `..` segment before normalization.
     let unified = decoded.replace('\\', "/");
-    let leading_slash = unified.starts_with('/');
+    let path_str = if preserved_scheme.is_none() && had_file_scheme {
+        strip_file_uri_windows_drive_leading_slash(&unified)
+    } else {
+        unified.as_str()
+    };
+    let leading_slash = path_str.starts_with('/');
     let mut normalized_segments: Vec<&str> = Vec::new();
-    for seg in unified.split('/') {
+    for (raw_idx, seg) in path_str.split('/').enumerate() {
         if seg.is_empty() || seg == "." {
             continue;
         }
         if seg == ".." {
             return Err("path_traversal_blocked");
+        }
+        if preserved_scheme.is_none() {
+            if has_windows_drive_prefix_with_tail(seg) {
+                return Err("path_traversal_blocked");
+            }
+            if seg.contains(':') {
+                let valid_drive_root = raw_idx == 0
+                    && !leading_slash
+                    && is_windows_drive_root(seg)
+                    && path_str.as_bytes().get(2) == Some(&b'/');
+                if !valid_drive_root {
+                    return Err("path_traversal_blocked");
+                }
+            }
         }
         normalized_segments.push(seg);
     }
@@ -576,6 +702,11 @@ pub fn check_normalized_resource_prefix(
 
     let path_norm = if leading_slash {
         format!("/{}", normalized_segments.join("/"))
+    } else if preserved_scheme.is_none()
+        && normalized_segments.len() == 1
+        && is_windows_drive_root(normalized_segments[0])
+    {
+        format!("{}/", normalized_segments[0])
     } else {
         normalized_segments.join("/")
     };
@@ -593,6 +724,9 @@ pub fn check_normalized_resource_prefix(
             }
             if norm_p == "/" {
                 return normalized.starts_with('/');
+            }
+            if is_windows_drive_root_slash(&norm_p) {
+                return normalized.starts_with(&norm_p);
             }
             // Exact directory or segment-boundary containment:
             // `/workspace/acme/billing` matches `/workspace/acme/billing` and `/workspace/acme/billing/foo`,
@@ -612,10 +746,10 @@ pub fn check_normalized_resource_prefix(
 }
 
 pub fn normalize_prefix_pattern(raw: &str) -> String {
-    let (preserved_scheme, stripped) = match split_uri_scheme(raw) {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => (None, rest),
-        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
-        None => (None, raw),
+    let (preserved_scheme, had_file_scheme, stripped) = match split_uri_scheme(raw) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => (None, true, rest),
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), false, rest),
+        None => (None, false, raw),
     };
     if preserved_scheme.is_some()
         && (raw.contains('\\')
@@ -624,11 +758,36 @@ pub fn normalize_prefix_pattern(raw: &str) -> String {
         return String::new();
     }
     let unified = stripped.replace('\\', "/");
-    let leading = unified.starts_with('/');
-    let segs: Vec<&str> = unified
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
+    let path_str = if preserved_scheme.is_none() && had_file_scheme {
+        strip_file_uri_windows_drive_leading_slash(&unified)
+    } else {
+        unified.as_str()
+    };
+    let leading = path_str.starts_with('/');
+    let mut segs: Vec<&str> = Vec::new();
+    for (raw_idx, s) in path_str.split('/').enumerate() {
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." {
+            return String::new();
+        }
+        if preserved_scheme.is_none() {
+            if has_windows_drive_prefix_with_tail(s) {
+                return String::new();
+            }
+            if s.contains(':') {
+                let valid_drive_root = raw_idx == 0
+                    && !leading
+                    && is_windows_drive_root(s)
+                    && path_str.as_bytes().get(2) == Some(&b'/');
+                if !valid_drive_root {
+                    return String::new();
+                }
+            }
+        }
+        segs.push(s);
+    }
     if preserved_scheme.is_some()
         && (segs.is_empty() || segs.first().is_some_and(|s| s.contains('@')))
     {
@@ -636,6 +795,8 @@ pub fn normalize_prefix_pattern(raw: &str) -> String {
     }
     let path_norm = if leading {
         format!("/{}", segs.join("/"))
+    } else if preserved_scheme.is_none() && segs.len() == 1 && is_windows_drive_root(segs[0]) {
+        format!("{}/", segs[0])
     } else {
         segs.join("/")
     };
@@ -990,5 +1151,166 @@ mod tests {
             ),
             Ok("/workspace/acme/billing/inv.json".to_string())
         );
+    }
+
+    #[test]
+    fn a8_m8_windows_drive_relative_traversal_ntfs_ads_and_file_uri_drive_root() {
+        let win_prefixes = BTreeSet::from(["C:/workspace/acme/".to_string()]);
+        let unix_prefixes = BTreeSet::from(["/workspace/acme/".to_string()]);
+
+        // 1. Windows drive-relative traversals & paths MUST fail closed as path_traversal_blocked
+        for bad in [
+            "C:../secret.txt",
+            "C:..\\secret.txt",
+            "C:..",
+            "C:.",
+            "C:./secret.txt",
+            "C:foo.txt",
+            "C:",
+            "C%3A..%2fsecret.txt",
+            "C%3Afoo.txt",
+            "file:///C:../secret.txt",
+            "file:///C:foo.txt",
+            // Bare leading slash before drive letter without file:// scheme, or relative ./C:/
+            "/C:/workspace/acme/a.txt",
+            "./C:/workspace/acme/a.txt",
+            "file:////C:/workspace/acme/a.txt",
+            // NTFS alternate data streams (colon in non-drive-root segments)
+            "invoice.txt:secret",
+            "C:/workspace/acme/invoice.txt:secret",
+            "C:/workspace/acme/invoice.txt:$DATA",
+            "C:/workspace/acme/invoice.txt%3Asecret",
+            "/workspace/acme/invoice.txt:secret",
+            "/workspace/acme/C:/a.txt",
+            "file:///C:/workspace/acme/invoice.txt:secret",
+            "1:/workspace/acme/a.txt",
+            ":secret",
+        ] {
+            assert_eq!(
+                check_normalized_resource_prefix(bad, Some(&win_prefixes)),
+                Err("path_traversal_blocked"),
+                "must block Windows drive-relative / NTFS ADS path with win prefixes: {bad}"
+            );
+            assert_eq!(
+                check_normalized_resource_prefix(bad, Some(&unix_prefixes)),
+                Err("path_traversal_blocked"),
+                "must block Windows drive-relative / NTFS ADS path with unix prefixes: {bad}"
+            );
+            assert_eq!(
+                check_normalized_resource_prefix(bad, None),
+                Err("path_traversal_blocked"),
+                "must block Windows drive-relative / NTFS ADS path without prefixes: {bad}"
+            );
+            if !bad.contains('%') {
+                assert_eq!(
+                    normalize_prefix_pattern(bad),
+                    "",
+                    "normalize_prefix_pattern must fail closed to empty on bad path: {bad}"
+                );
+            }
+        }
+
+        // 2. Legitimate Windows drive-rooted paths and file:///C:/... URIs normalize consistently
+        assert_eq!(
+            normalize_prefix_pattern("C:/workspace/acme/"),
+            "C:/workspace/acme"
+        );
+        assert_eq!(
+            normalize_prefix_pattern("C:\\workspace\\acme\\"),
+            "C:/workspace/acme"
+        );
+        assert_eq!(
+            normalize_prefix_pattern("file:///C:/workspace/acme/"),
+            "C:/workspace/acme"
+        );
+        assert_eq!(normalize_prefix_pattern("C:/"), "C:/");
+        assert_eq!(normalize_prefix_pattern("file:///C:/"), "C:/");
+
+        assert_eq!(
+            check_normalized_resource_prefix("file:///C:/workspace/acme/a.txt", Some(&win_prefixes)),
+            Ok("C:/workspace/acme/a.txt".to_string())
+        );
+        assert_eq!(
+            check_normalized_resource_prefix("FILE:///C:\\workspace\\acme\\a.txt", Some(&win_prefixes)),
+            Ok("C:/workspace/acme/a.txt".to_string())
+        );
+        assert_eq!(
+            check_normalized_resource_prefix("C:/workspace/acme/a.txt", Some(&win_prefixes)),
+            Ok("C:/workspace/acme/a.txt".to_string())
+        );
+        assert_eq!(
+            check_normalized_resource_prefix("C:\\workspace\\acme\\sub\\a.txt", Some(&win_prefixes)),
+            Ok("C:/workspace/acme/sub/a.txt".to_string())
+        );
+        assert_eq!(
+            check_normalized_resource_prefix(
+                "file:///C:/workspace/acme/a.txt",
+                Some(&BTreeSet::from(["file:///C:/workspace/acme/".to_string()])),
+            ),
+            Ok("C:/workspace/acme/a.txt".to_string())
+        );
+        assert_eq!(
+            check_normalized_resource_prefix(
+                "file:///C:/workspace/acme/a.txt",
+                Some(&BTreeSet::from(["C:/".to_string()])),
+            ),
+            Ok("C:/workspace/acme/a.txt".to_string())
+        );
+
+        // 3. Sibling-directory and cross-drive escapes remain out of scope
+        assert_eq!(
+            check_normalized_resource_prefix(
+                "file:///C:/workspace/acme_evil/a.txt",
+                Some(&win_prefixes),
+            ),
+            Err("resource_prefix_out_of_scope")
+        );
+        assert_eq!(
+            check_normalized_resource_prefix(
+                "file:///D:/workspace/acme/a.txt",
+                Some(&win_prefixes),
+            ),
+            Err("resource_prefix_out_of_scope")
+        );
+
+        // 4. Non-file URI schemes with explicit `:port` authority continue to work
+        assert_eq!(
+            check_normalized_resource_prefix(
+                "https://allowed.com:8443/v1/billing",
+                Some(&BTreeSet::from(["https://allowed.com:8443".to_string()])),
+            ),
+            Ok("https://allowed.com:8443/v1/billing".to_string())
+        );
+
+        // 5. PolicySpec::validate accepts canonical Windows drive prefixes and rejects drive-relative/ADS
+        let make_policy_with_prefix = |p: &str| PolicySpec {
+            version: "1".into(),
+            policy_id: "win_prefix_test".into(),
+            description: None,
+            data: DataBounds::default(),
+            scope: ScopeBounds {
+                allowed_prefixes: Some(BTreeSet::from([p.to_string()])),
+                ..ScopeBounds::default()
+            },
+            time: TimeBounds::default(),
+            tools: ToolBounds {
+                allowed_tools: BTreeSet::from(["read_file".to_string()]),
+                allowed_mcp_methods: default_allowed_mcp_methods(),
+                allow_resources_read: false,
+                allow_server_sampling: false,
+                allowed_server_notifications: BTreeSet::new(),
+                filter_manifest: true,
+                max_calls: None,
+                initial_state: "init".into(),
+                transitions: Vec::new(),
+                writes_require_untainted: true,
+                tool_rules: BTreeMap::new(),
+            },
+        };
+        assert!(make_policy_with_prefix("C:/workspace/acme/").validate().is_ok());
+        assert!(make_policy_with_prefix("file:///C:/workspace/acme/").validate().is_ok());
+        assert!(make_policy_with_prefix("C:/").validate().is_ok());
+        assert!(make_policy_with_prefix("C:../secret").validate().is_err());
+        assert!(make_policy_with_prefix("C:/workspace/acme/a.txt:ads").validate().is_err());
     }
 }

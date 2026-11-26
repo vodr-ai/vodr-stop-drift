@@ -1,8 +1,10 @@
 use crate::lease::ActiveBounds;
 use crate::policy::{
-    check_normalized_resource_prefix, parse_strict_iso_date_bounds, PiiClass, ResponseMode,
+    check_normalized_resource_prefix, parse_strict_iso_date_bounds, utc_date, PiiClass,
+    ResponseMode,
 };
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::{Span, Timestamp};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -64,7 +66,7 @@ struct PruneCtx<'a> {
     denied_lower: &'a BTreeSet<String>,
     denied_norm: &'a BTreeSet<String>,
     bounds: &'a ActiveBounds,
-    now: DateTime<Utc>,
+    now: Timestamp,
     observed_entities: Option<&'a BTreeSet<String>>,
 }
 
@@ -153,7 +155,7 @@ fn pii_patterns() -> &'static PiiPatterns {
         phone: Regex::new(r"(?:\+1[-.\s]?)?(?:\(\d{3}\)[-.\s]?|\d{3}[-.\s])\d{3}[-.\s]\d{4}")
             .unwrap(),
         bank_account: Regex::new(
-            r"(?i)(?:\biban[:=\s#-]*[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?\b|\b(?:routing|aba|bank[_\s]?(?:acct|account))[:=\s#-]*[A-Z0-9][A-Z0-9-]{6,33}[A-Z0-9]\b)",
+            r"(?i)(?:\biban[:=\s#-]*[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?\b|\b(?:(?:routing|aba)|bank[-_\s]?(?:acct|account))(?:[-_\s]?(?:num(?:ber)?|no|#))?[:=\s#-]+(?:\d(?:[ -]?\d){6,34}|\d[A-Z0-9-]{5,33}[A-Z0-9]|[A-Z0-9][A-Z0-9-]{5,33}\d)\b)",
         )
         .unwrap(),
         credit_card: Regex::new(
@@ -441,7 +443,7 @@ pub fn prune_mcp_tool_result(
     result_value: &mut Value,
     bounds: &ActiveBounds,
 ) -> PruningReport {
-    let now = bounds.time.reference_time.unwrap_or_else(Utc::now);
+    let now = bounds.time.reference_time.unwrap_or_else(Timestamp::now);
     prune_mcp_tool_result_at(tool, result_value, bounds, now)
 }
 
@@ -450,7 +452,7 @@ pub fn prune_mcp_tool_result_at(
     tool: &str,
     result_value: &mut Value,
     bounds: &ActiveBounds,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> PruningReport {
     prune_mcp_tool_result_with_observed(tool, result_value, bounds, now, None)
 }
@@ -461,7 +463,7 @@ pub fn prune_mcp_tool_result_with_observed(
     tool: &str,
     result_value: &mut Value,
     bounds: &ActiveBounds,
-    now: DateTime<Utc>,
+    now: Timestamp,
     observed_entities: Option<&BTreeSet<String>>,
 ) -> PruningReport {
     let raw_bytes = serde_json::to_vec(result_value).unwrap_or_default();
@@ -769,6 +771,9 @@ pub fn prune_mcp_tool_result_with_observed(
                                 }
                             }
 
+                            let before_item_records_before = report.records_before;
+                            let before_item_records_after = report.records_after;
+
                             if let Some(text_str) = existing_text {
                                 let pruned_text = prune_text_payload(
                                     &text_str,
@@ -788,6 +793,37 @@ pub fn prune_mcp_tool_result_with_observed(
                                         0,
                                     );
                                     res_obj.insert("text".to_string(), pruned_val);
+                                }
+                            }
+
+                            if report.records_before == before_item_records_before
+                                && report.records_after == before_item_records_after
+                            {
+                                report.records_before += 1;
+                                let budget_exhausted = if let Some(rem) = content_rem.as_mut() {
+                                    if *rem == 0 {
+                                        true
+                                    } else {
+                                        *rem -= 1;
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if budget_exhausted {
+                                    report.non_text_items_blocked += 1;
+                                    let marker_text = json!({
+                                        "pruned": true,
+                                        "reason": "record_limit_exceeded",
+                                        "original_type": "resource"
+                                    })
+                                    .to_string();
+                                    *item = json!({
+                                        "type": "text",
+                                        "text": marker_text
+                                    });
+                                } else {
+                                    report.records_after += 1;
                                 }
                             }
                         }
@@ -979,7 +1015,7 @@ pub fn prune_mcp_resource_result(
     result_value: &mut Value,
     bounds: &ActiveBounds,
 ) -> PruningReport {
-    let now = bounds.time.reference_time.unwrap_or_else(Utc::now);
+    let now = bounds.time.reference_time.unwrap_or_else(Timestamp::now);
     prune_mcp_resource_result_at(uri, result_value, bounds, now)
 }
 
@@ -989,7 +1025,7 @@ pub fn prune_mcp_resource_result_at(
     uri: &str,
     result_value: &mut Value,
     bounds: &ActiveBounds,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> PruningReport {
     prune_mcp_resource_result_with_observed(uri, result_value, bounds, now, None)
 }
@@ -1000,7 +1036,7 @@ pub fn prune_mcp_resource_result_with_observed(
     uri: &str,
     result_value: &mut Value,
     bounds: &ActiveBounds,
-    now: DateTime<Utc>,
+    now: Timestamp,
     observed_entities: Option<&BTreeSet<String>>,
 ) -> PruningReport {
     let raw_bytes = serde_json::to_vec(result_value).unwrap_or_default();
@@ -1152,6 +1188,9 @@ pub fn prune_mcp_resource_result_with_observed(
                         }
                     }
 
+                    let before_item_records_before = report.records_before;
+                    let before_item_records_after = report.records_after;
+
                     if let Some(text_str) = existing_text {
                         let pruned_text = prune_text_payload(
                             &text_str,
@@ -1172,6 +1211,27 @@ pub fn prune_mcp_resource_result_with_observed(
                             );
                             item_obj.insert("text".to_string(), pruned_val);
                         }
+                    }
+
+                    if report.records_before == before_item_records_before
+                        && report.records_after == before_item_records_after
+                    {
+                        report.records_before += 1;
+                        let budget_exhausted = if let Some(rem) = content_rem.as_mut() {
+                            if *rem == 0 {
+                                true
+                            } else {
+                                *rem -= 1;
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if budget_exhausted {
+                            report.non_text_items_blocked += 1;
+                            continue;
+                        }
+                        report.records_after += 1;
                     }
 
                     kept_items.push(item);
@@ -1411,7 +1471,7 @@ fn is_strict_row_typing(tool: &str, ctx: &PruneCtx<'_>) -> bool {
             || bounds.time.max_date.is_some())
 }
 
-fn parse_record_date_bounds(s: &str) -> Option<(NaiveDate, NaiveDate)> {
+fn parse_record_date_bounds(s: &str) -> Option<(Date, Date)> {
     parse_strict_iso_date_bounds(s)
 }
 
@@ -1419,7 +1479,7 @@ fn record_in_time_horizon(
     tool: &str,
     obj: &Map<String, Value>,
     bounds: &ActiveBounds,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> bool {
     record_in_time_horizon_inner(tool, obj, bounds, true, now)
 }
@@ -1429,15 +1489,16 @@ fn record_in_time_horizon_inner(
     obj: &Map<String, Value>,
     bounds: &ActiveBounds,
     require_missing_date: bool,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> bool {
     // Only enforce record-level date horizon when a time horizon is actually active.
     let max_lookback = bounds.effective_max_lookback_days(tool);
-    let ref_date = bounds.time.reference_time.unwrap_or(now).date_naive();
+    let ref_date = utc_date(bounds.time.reference_time.unwrap_or(now));
     let lookback_earliest = max_lookback.map(|d| {
-        Duration::try_days(d)
-            .and_then(|dur| ref_date.checked_sub_signed(dur))
-            .unwrap_or(NaiveDate::MIN)
+        Span::new()
+            .try_days(d)
+            .and_then(|span| ref_date.checked_sub(span))
+            .unwrap_or(Date::MIN)
     });
     let earliest = match (bounds.time.min_date, lookback_earliest) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -2010,12 +2071,14 @@ fn prune_record_or_value(
     }
 }
 
-/// Returns `true` iff `num` represents an integer-valued 16-digit PAN or 15-digit Amex PAN
-/// (`34...` / `37...`) — including negative integers and exact integer-valued floats across the
-/// full 16-digit PAN range (including `> 2^53`, e.g. `9007199254741006.0`, `4111111111111111.0`,
-/// `4.532015112830366e15`, `-378282246310005.0`) — passing standard Luhn mod-10 validation while
-/// avoiding false positives on fractional floats, timestamps, or arbitrary numeric IDs.
+/// Returns `true` iff `num` represents a 16-digit PAN or 15-digit Amex PAN (`34...` / `37...`) —
+/// including negative values, scientific-notation floats, exact integer floats across the full
+/// 16-digit PAN range (`> 2^53`, e.g. `9007199254741006.0`, `4.532015112830366e15`), and
+/// fractional floats whose truncated integer part is a Luhn-valid PAN (e.g. `4111111111111111.5`,
+/// `378282246310005.5`) — while avoiding false positives on ordinary decimals, timestamps, or
+/// arbitrary numeric IDs.
 pub fn is_luhn_credit_card_number(num: &serde_json::Number) -> bool {
+    const MIN_15_DIGIT_PAN_F64: f64 = 100_000_000_000_000.0;
     const MAX_EXACT_16_DIGIT_PAN_F64: f64 = 9_999_999_999_999_998.0;
     let v = if let Some(u) = num.as_u64() {
         u
@@ -2024,11 +2087,9 @@ pub fn is_luhn_credit_card_number(num: &serde_json::Number) -> bool {
     } else if let Some(f) = num.as_f64() {
         let abs_f = f.abs();
         if f.is_finite()
-            && f.fract() == 0.0
-            && (abs_f <= (1u64 << 53) as f64
-                || (1_000_000_000_000_000.0..=MAX_EXACT_16_DIGIT_PAN_F64).contains(&abs_f))
+            && (MIN_15_DIGIT_PAN_F64..=MAX_EXACT_16_DIGIT_PAN_F64).contains(&abs_f)
         {
-            abs_f as u64
+            abs_f.trunc() as u64
         } else {
             return false;
         }
@@ -2155,7 +2216,8 @@ mod tests {
         let n_bad_luhn = serde_json::Number::from(1234_5678_9012_3456u64);
         let n_bad_amex = serde_json::Number::from(378_282_246_310_006_u64);
         let n_non_amex_15 = serde_json::Number::from(123_456_789_012_344_u64);
-        let n_frac = serde_json::Number::from_f64(4111_1111_1111_1111.5).unwrap();
+        let n_frac_pan = serde_json::Number::from_f64(4111_1111_1111_1111.5).unwrap();
+        let n_bad_luhn_frac = serde_json::Number::from_f64(1234_5678_9012_3456.5).unwrap();
         let n_invoice_amt = serde_json::Number::from_f64(199.95).unwrap();
         let n_short = serde_json::Number::from(100u64);
 
@@ -2169,11 +2231,12 @@ mod tests {
         assert!(is_luhn_credit_card_number(&n_amex_neg));
         assert!(is_luhn_credit_card_number(&n_amex_float));
         assert!(is_luhn_credit_card_number(&n_amex_34));
+        assert!(is_luhn_credit_card_number(&n_frac_pan));
 
         assert!(!is_luhn_credit_card_number(&n_bad_luhn));
         assert!(!is_luhn_credit_card_number(&n_bad_amex));
         assert!(!is_luhn_credit_card_number(&n_non_amex_15));
-        assert!(!is_luhn_credit_card_number(&n_frac));
+        assert!(!is_luhn_credit_card_number(&n_bad_luhn_frac));
         assert!(!is_luhn_credit_card_number(&n_invoice_amt));
         assert!(!is_luhn_credit_card_number(&n_short));
 
@@ -2191,19 +2254,20 @@ mod tests {
             n_amex_neg,
             n_amex_float,
             n_amex_34,
+            n_frac_pan,
         ] {
             assert_eq!(
                 scrub_scalar(&Value::Number(pan), &blocked, &mut count),
                 Value::String("[REDACTED:CREDIT_CARD]".to_string())
             );
         }
-        assert_eq!(count, 10);
+        assert_eq!(count, 11);
 
         for benign in [
             n_bad_luhn,
             n_bad_amex,
             n_non_amex_15,
-            n_frac,
+            n_bad_luhn_frac,
             n_invoice_amt,
             n_short,
         ] {
@@ -2212,7 +2276,7 @@ mod tests {
                 Value::Number(benign)
             );
         }
-        assert_eq!(count, 10);
+        assert_eq!(count, 11);
 
         // 15-digit Amex PANs in string form are also redacted, while non-Amex 15-digit IDs pass
         let mut str_count = 0usize;
@@ -2460,9 +2524,7 @@ mod tests {
 
         // H8: created_at enforced by default; skipped only when ignore_created_at_horizon = true
         let mut h8_bounds = test_opt_in_bounds();
-        let ref_dt = DateTime::parse_from_rfc3339("2026-11-25T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let ref_dt: Timestamp = "2026-11-25T12:00:00Z".parse().unwrap();
         h8_bounds.time.max_lookback_days = Some(30);
         h8_bounds.time.reference_time = Some(ref_dt);
         let old_rec = json!({
@@ -2594,9 +2656,7 @@ mod tests {
 
     #[test]
     fn r5_closed_world_entities_enforced_in_tool_and_resource_pruning() {
-        let now = DateTime::parse_from_rfc3339("2026-11-25T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now: Timestamp = "2026-11-25T12:00:00Z".parse().unwrap();
         let mut bounds = test_opt_in_bounds();
         bounds.scope.allowed_entities = None;
         bounds.scope.allowed_prefixes = None;
@@ -2687,5 +2747,163 @@ mod tests {
         let text = res_val["contents"][0]["text"].as_str().unwrap();
         assert!(text.contains("acct_acme"));
         assert!(!text.contains("acct_victim"));
+    }
+
+    #[test]
+    fn a8_m7_fractional_pan_floats_and_expanded_bank_account_regex() {
+        // 1. Fractional PAN floats (16-digit Visa and 15-digit Amex, positive & negative)
+        let cc_blocked = BTreeSet::from([PiiClass::CreditCard]);
+        let mut cc_count = 0usize;
+        for raw in [
+            "4111111111111111.5",
+            "-4111111111111111.5",
+            "378282246310005.5",
+            "-378282246310005.5",
+        ] {
+            let num: serde_json::Number = serde_json::from_str(raw).unwrap();
+            assert!(
+                is_luhn_credit_card_number(&num),
+                "fractional PAN float {raw} must be detected"
+            );
+            assert_eq!(
+                scrub_scalar(&Value::Number(num), &cc_blocked, &mut cc_count),
+                Value::String("[REDACTED:CREDIT_CARD]".to_string())
+            );
+        }
+        assert_eq!(cc_count, 4);
+
+        for raw in ["199.95", "1234567890123456.5", "123456789012344.5"] {
+            let num: serde_json::Number = serde_json::from_str(raw).unwrap();
+            assert!(
+                !is_luhn_credit_card_number(&num),
+                "non-PAN float {raw} must not be falsely flagged"
+            );
+        }
+
+        // 2. Expanded BankAccount regex coverage with prose non-swallowing safety
+        let bank_blocked = BTreeSet::from([PiiClass::BankAccount]);
+        let redact_cases = [
+            ("bank-account: 1234567", "[REDACTED:BANK_ACCOUNT]"),
+            ("routing_number: 021000021", "[REDACTED:BANK_ACCOUNT]"),
+            ("routing number: 021 000 021", "[REDACTED:BANK_ACCOUNT]"),
+            (
+                "bank_account_number: 1234 5678 9012",
+                "[REDACTED:BANK_ACCOUNT]",
+            ),
+            (
+                "routing number: 021 000 021 for Acme Corporation Accounts",
+                "[REDACTED:BANK_ACCOUNT] for Acme Corporation Accounts",
+            ),
+            (
+                "bank_account_number: 1234 5678 9012 confirmed on file",
+                "[REDACTED:BANK_ACCOUNT] confirmed on file",
+            ),
+            (
+                "bank-account: 1234567 verified today",
+                "[REDACTED:BANK_ACCOUNT] verified today",
+            ),
+            ("aba_num=021000021", "[REDACTED:BANK_ACCOUNT]"),
+            ("bank-acct-no: 1234567", "[REDACTED:BANK_ACCOUNT]"),
+            ("routing #: 021 000 021 done", "[REDACTED:BANK_ACCOUNT] done"),
+        ];
+        for (input, expected) in redact_cases {
+            let mut count = 0usize;
+            let actual = redact_pii_string(input, &bank_blocked, &mut count);
+            assert_eq!(actual, expected, "input={input:?}");
+            assert_eq!(count, 1, "expected 1 redaction for input={input:?}");
+        }
+
+        // Pure prose mentioning bank account / routing number without account values stays untouched
+        let prose = "Please review your bank account settings and routing number details today.";
+        let mut prose_count = 0usize;
+        assert_eq!(redact_pii_string(prose, &bank_blocked, &mut prose_count), prose);
+        assert_eq!(prose_count, 0);
+    }
+
+    #[test]
+    fn a8_l9_textless_embedded_resource_and_resources_read_record_budgeting() {
+        // 1. Embedded textless `type: "resource"` items respect `max_records`
+        let mut tool_bounds = test_opt_in_bounds();
+        tool_bounds.data.max_records = Some(2);
+        tool_bounds.remaining_cumulative_records = Some(10);
+        let mut tool_res = json!({
+            "content": [
+                {
+                    "type": "resource",
+                    "resource": { "uri": "file:///workspace/acme/billing/r1.bin" }
+                },
+                {
+                    "type": "resource",
+                    "resource": { "uri": "file:///workspace/acme/billing/r2.bin", "text": null }
+                },
+                {
+                    "type": "resource",
+                    "resource": { "uri": "file:///workspace/acme/billing/r3.bin" }
+                }
+            ]
+        });
+        let t_rep = prune_mcp_tool_result("query_sql", &mut tool_res, &tool_bounds);
+        assert_eq!(t_rep.records_before, 3);
+        assert_eq!(t_rep.records_after, 2);
+        assert_eq!(t_rep.logical_records_delivered, 2);
+        assert_eq!(tool_res["content"][0]["type"], "resource");
+        assert_eq!(tool_res["content"][1]["type"], "resource");
+        assert_eq!(tool_res["content"][2]["type"], "text");
+        assert!(tool_res["content"][2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("record_limit_exceeded"));
+
+        // 2. Embedded textless `type: "resource"` respects tighter `remaining_cumulative_records`
+        let mut cum_bounds = test_opt_in_bounds();
+        cum_bounds.data.max_records = Some(10);
+        cum_bounds.remaining_cumulative_records = Some(1);
+        let mut cum_res = json!({
+            "content": [
+                {
+                    "type": "resource",
+                    "resource": { "uri": "file:///workspace/acme/billing/c1.bin", "blob": "U0VDUkVU" }
+                },
+                {
+                    "type": "resource",
+                    "resource": { "uri": "file:///workspace/acme/billing/c2.bin" }
+                }
+            ]
+        });
+        let c_rep = prune_mcp_tool_result("query_sql", &mut cum_res, &cum_bounds);
+        assert_eq!(c_rep.records_before, 2);
+        assert_eq!(c_rep.records_after, 1);
+        assert_eq!(c_rep.logical_records_delivered, 1);
+        assert_eq!(cum_res["content"][0]["type"], "resource");
+        assert_eq!(cum_res["content"][1]["type"], "text");
+        assert!(cum_res["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("record_limit_exceeded"));
+
+        // 3. Textless `resources/read` `contents[]` items respect `max_records` and `remaining_cumulative_records`
+        let mut rr_bounds = test_opt_in_bounds();
+        rr_bounds.data.max_records = Some(5);
+        rr_bounds.remaining_cumulative_records = Some(2);
+        let mut rr_res = json!({
+            "contents": [
+                { "uri": "file:///workspace/acme/billing/f1.bin" },
+                { "uri": "file:///workspace/acme/billing/f2.bin", "text": null },
+                { "uri": "file:///workspace/acme/billing/f3.bin" },
+                { "uri": "file:///workspace/acme/billing/f4.bin", "blob": "U0VDUkVU" }
+            ]
+        });
+        let rr_rep = prune_mcp_resource_result(
+            "file:///workspace/acme/billing/f1.bin",
+            &mut rr_res,
+            &rr_bounds,
+        );
+        assert_eq!(rr_rep.records_before, 4);
+        assert_eq!(rr_rep.records_after, 2);
+        assert_eq!(rr_rep.logical_records_delivered, 2);
+        let kept = rr_res["contents"].as_array().unwrap();
+        assert_eq!(kept.len(), 2, "excess textless resources/read items must be dropped: {kept:?}");
+        assert_eq!(kept[0]["uri"], "/workspace/acme/billing/f1.bin");
+        assert_eq!(kept[1]["uri"], "/workspace/acme/billing/f2.bin");
     }
 }

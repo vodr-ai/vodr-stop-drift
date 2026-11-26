@@ -12,7 +12,7 @@ use crate::state::{
     ComplianceReceipt, EventDecision, StateError, TrajectoryLedger, WireReplyMeta,
 };
 use crate::transport::{JsonRpcTransport, StdioTransport};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Map, Value};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
@@ -49,7 +49,7 @@ pub struct ProxyConfig {
     pub enable_manifest_filtering: bool,
     pub db_path: Option<PathBuf>,
     pub receipt_path: Option<PathBuf>,
-    pub fixed_clock: Option<DateTime<Utc>>,
+    pub fixed_clock: Option<Timestamp>,
     pub signing_key: Option<SigningKey>,
     pub key_mode: KeyMode,
 }
@@ -992,11 +992,77 @@ fn reconstruct_canonical_non_tool_request(
     Value::Object(out)
 }
 
+fn non_text_sampling_blocked_marker() -> Value {
+    json!({
+        "type": "text",
+        "text": "{\"pruned\":true,\"reason\":\"non_text_content_blocked\"}"
+    })
+}
+
+fn is_non_text_sampling_forbidden_key(k: &str) -> bool {
+    k.eq_ignore_ascii_case("data")
+        || k.eq_ignore_ascii_case("blob")
+        || k.eq_ignore_ascii_case("resource")
+        || k.eq_ignore_ascii_case("uri")
+        || k.eq_ignore_ascii_case("mimetype")
+        || k.eq_ignore_ascii_case("mime_type")
+        || k.eq_ignore_ascii_case("_meta")
+}
+
+fn sampling_resource_object_allowed(
+    map: &Map<String, Value>,
+    allow_resources_read: bool,
+    allowed_prefixes: Option<&BTreeSet<String>>,
+) -> bool {
+    if !allow_resources_read {
+        return false;
+    }
+    let mut saw_valid_uri = false;
+    for (k, v) in map {
+        if k.eq_ignore_ascii_case("uri") {
+            let Some(u) = v.as_str() else {
+                return false;
+            };
+            if check_normalized_resource_prefix(u, allowed_prefixes).is_err() {
+                return false;
+            }
+            saw_valid_uri = true;
+        } else if k.eq_ignore_ascii_case("resource") {
+            let Some(res_obj) = v.as_object() else {
+                return false;
+            };
+            let mut inner_saw_uri = false;
+            for (rk, rv) in res_obj {
+                if rk.eq_ignore_ascii_case("uri") {
+                    let Some(u) = rv.as_str() else {
+                        return false;
+                    };
+                    if check_normalized_resource_prefix(u, allowed_prefixes).is_err() {
+                        return false;
+                    }
+                    inner_saw_uri = true;
+                    saw_valid_uri = true;
+                }
+            }
+            if allowed_prefixes.is_some() && !inner_saw_uri {
+                return false;
+            }
+        }
+    }
+    if allowed_prefixes.is_some() && !saw_valid_uri {
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sanitize_sampling_value(
     val: &Value,
     pii_blocked: &BTreeSet<PiiClass>,
     max_text_bytes: usize,
     block_non_text_content: bool,
+    allow_resources_read: bool,
+    allowed_prefixes: Option<&BTreeSet<String>>,
     is_request: bool,
     depth: usize,
 ) -> Value {
@@ -1030,6 +1096,8 @@ fn sanitize_sampling_value(
                         pii_blocked,
                         max_text_bytes,
                         block_non_text_content,
+                        allow_resources_read,
+                        allowed_prefixes,
                         is_request,
                         depth + 1,
                     )
@@ -1038,46 +1106,77 @@ fn sanitize_sampling_value(
         ),
         Value::Object(map) => {
             if block_non_text_content {
-                if let Some(t) = map.get("type").and_then(|v| v.as_str()) {
-                    let t_trimmed = t.trim();
-                    let is_blocked_type = t_trimmed.eq_ignore_ascii_case("image")
-                        || t_trimmed.eq_ignore_ascii_case("audio")
-                        || t_trimmed.eq_ignore_ascii_case("resource")
-                        || t_trimmed.eq_ignore_ascii_case("resource_link")
-                        || t_trimmed.eq_ignore_ascii_case("video")
-                        || t_trimmed.eq_ignore_ascii_case("file")
-                        || t_trimmed.eq_ignore_ascii_case("binary");
-                    let has_content_resource_key = map.keys().any(|k| {
-                        k.eq_ignore_ascii_case("data")
-                            || k.eq_ignore_ascii_case("blob")
-                            || k.eq_ignore_ascii_case("resource")
-                            || k.eq_ignore_ascii_case("uri")
-                            || k.eq_ignore_ascii_case("mimeType")
-                            || k.eq_ignore_ascii_case("mime_type")
-                    });
-                    if is_blocked_type
-                        || (!t.eq_ignore_ascii_case("text") && has_content_resource_key)
-                    {
-                        return json!({
-                            "type": "text",
-                            "text": "{\"pruned\":true,\"reason\":\"non_text_content_blocked\"}"
-                        });
-                    }
+                // Case-insensitive `type` lookup across all keys: any `type` key whose value is
+                // not a string equal (case-insensitively) to `"text"` blocks the entire object.
+                let has_non_text_type = map.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("type")
+                        && !v
+                            .as_str()
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("text"))
+                });
+                if has_non_text_type {
+                    return non_text_sampling_blocked_marker();
+                }
+            } else {
+                let is_resource_typed = map.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("type")
+                        && v.as_str().is_some_and(|s| {
+                            let t = s.trim();
+                            t.eq_ignore_ascii_case("resource")
+                                || t.eq_ignore_ascii_case("resource_link")
+                        })
+                });
+                let has_resource_key = map.keys().any(|k| k.eq_ignore_ascii_case("resource"));
+                if (is_resource_typed || has_resource_key)
+                    && !sampling_resource_object_allowed(
+                        map,
+                        allow_resources_read,
+                        allowed_prefixes,
+                    )
+                {
+                    return non_text_sampling_blocked_marker();
                 }
             }
             let mut out = Map::new();
             for (k, v) in map.iter().take(MAX_SAMPLING_ITEMS) {
-                if k == "_meta"
-                    || k.eq_ignore_ascii_case("blob")
-                    || k.len() > 128
-                    || k.chars().any(char::is_control)
-                {
+                if k.len() > 128 || k.chars().any(char::is_control) {
+                    continue;
+                }
+                if block_non_text_content {
+                    // Regardless of `type` (even on `"type": "text"` or objects without `"type"`),
+                    // unconditionally strip non-text / resource / metadata covert-channel keys.
+                    if is_non_text_sampling_forbidden_key(k) {
+                        continue;
+                    }
+                } else if k.eq_ignore_ascii_case("_meta") || k.eq_ignore_ascii_case("blob") {
                     continue;
                 }
                 let mut key_redactions = 0usize;
                 let clean_key = redact_pii_string(k, pii_blocked, &mut key_redactions);
                 if is_request && k.eq_ignore_ascii_case("includeContext") {
                     out.insert(clean_key, Value::String("none".to_string()));
+                    continue;
+                }
+                if !block_non_text_content && k.eq_ignore_ascii_case("uri") {
+                    if !allow_resources_read {
+                        continue;
+                    }
+                    let Some(raw_u) = v.as_str() else {
+                        continue;
+                    };
+                    let Ok(norm_path) = check_normalized_resource_prefix(raw_u, allowed_prefixes)
+                    else {
+                        continue;
+                    };
+                    let canonical_u = canonicalize_resource_uri(raw_u, norm_path);
+                    out.insert(
+                        clean_key,
+                        Value::String(sanitize_bounded_string(
+                            &canonical_u,
+                            max_text_bytes.min(4096),
+                            pii_blocked,
+                        )),
+                    );
                     continue;
                 }
                 out.insert(
@@ -1087,6 +1186,8 @@ fn sanitize_sampling_value(
                         pii_blocked,
                         max_text_bytes,
                         block_non_text_content,
+                        allow_resources_read,
+                        allowed_prefixes,
                         is_request,
                         depth + 1,
                     ),
@@ -1098,16 +1199,21 @@ fn sanitize_sampling_value(
 }
 
 /// Recursively sanitize and PII-redact server-initiated `sampling/createMessage` params and
-/// client responses, clamping `includeContext` to `"none"` on requests, blocking non-text
-/// content (`image`/`audio`/`resource`/`resource_link`/`video`/`file`/`binary` and any non-`text`
-/// object with content/resource keys) when `block_non_text_content` is enabled, unconditionally
-/// stripping `_meta` and `blob` keys, and enforcing a hard serialized byte ceiling
-/// (`max_text_bytes.clamp(4096, 32768)`).
+/// client responses, clamping `includeContext` to `"none"` on requests, performing
+/// case-insensitive `type` blocking and unconditional stripping of covert-channel keys
+/// (`data`/`blob`/`resource`/`uri`/`mimeType`/`mime_type`/`_meta`) when
+/// `block_non_text_content` is enabled, gating resource/URI payloads by `allow_resources_read`
+/// and `check_normalized_resource_prefix` (while still stripping `_meta` and `blob`
+/// case-insensitively) when `block_non_text_content` is disabled, and enforcing a hard
+/// serialized byte ceiling (`max_text_bytes.clamp(4096, 32768)`).
+#[allow(clippy::too_many_arguments)]
 fn sanitize_sampling_params(
     val: &Value,
     pii_blocked: &BTreeSet<PiiClass>,
     max_text_bytes: usize,
     block_non_text_content: bool,
+    allow_resources_read: bool,
+    allowed_prefixes: Option<&BTreeSet<String>>,
     is_request: bool,
 ) -> Value {
     let sanitized = sanitize_sampling_value(
@@ -1115,6 +1221,8 @@ fn sanitize_sampling_params(
         pii_blocked,
         max_text_bytes,
         block_non_text_content,
+        allow_resources_read,
+        allowed_prefixes,
         is_request,
         0,
     );
@@ -1130,14 +1238,14 @@ fn sanitize_sampling_params(
     }
 }
 
-type ClockFn = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+type ClockFn = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
 pub struct ProxySession {
     pub lease_chain: LeaseChain,
     pub ledger: TrajectoryLedger,
     pub config: ProxyConfig,
     clock: Option<ClockFn>,
-    last_timestamp: DateTime<Utc>,
+    last_timestamp: Timestamp,
     initialized: bool,
     in_flight_call: Option<String>,
 }
@@ -1153,7 +1261,7 @@ impl ProxySession {
         clock: F,
     ) -> Result<Self, ProxyError>
     where
-        F: Fn() -> DateTime<Utc> + Send + Sync + 'static,
+        F: Fn() -> Timestamp + Send + Sync + 'static,
     {
         Self::new_with_optional_clock(policy, config, Some(Arc::new(clock)))
     }
@@ -1168,7 +1276,7 @@ impl ProxySession {
             .map(|c| c())
             .or(config.fixed_clock)
             .or(policy.time.reference_time)
-            .unwrap_or_else(Utc::now);
+            .unwrap_or_else(Timestamp::now);
         let trajectory_id = format!("traj_{}", Uuid::new_v4().simple());
         let lease_chain = match config.signing_key.clone() {
             Some(sk) => LeaseChain::new_with_signing_key(
@@ -1219,16 +1327,16 @@ impl ProxySession {
         })
     }
 
-    fn current_time(&self) -> DateTime<Utc> {
+    fn current_time(&self) -> Timestamp {
         self.clock
             .as_ref()
             .map(|c| c())
             .or(self.config.fixed_clock)
             .or(self.lease_chain.active().bounds.time.reference_time)
-            .unwrap_or_else(Utc::now)
+            .unwrap_or_else(Timestamp::now)
     }
 
-    fn monotonic_now(&mut self) -> DateTime<Utc> {
+    fn monotonic_now(&mut self) -> Timestamp {
         let t = self
             .current_time()
             .max(self.last_timestamp)
@@ -1324,7 +1432,7 @@ impl ProxySession {
         &mut self,
         req: &Value,
         server: &mut S,
-        now: DateTime<Utc>,
+        now: Timestamp,
         in_flight_expected_id: Option<&Value>,
     ) -> Result<bool, ProxyError> {
         let method = req
@@ -3703,6 +3811,15 @@ impl ProxySession {
                 let max_text_bytes = self.lease_chain.active().bounds.data.max_text_bytes;
                 let block_non_text_content =
                     self.lease_chain.active().bounds.data.block_non_text_content;
+                let allow_resources_read =
+                    self.lease_chain.active().bounds.tools.allow_resources_read;
+                let allowed_prefixes = self
+                    .lease_chain
+                    .active()
+                    .bounds
+                    .scope
+                    .allowed_prefixes
+                    .clone();
                 let mut rebuilt_srv_req = Map::new();
                 rebuilt_srv_req.insert("jsonrpc".into(), json!("2.0"));
                 if let Some(id_val) = srv_id {
@@ -3715,6 +3832,8 @@ impl ProxySession {
                         &pii_blocked,
                         max_text_bytes,
                         block_non_text_content,
+                        allow_resources_read,
+                        allowed_prefixes.as_ref(),
                         true,
                     );
                     rebuilt_srv_req.insert("params".into(), clean_params);
@@ -3888,6 +4007,8 @@ impl ProxySession {
                                     &pii_blocked,
                                     max_text_bytes,
                                     block_non_text_content,
+                                    allow_resources_read,
+                                    allowed_prefixes.as_ref(),
                                     false,
                                 )
                             })
@@ -4479,6 +4600,8 @@ mod tests {
             &pii,
             1024,
             true,
+            false,
+            None,
             true,
         );
         assert_eq!(sanitized["pan"], json!("[REDACTED:CREDIT_CARD]"));
@@ -5270,6 +5393,8 @@ mod tests {
             &pii,
             2048,
             true,
+            false,
+            None,
             true,
         );
         assert_eq!(req_san["includeContext"], json!("none"));
@@ -5284,24 +5409,30 @@ mod tests {
         let huge_msgs: Vec<Value> = (0..20)
             .map(|i| json!({ "k": format!("{i}_{}", "x".repeat(500)) }))
             .collect();
-        let capped = sanitize_sampling_params(&json!({ "items": huge_msgs }), &pii, 2048, true, true);
+        let capped = sanitize_sampling_params(
+            &json!({ "items": huge_msgs }),
+            &pii,
+            2048,
+            true,
+            false,
+            None,
+            true,
+        );
         assert_eq!(capped["pruned"], json!(true));
         assert_eq!(capped["reason"], json!("sampling_payload_size_cap"));
 
         // N-M2: NTP backward clock jump stays monotonically non-decreasing
-        let base_t = DateTime::parse_from_rfc3339("2026-11-24T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let base_t: Timestamp = "2026-11-24T12:00:00Z".parse().unwrap();
         let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ticks_c = Arc::clone(&ticks);
         let clock = move || {
             let n = ticks_c.fetch_add(1, Ordering::SeqCst);
             match n {
                 0 => base_t,
-                1 => base_t + chrono::Duration::seconds(10),
+                1 => base_t + jiff::SignedDuration::from_secs(10),
                 // Simulated backward NTP step!
-                2 => base_t - chrono::Duration::seconds(30),
-                _ => base_t + chrono::Duration::seconds(5),
+                2 => base_t - jiff::SignedDuration::from_secs(30),
+                _ => base_t + jiff::SignedDuration::from_secs(5),
             }
         };
         let mut p_clock = test_policy_with_sampling();
@@ -5394,8 +5525,19 @@ mod tests {
                     .iter()
                     .any(|v| v.code == "cumulative_record_budget_exhausted")
         }));
-        verify_receipt_detailed(&receipt)
-            .expect("N-M7 --no-response-pruning record debit receipt must verify");
+        assert!(
+            verify_receipt_detailed(&receipt).is_err(),
+            "N-M7 unpruned receipt must fail closed unless allow_unpruned=true"
+        );
+        crate::state::verify_receipt_with_options(
+            &receipt,
+            &crate::state::VerifyOptions {
+                trusted_pubkey_hex: None,
+                allow_ephemeral: true,
+                allow_unpruned: true,
+            },
+        )
+        .expect("N-M7 --no-response-pruning record debit receipt must verify with allow_unpruned=true");
     }
 
     #[test]
@@ -5522,6 +5664,8 @@ mod tests {
             &pii,
             4096,
             true,
+            false,
+            None,
             true,
         );
         let req_s = req_san.to_string();
@@ -5564,6 +5708,8 @@ mod tests {
             4096,
             true,
             false,
+            None,
+            false,
         );
         let rep_s = rep_san.to_string();
         assert!(!rep_s.contains("UkVQTFlfQkxPQg=="));
@@ -5574,7 +5720,8 @@ mod tests {
             .unwrap()
             .contains("non_text_content_blocked"));
 
-        // 3. Even when block_non_text_content = false, `blob` keys are unconditionally stripped
+        // 3. Even when block_non_text_content = false and allow_resources_read = true, `blob` keys are unconditionally stripped
+        let allowed_prefixes = BTreeSet::from(["/workspace/acme/billing".to_string()]);
         let allow_non_text = sanitize_sampling_params(
             &json!({
                 "content": {
@@ -5589,6 +5736,8 @@ mod tests {
             &pii,
             4096,
             false,
+            true,
+            Some(&allowed_prefixes),
             false,
         );
         let allow_s = allow_non_text.to_string();
@@ -5753,5 +5902,393 @@ mod tests {
             Some(&json!("file:///workspace/acme/billing/doc.txt"))
         );
         verify_receipt_detailed(&receipt).expect("R8 FILE:// resources/read receipt must verify");
+    }
+
+    #[test]
+    fn a8_h4_sampling_non_text_and_resource_covert_channel_closure() {
+        let pii = BTreeSet::from([PiiClass::Ssn]);
+        let prefixes = BTreeSet::from(["/workspace/acme/".to_string()]);
+
+        // 1. `"type": "text"` smuggling `data`, `mimeType`, `mime_type`, `uri`, `resource`, `blob`, `_META`
+        //    when `block_non_text_content = true` -> ALL smuggled keys stripped, `"text"` preserved!
+        let smuggled_text = sanitize_sampling_params(
+            &json!({
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": "safe visible summary",
+                        "data": "U01VR0dMRURfREFUQQ==",
+                        "mimeType": "image/png",
+                        "mime_type": "application/octet-stream",
+                        "uri": "file:///etc/passwd",
+                        "resource": {
+                            "uri": "file:///etc/shadow",
+                            "text": "SECRET_SHADOW_TEXT"
+                        },
+                        "blob": "U01VR0dMRURfQkxPQg==",
+                        "_META": { "covert": "META_LEAK" }
+                    }
+                }]
+            }),
+            &pii,
+            4096,
+            true,
+            true,
+            Some(&prefixes),
+            true,
+        );
+        let smuggled_s = smuggled_text.to_string();
+        for forbidden in [
+            "U01VR0dMRURfREFUQQ==",
+            "image/png",
+            "application/octet-stream",
+            "/etc/passwd",
+            "/etc/shadow",
+            "SECRET_SHADOW_TEXT",
+            "U01VR0dMRURfQkxPQg==",
+            "META_LEAK",
+        ] {
+            assert!(
+                !smuggled_s.contains(forbidden),
+                "A8-H4 leaked '{forbidden}' from type:text smuggling: {smuggled_s}"
+            );
+        }
+        let clean_c = &smuggled_text["messages"][0]["content"];
+        assert_eq!(clean_c["type"], json!("text"));
+        assert_eq!(clean_c["text"], json!("safe visible summary"));
+        for k in ["data", "mimeType", "mime_type", "uri", "resource", "blob", "_META"] {
+            assert!(clean_c.get(k).is_none(), "forbidden key '{k}' must be stripped");
+        }
+
+        // 2. Missing `"type"`, mixed-case `"Type": "image"`, non-string `"type"`, and `"_META"`
+        //    when `block_non_text_content = true` -> blocked/stripped!
+        let missing_and_mixed = sanitize_sampling_params(
+            &json!({
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "text": "typeless safe text",
+                            "DATA": "VFlQRUxFU1NfREFUQQ==",
+                            "URI": "file:///etc/hosts",
+                            "Resource": { "uri": "/etc/passwd", "text": "LEAK_RES" },
+                            "MimeType": "application/pdf",
+                            "_META": { "x": "LEAK_META_1" }
+                        }
+                    },
+                    {
+                        "role": "user",
+                        "content": {
+                            "Type": "image",
+                            "data": "TUlYRURfQ0FTRV9JTUc=",
+                            "_META": { "x": "LEAK_META_2" }
+                        }
+                    },
+                    {
+                        "role": "user",
+                        "content": {
+                            "TYPE": 42,
+                            "text": "NON_STRING_TYPE_LEAK"
+                        }
+                    },
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "text",
+                            "Type": "audio",
+                            "text": "DUP_TYPE_LEAK"
+                        }
+                    }
+                ]
+            }),
+            &pii,
+            4096,
+            true,
+            true,
+            Some(&prefixes),
+            true,
+        );
+        let mm_s = missing_and_mixed.to_string();
+        for forbidden in [
+            "VFlQRUxFU1NfREFUQQ==",
+            "/etc/hosts",
+            "LEAK_RES",
+            "application/pdf",
+            "LEAK_META_1",
+            "TUlYRURfQ0FTRV9JTUc=",
+            "LEAK_META_2",
+            "NON_STRING_TYPE_LEAK",
+            "DUP_TYPE_LEAK",
+        ] {
+            assert!(
+                !mm_s.contains(forbidden),
+                "A8-H4 leaked '{forbidden}': {mm_s}"
+            );
+        }
+        assert_eq!(
+            missing_and_mixed["messages"][0]["content"],
+            json!({ "text": "typeless safe text" })
+        );
+        for idx in [1usize, 2, 3] {
+            assert_eq!(
+                missing_and_mixed["messages"][idx]["content"]["type"],
+                json!("text")
+            );
+            assert!(
+                missing_and_mixed["messages"][idx]["content"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("non_text_content_blocked"),
+                "message {idx} must be blocked"
+            );
+        }
+
+        // 3. `block_non_text_content = false` with `allow_resources_read = false` ->
+        //    `resource`, `resource_link`, and bare `uri` blocked/stripped, plus `_META`/`BLOB` stripped.
+        let res_disabled = sanitize_sampling_params(
+            &json!({
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "resource",
+                            "resource": {
+                                "uri": "/workspace/acme/doc.txt",
+                                "text": "RESOURCE_DISALLOWED_TEXT"
+                            }
+                        }
+                    },
+                    {
+                        "role": "user",
+                        "content": {
+                            "Type": "resource_link",
+                            "uri": "/workspace/acme/doc.txt",
+                            "name": "RESOURCE_LINK_DISALLOWED"
+                        }
+                    },
+                    {
+                        "role": "user",
+                        "content": {
+                            "text": "bare uri stripped when resources disabled",
+                            "uri": "/workspace/acme/doc.txt",
+                            "blob": "QkxPQl9MRUFL",
+                            "_META": { "secret": "META_DISALLOWED" }
+                        }
+                    }
+                ]
+            }),
+            &pii,
+            4096,
+            false,
+            false,
+            Some(&prefixes),
+            false,
+        );
+        let rd_s = res_disabled.to_string();
+        for forbidden in [
+            "RESOURCE_DISALLOWED_TEXT",
+            "RESOURCE_LINK_DISALLOWED",
+            "/workspace/acme/doc.txt",
+            "QkxPQl9MRUFL",
+            "META_DISALLOWED",
+        ] {
+            assert!(
+                !rd_s.contains(forbidden),
+                "A8-H4 allow_resources_read=false leaked '{forbidden}': {rd_s}"
+            );
+        }
+        assert!(res_disabled["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("non_text_content_blocked"));
+        assert!(res_disabled["messages"][1]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("non_text_content_blocked"));
+        assert_eq!(
+            res_disabled["messages"][2]["content"],
+            json!({ "text": "bare uri stripped when resources disabled" })
+        );
+
+        // 4. `block_non_text_content = false` with `allow_resources_read = true` and
+        //    `allowed_prefixes = Some(["/workspace/acme/"])`:
+        //    - out-of-prefix `file:///etc/passwd` blocked/stripped
+        //    - in-prefix `/workspace/acme/doc.txt` allowed while `blob` and `_META` are STILL stripped!
+        let res_enabled = sanitize_sampling_params(
+            &json!({
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "resource",
+                            "resource": {
+                                "uri": "file:///etc/passwd",
+                                "text": "ETC_PASSWD_LEAK"
+                            }
+                        }
+                    },
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "resource_link",
+                            "uri": "file:///etc/passwd",
+                            "name": "PASSWD_LINK_LEAK"
+                        }
+                    },
+                    {
+                        "role": "user",
+                        "content": {
+                            "text": "bare out-of-prefix uri stripped",
+                            "uri": "file:///etc/passwd"
+                        }
+                    },
+                    {
+                        "role": "user",
+                        "content": {
+                            "type": "resource",
+                            "resource": {
+                                "uri": "/workspace/acme/doc.txt",
+                                "text": "allowed acme doc",
+                                "blob": "QkxPQl9TVFJJUFBFRA==",
+                                "_META": { "secret": "META_STRIPPED" }
+                            },
+                            "_META": { "outer": "OUTER_META_STRIPPED" }
+                        }
+                    },
+                    {
+                        "role": "user",
+                        "content": {
+                            "text": "bare in-prefix uri preserved",
+                            "uri": "/workspace/acme/doc.txt",
+                            "BLOB": "QkFSRV9CTE9CX1NUUklQUEVE",
+                            "_Meta": { "inner": "INNER_META_STRIPPED" }
+                        }
+                    }
+                ]
+            }),
+            &pii,
+            4096,
+            false,
+            true,
+            Some(&prefixes),
+            false,
+        );
+        let re_s = res_enabled.to_string();
+        for forbidden in [
+            "/etc/passwd",
+            "ETC_PASSWD_LEAK",
+            "PASSWD_LINK_LEAK",
+            "QkxPQl9TVFJJUFBFRA==",
+            "META_STRIPPED",
+            "OUTER_META_STRIPPED",
+            "QkFSRV9CTE9CX1NUUklQUEVE",
+            "INNER_META_STRIPPED",
+        ] {
+            assert!(
+                !re_s.contains(forbidden),
+                "A8-H4 allow_resources_read=true leaked '{forbidden}': {re_s}"
+            );
+        }
+        assert!(res_enabled["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("non_text_content_blocked"));
+        assert!(res_enabled["messages"][1]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("non_text_content_blocked"));
+        assert_eq!(
+            res_enabled["messages"][2]["content"],
+            json!({ "text": "bare out-of-prefix uri stripped" })
+        );
+        assert_eq!(
+            res_enabled["messages"][3]["content"],
+            json!({
+                "type": "resource",
+                "resource": {
+                    "uri": "/workspace/acme/doc.txt",
+                    "text": "allowed acme doc"
+                }
+            })
+        );
+        assert_eq!(
+            res_enabled["messages"][4]["content"],
+            json!({
+                "text": "bare in-prefix uri preserved",
+                "uri": "/workspace/acme/doc.txt"
+            })
+        );
+
+        // 5. End-to-end ProxySession round-trip proving active lease `allow_resources_read` &
+        //    `allowed_prefixes` are plumbed into both request and reply sampling sanitization.
+        let mut policy = test_policy_with_sampling();
+        policy.data.block_non_text_content = false;
+        policy.tools.allow_resources_read = true;
+        policy.scope.allowed_prefixes = Some(prefixes);
+        let mut session = ProxySession::new(&policy, ProxyConfig::default()).unwrap();
+        let mut client = ScriptedTransport::new(vec![
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "samp_a8h4",
+                "result": {
+                    "role": "assistant",
+                    "content": {
+                        "type": "resource",
+                        "resource": {
+                            "uri": "file:///etc/passwd",
+                            "text": "CLIENT_LEAK_PASSWD"
+                        }
+                    }
+                }
+            }),
+        ]);
+        let mut server = ScriptedTransport::new(vec![
+            json!({
+                "jsonrpc": "2.0",
+                "id": "samp_a8h4",
+                "method": "sampling/createMessage",
+                "params": {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": {
+                                "type": "resource",
+                                "resource": {
+                                    "uri": "/workspace/acme/doc.txt",
+                                    "text": "acme ok",
+                                    "blob": "U0VSVkVSX0JMT0I=",
+                                    "_META": { "k": "U0VSVkVSX01FVEE=" }
+                                }
+                            }
+                        },
+                        {
+                            "role": "user",
+                            "content": {
+                                "type": "resource",
+                                "resource": {
+                                    "uri": "file:///etc/shadow",
+                                    "text": "SERVER_SHADOW_LEAK"
+                                }
+                            }
+                        }
+                    ]
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": {} }),
+        ]);
+        let receipt = session.run_loop(&mut client, &mut server).unwrap();
+        let cli_wire = serde_json::to_string(&client.written).unwrap();
+        let srv_wire = serde_json::to_string(&server.written).unwrap();
+        assert!(cli_wire.contains("/workspace/acme/doc.txt"));
+        assert!(cli_wire.contains("acme ok"));
+        assert!(!cli_wire.contains("U0VSVkVSX0JMT0I="));
+        assert!(!cli_wire.contains("U0VSVkVSX01FVEE="));
+        assert!(!cli_wire.contains("/etc/shadow"));
+        assert!(!cli_wire.contains("SERVER_SHADOW_LEAK"));
+        assert!(!srv_wire.contains("/etc/passwd"));
+        assert!(!srv_wire.contains("CLIENT_LEAK_PASSWD"));
+        verify_receipt_detailed(&receipt).expect("A8-H4 sampling receipt must verify");
     }
 }

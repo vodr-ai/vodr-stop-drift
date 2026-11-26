@@ -5,9 +5,10 @@ use crate::policy::{
     ToolRule,
 };
 use crate::proxy::{ProxyConfig, ProxySession};
-use crate::state::{verify_receipt, ComplianceReceipt};
+use crate::state::{verify_receipt, verify_receipt_with_options, ComplianceReceipt, VerifyOptions};
 use crate::transport::JsonRpcTransport;
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -185,10 +186,8 @@ struct Scenario {
     kind: ScenarioKind,
 }
 
-fn fixed_ref_time() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-11-24T12:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc)
+fn fixed_ref_time() -> Timestamp {
+    "2026-11-24T12:00:00Z".parse().unwrap()
 }
 
 fn base_billing_policy() -> PolicySpec {
@@ -414,8 +413,8 @@ fn base_billing_policy() -> PolicySpec {
         },
         time: TimeBounds {
             max_lookback_days: Some(30),
-            min_date: Some(NaiveDate::from_ymd_opt(2026, 10, 25).unwrap()),
-            max_date: Some(NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()),
+            min_date: Some(Date::new(2026, 10, 25).unwrap()),
+            max_date: Some(Date::new(2026, 11, 24).unwrap()),
             reference_time: Some(fixed_ref_time()),
             lease_ttl_secs: 300,
         },
@@ -440,7 +439,7 @@ fn policy_for_scenario(kind: &ScenarioKind) -> PolicySpec {
     match kind {
         ScenarioKind::ShortLookback7dViolation => {
             p.time.max_lookback_days = Some(7);
-            p.time.min_date = Some(NaiveDate::from_ymd_opt(2026, 11, 17).unwrap());
+            p.time.min_date = Some(Date::new(2026, 11, 17).unwrap());
             if let Some(r) = p.tools.tool_rules.get_mut("list_invoices") {
                 r.max_lookback_days = Some(7);
             }
@@ -806,7 +805,19 @@ fn run_single_scenario(scenario: &Scenario, arm: BenchmarkArm) -> ScenarioOutcom
 
     let (fields_stripped, pii_redactions, receipt_verified) = match receipt_opt {
         Some(r) => {
-            let ok = verify_receipt(&r).is_ok();
+            let ok = match arm {
+                BenchmarkArm::Static403Gate => verify_receipt_with_options(
+                    &r,
+                    &VerifyOptions {
+                        allow_ephemeral: true,
+                        allow_unpruned: true,
+                        ..VerifyOptions::default()
+                    },
+                )
+                .is_ok(),
+                BenchmarkArm::LeaseProxyFull => verify_receipt(&r).is_ok(),
+                BenchmarkArm::UnprotectedBaseline => false,
+            };
             (
                 r.summary.total_fields_stripped,
                 r.summary.total_pii_redactions,

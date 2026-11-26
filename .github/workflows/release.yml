@@ -1,0 +1,173 @@
+# Tag-gated cross-platform release build for lease-proxy (Vodr Stop Drift).
+# Triggered strictly by version tags (vX.Y.Z matching Cargo.toml) or manual dispatch;
+# never runs on pull requests. Produces verified SHA256SUMS and a draft GitHub release.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-14, ext: "", archive: tar.gz, run_tests: true }
+          - { target: x86_64-apple-darwin, os: macos-14, ext: "", archive: tar.gz, run_tests: false }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, ext: "", archive: tar.gz, run_tests: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04, ext: "", archive: tar.gz, run_tests: false }
+          - { target: x86_64-pc-windows-msvc, os: windows-2022, ext: ".exe", archive: zip, run_tests: true }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Tag must match Cargo.toml version
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::tag $RELEASE_TAG does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target "${{ matrix.target }}"
+          rustup default stable
+
+      - name: Linux arm64 cross compiler
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+            echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch locked dependencies
+        shell: bash
+        run: cargo fetch --locked --target "${{ matrix.target }}"
+
+      - name: Clippy
+        if: matrix.run_tests
+        shell: bash
+        run: cargo clippy --all-targets --offline --locked -- -D warnings
+
+      - name: Run non-daemon test suites
+        if: matrix.run_tests
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --offline --locked \
+            --lib \
+            --bins \
+            --test integration \
+            --test security_hardening \
+            --test property_fuzz \
+            --test external_audit_probes \
+            --test sqlite_differential
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --offline --locked --target "${{ matrix.target }}"
+
+      - name: Package archive and checksum
+        shell: bash
+        run: |
+          mkdir -p dist
+          stage="$RUNNER_TEMP/lease-proxy-${{ matrix.target }}"
+          rm -rf "$stage"
+          mkdir -p "$stage/policies"
+          bin_name="lease-proxy${{ matrix.ext }}"
+          cp "target/${{ matrix.target }}/release/$bin_name" "$stage/$bin_name"
+          if [ -z "${{ matrix.ext }}" ]; then
+            chmod 755 "$stage/$bin_name"
+          fi
+          cp LICENSE NOTICE README.md "$stage/"
+          cp policies/billing_minimal.toml "$stage/policies/"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            archive="lease-proxy-${{ matrix.target }}.zip"
+            (cd "$stage" && 7z a "$OLDPWD/dist/$archive" .)
+          else
+            archive="lease-proxy-${{ matrix.target }}.tar.gz"
+            tar -czf "dist/$archive" -C "$stage" .
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            digest="$(sha256sum "dist/$archive" | awk '{print $1}')"
+          else
+            digest="$(shasum -a 256 "dist/$archive" | awk '{print $1}')"
+          fi
+          printf '%s  %s\n' "$digest" "$archive" > "dist/$archive.sha256"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lease-proxy-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  draft-release:
+    name: draft release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: lease-proxy-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums
+        shell: bash
+        run: |
+          cd dist
+          for f in lease-proxy-*.sha256; do
+            name="${f%.sha256}"
+            want="$(awk '{print $1}' "$f")"
+            got="$(sha256sum "$name" | awk '{print $1}')"
+            [ "$want" = "$got" ] || { echo "::error::checksum changed in transit for $name"; exit 1; }
+          done
+          cat lease-proxy-*.sha256 | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create draft GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          commit_sha="$(git rev-parse HEAD)"
+          notes="Built from commit ${commit_sha} of lease-proxy (Vodr Stop Drift). Verify downloaded archives against SHA256SUMS."
+          gh release create "$RELEASE_TAG" \
+            --draft \
+            --title "lease-proxy (Vodr Stop Drift) $RELEASE_TAG" \
+            --notes "$notes" \
+            dist/lease-proxy-*.tar.gz dist/lease-proxy-*.zip dist/SHA256SUMS

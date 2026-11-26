@@ -2,7 +2,8 @@ use crate::policy::{
     check_normalized_resource_prefix, ArgBindings, DataBounds, PolicySpec, ResponseMode,
     ScopeBounds, TimeBounds, ToolBounds, ToolKind, MAX_LEASE_TTL_SECS, MAX_LOOKBACK_DAYS,
 };
-use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use jiff::civil::Date;
+use jiff::{SignedDuration, Timestamp};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
@@ -349,9 +350,9 @@ pub struct AttenuationDelta {
     pub allowed_entities: Option<BTreeSet<String>>,
     pub allowed_prefixes: Option<BTreeSet<String>>,
     pub max_lookback_days: Option<i64>,
-    pub min_date: Option<NaiveDate>,
-    pub max_date: Option<NaiveDate>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub min_date: Option<Date>,
+    pub max_date: Option<Date>,
+    pub expires_at: Option<Timestamp>,
     pub decrement_tool_call: Option<String>,
     pub debit_records: usize,
     pub debit_bytes: usize,
@@ -372,8 +373,8 @@ struct LeaseCanonicalBody<'a> {
     policy_hash: &'a str,
     hop_index: u32,
     parent_hash: &'a str,
-    issued_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    issued_at: Timestamp,
+    expires_at: Timestamp,
     reason: &'a str,
     bounds: &'a ActiveBounds,
 }
@@ -385,8 +386,8 @@ pub struct CapabilityLease {
     pub policy_hash: String,
     pub hop_index: u32,
     pub parent_hash: String,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
+    pub expires_at: Timestamp,
     pub reason: String,
     pub bounds: ActiveBounds,
     pub lease_hash: String,
@@ -418,7 +419,7 @@ pub struct LeaseChain {
 }
 
 impl LeaseChain {
-    pub fn new(policy: &PolicySpec, trajectory_id: String, now: DateTime<Utc>) -> Self {
+    pub fn new(policy: &PolicySpec, trajectory_id: String, now: Timestamp) -> Self {
         let signing_key = SigningKey::generate(&mut OsRng);
         Self::new_with_signing_key(
             policy,
@@ -432,7 +433,7 @@ impl LeaseChain {
     pub fn new_deterministic(
         policy: &PolicySpec,
         trajectory_id: String,
-        now: DateTime<Utc>,
+        now: Timestamp,
         seed: [u8; 32],
     ) -> Self {
         let signing_key = SigningKey::from_bytes(&seed);
@@ -448,13 +449,13 @@ impl LeaseChain {
     pub fn new_with_signing_key(
         policy: &PolicySpec,
         trajectory_id: String,
-        now: DateTime<Utc>,
+        now: Timestamp,
         signing_key: SigningKey,
         key_mode: KeyMode,
     ) -> Self {
         let clamped_ttl_secs = policy.time.lease_ttl_secs.min(MAX_LEASE_TTL_SECS) as i64;
-        let expires_at = TimeDelta::try_seconds(clamped_ttl_secs)
-            .and_then(|delta| now.checked_add_signed(delta))
+        let expires_at = now
+            .checked_add(SignedDuration::from_secs(clamped_ttl_secs))
             .unwrap_or(now);
         let bounds = ActiveBounds::from_policy(policy);
         let mut root = CapabilityLease {
@@ -509,7 +510,7 @@ impl LeaseChain {
         &mut self,
         delta: AttenuationDelta,
         reason: impl Into<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<&CapabilityLease, LeaseError> {
         let prev = self.active().clone();
         let mut next_bounds = prev.bounds.clone();
@@ -787,7 +788,7 @@ impl LeaseChain {
     pub fn apply_untrusted_sublease_proposal(
         &mut self,
         proposal: AttenuationDelta,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<SubleaseMergeReport, LeaseError> {
         let cur = &self.active().bounds;
         let cur_exp = self.active().expires_at;
@@ -1128,7 +1129,7 @@ fn is_policy_sql_tool(bounds: &ActiveBounds, tool: &str) -> bool {
 }
 
 fn enforce_expects_entity(bounds: &ActiveBounds, tool: &str) -> bool {
-    if bounds.scope.allowed_entities.is_none() {
+    if bounds.scope.allowed_entities.is_none() && !bounds.scope.closed_world_entities {
         return false;
     }
     let rule = bounds.tools.tool_rules.get(tool);
@@ -1154,7 +1155,7 @@ fn enforce_expects_resource(bounds: &ActiveBounds, tool: &str) -> bool {
 }
 
 fn prune_expects_entity(bounds: &ActiveBounds, tool: &str) -> bool {
-    if bounds.scope.allowed_entities.is_none() {
+    if bounds.scope.allowed_entities.is_none() && !bounds.scope.closed_world_entities {
         return false;
     }
     let rule = bounds.tools.tool_rules.get(tool);
@@ -1191,9 +1192,9 @@ fn prune_expects_resource(bounds: &ActiveBounds, tool: &str) -> bool {
 
 pub fn verify_monotonic_step(
     prev: &ActiveBounds,
-    prev_exp: DateTime<Utc>,
+    prev_exp: Timestamp,
     next: &ActiveBounds,
-    next_exp: DateTime<Utc>,
+    next_exp: Timestamp,
 ) -> Result<(), LeaseError> {
     if next_exp > prev_exp {
         return Err(LeaseError::NonMonotonicWidening {
@@ -2164,7 +2165,6 @@ pub fn verify_monotonic_step(
 mod tests {
     use super::*;
     use crate::policy::{ScopeBounds, TimeBounds, ToolBounds};
-    use chrono::Duration;
 
     fn test_policy_with_fields(fields: &[&str]) -> PolicySpec {
         PolicySpec {
@@ -2202,8 +2202,8 @@ mod tests {
 
     #[test]
     fn r11_cannot_drop_camelcase_or_kebab_record_scope_keys_via_allowed_fields() {
-        let now = Utc::now();
-        let exp = now + Duration::seconds(300);
+        let now = Timestamp::now();
+        let exp = now + SignedDuration::from_secs(300);
 
         for (initial_fields, narrowed_fields, label) in [
             (&["id", "accountId"][..], &["id"][..], "camelCase entity key"),
@@ -2236,5 +2236,207 @@ mod tests {
         ]));
         let next_ok = ActiveBounds::from_policy(&test_policy_with_fields(&["id", "account_id"]));
         assert!(verify_monotonic_step(&prev_ok, exp, &next_ok, exp).is_ok());
+    }
+
+    #[test]
+    fn a8_h3_closed_world_entities_cannot_drop_entity_fields_from_allowed_fields() {
+        use crate::policy::ToolRule;
+
+        let now = Timestamp::now();
+        let exp = now + SignedDuration::from_secs(300);
+
+        // 1. Global data.allowed_fields: allowed_entities = None, closed_world_entities = true
+        //    must reject dropping entity keys under BOTH require_explicit_scope_args and
+        //    require_record_scope_keys (and via LeaseChain::attenuate).
+        for (req_explicit, req_record, expected_axis) in [
+            (true, false, "scope.require_explicit_scope_args"),
+            (false, true, "scope.require_record_scope_keys"),
+            (true, true, "scope.require_explicit_scope_args"),
+        ] {
+            for entity_key in ["account_id", "entity_id", "customer_id"] {
+                let mut prev_pol = test_policy_with_fields(&["id", entity_key]);
+                prev_pol.scope.allowed_entities = None;
+                prev_pol.scope.closed_world_entities = true;
+                prev_pol.scope.require_explicit_scope_args = req_explicit;
+                prev_pol.scope.require_record_scope_keys = req_record;
+
+                let mut next_pol = prev_pol.clone();
+                next_pol.data.allowed_fields = Some(BTreeSet::from(["id".to_string()]));
+
+                let prev = ActiveBounds::from_policy(&prev_pol);
+                let next = ActiveBounds::from_policy(&next_pol);
+                let res = verify_monotonic_step(&prev, exp, &next, exp);
+                assert!(
+                    matches!(
+                        res,
+                        Err(LeaseError::NonMonotonicWidening { axis, .. }) if axis == expected_axis
+                    ),
+                    "closed_world_entities=true must reject dropping global '{entity_key}' (req_explicit={req_explicit}, req_record={req_record}): got {res:?}"
+                );
+
+                // Also verify LeaseChain::attenuate rejects dropping the entity field
+                let mut chain = LeaseChain::new(&prev_pol, "traj_a8_h3_global".into(), now);
+                let att_res = chain.attenuate(
+                    AttenuationDelta {
+                        allowed_fields: Some(BTreeSet::from(["id".to_string()])),
+                        ..Default::default()
+                    },
+                    "drop_entity_field",
+                    now,
+                );
+                assert!(
+                    matches!(
+                        att_res,
+                        Err(LeaseError::NonMonotonicWidening { axis, .. }) if axis == expected_axis
+                    ),
+                    "LeaseChain::attenuate must reject dropping '{entity_key}' under closed_world_entities=true: got {att_res:?}"
+                );
+            }
+        }
+
+        // 2. Per-tool tool_rules[*].allowed_fields: allowed_entities = None, closed_world_entities = true
+        //    must reject dropping entity fields via tool_rules[tool].allowed_fields (both when global
+        //    allowed_fields is None and when inserting a narrowing ToolRule over global allowed_fields).
+        let mut prev_tool_pol = test_policy_with_fields(&["id"]);
+        prev_tool_pol.data.allowed_fields = None;
+        prev_tool_pol.scope.allowed_entities = None;
+        prev_tool_pol.scope.closed_world_entities = true;
+        prev_tool_pol.scope.require_explicit_scope_args = true;
+        prev_tool_pol.scope.require_record_scope_keys = true;
+        prev_tool_pol.tools.tool_rules.insert(
+            "fetch_records".into(),
+            ToolRule {
+                allowed_fields: Some(BTreeSet::from([
+                    "id".to_string(),
+                    "account_id".to_string(),
+                ])),
+                ..Default::default()
+            },
+        );
+
+        let mut next_tool_pol = prev_tool_pol.clone();
+        next_tool_pol
+            .tools
+            .tool_rules
+            .get_mut("fetch_records")
+            .unwrap()
+            .allowed_fields = Some(BTreeSet::from(["id".to_string()]));
+        let res_tool = verify_monotonic_step(
+            &ActiveBounds::from_policy(&prev_tool_pol),
+            exp,
+            &ActiveBounds::from_policy(&next_tool_pol),
+            exp,
+        );
+        assert!(
+            matches!(
+                res_tool,
+                Err(LeaseError::NonMonotonicWidening {
+                    axis: "scope.require_explicit_scope_args",
+                    ..
+                })
+            ),
+            "dropping account_id via tool_rules[*].allowed_fields must be rejected: got {res_tool:?}"
+        );
+
+        // Also test camelCase entity key in tool_rules[*].allowed_fields (checked by prune_expects_entity)
+        let mut prev_camel_pol = prev_tool_pol.clone();
+        prev_camel_pol.scope.require_explicit_scope_args = false;
+        prev_camel_pol
+            .tools
+            .tool_rules
+            .get_mut("fetch_records")
+            .unwrap()
+            .allowed_fields = Some(BTreeSet::from([
+            "id".to_string(),
+            "accountId".to_string(),
+        ]));
+        let mut next_camel_pol = prev_camel_pol.clone();
+        next_camel_pol
+            .tools
+            .tool_rules
+            .get_mut("fetch_records")
+            .unwrap()
+            .allowed_fields = Some(BTreeSet::from(["id".to_string()]));
+        let res_camel = verify_monotonic_step(
+            &ActiveBounds::from_policy(&prev_camel_pol),
+            exp,
+            &ActiveBounds::from_policy(&next_camel_pol),
+            exp,
+        );
+        assert!(
+            matches!(
+                res_camel,
+                Err(LeaseError::NonMonotonicWidening {
+                    axis: "scope.require_record_scope_keys",
+                    ..
+                })
+            ),
+            "dropping camelCase accountId via tool_rules[*].allowed_fields must be rejected: got {res_camel:?}"
+        );
+
+        // Inserting a ToolRule whose allowed_fields drops a globally allowed entity field must also fail
+        let mut prev_unruled = test_policy_with_fields(&["id", "account_id"]);
+        prev_unruled.scope.allowed_entities = None;
+        prev_unruled.scope.closed_world_entities = true;
+        prev_unruled.scope.require_explicit_scope_args = true;
+        prev_unruled.scope.require_record_scope_keys = true;
+        let mut next_inserted_rule = prev_unruled.clone();
+        next_inserted_rule.tools.tool_rules.insert(
+            "fetch_records".into(),
+            ToolRule {
+                allowed_fields: Some(BTreeSet::from(["id".to_string()])),
+                ..Default::default()
+            },
+        );
+        let res_inserted = verify_monotonic_step(
+            &ActiveBounds::from_policy(&prev_unruled),
+            exp,
+            &ActiveBounds::from_policy(&next_inserted_rule),
+            exp,
+        );
+        assert!(
+            matches!(
+                res_inserted,
+                Err(LeaseError::NonMonotonicWidening {
+                    axis: "scope.require_explicit_scope_args",
+                    ..
+                })
+            ),
+            "inserting ToolRule dropping global account_id under closed_world_entities=true must be rejected: got {res_inserted:?}"
+        );
+
+        // 3. Positive controls:
+        //    (a) retaining account_id while dropping a non-entity field succeeds
+        let mut prev_retain = prev_unruled.clone();
+        prev_retain.data.allowed_fields = Some(BTreeSet::from([
+            "id".to_string(),
+            "account_id".to_string(),
+            "total".to_string(),
+        ]));
+        let mut next_retain = prev_retain.clone();
+        next_retain.data.allowed_fields = Some(BTreeSet::from([
+            "id".to_string(),
+            "account_id".to_string(),
+        ]));
+        assert!(verify_monotonic_step(
+            &ActiveBounds::from_policy(&prev_retain),
+            exp,
+            &ActiveBounds::from_policy(&next_retain),
+            exp,
+        )
+        .is_ok());
+
+        //    (b) when BOTH allowed_entities = None AND closed_world_entities = false, dropping account_id succeeds
+        let mut prev_open = prev_unruled;
+        prev_open.scope.closed_world_entities = false;
+        let mut next_open = prev_open.clone();
+        next_open.data.allowed_fields = Some(BTreeSet::from(["id".to_string()]));
+        assert!(verify_monotonic_step(
+            &ActiveBounds::from_policy(&prev_open),
+            exp,
+            &ActiveBounds::from_policy(&next_open),
+            exp,
+        )
+        .is_ok());
     }
 }

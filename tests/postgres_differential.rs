@@ -1,5 +1,6 @@
-use chrono::{Duration, Timelike, Utc};
-use lease_proxy::policy::PolicySpec;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
+use lease_proxy::policy::{utc_date, PolicySpec};
 use lease_proxy::state::{verify_receipt_detailed, ComplianceReceipt};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -271,9 +272,7 @@ impl Drop for PgInstance {
 }
 
 fn d_ok() -> String {
-    (Utc::now().date_naive() - Duration::days(10))
-        .format("%Y-%m-%d")
-        .to_string()
+    (utc_date(Timestamp::now()) - 10.days()).to_string()
 }
 
 fn base_compliant_sql() -> String {
@@ -490,7 +489,7 @@ fn run_pg_proxy_session_calls(
 
 fn write_max_date_policy(dir: &Path, base_policy_path: &Path) -> PathBuf {
     let mut spec = PolicySpec::from_path(base_policy_path).unwrap();
-    spec.time.max_date = Some(Utc::now().date_naive());
+    spec.time.max_date = Some(utc_date(Timestamp::now()));
     let path = dir.join("max_date_probe_policy.toml");
     fs::write(&path, toml::to_string_pretty(&spec).unwrap()).unwrap();
     path
@@ -499,7 +498,7 @@ fn write_max_date_policy(dir: &Path, base_policy_path: &Path) -> PathBuf {
 fn write_timestamptz_policy(dir: &Path, base_policy_path: &Path) -> PathBuf {
     let mut spec = PolicySpec::from_path(base_policy_path).unwrap();
     spec.time.max_lookback_days = Some(30);
-    spec.time.max_date = Some(Utc::now().date_naive());
+    spec.time.max_date = Some(utc_date(Timestamp::now()));
     let allowed_fields: BTreeSet<String> = ["id", "account_id", "created_ts", "total", "status"]
         .into_iter()
         .map(String::from)
@@ -526,13 +525,9 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
 
     let base = base_compliant_sql();
     let ok_date = d_ok();
-    let today_str = Utc::now().date_naive().format("%Y-%m-%d").to_string();
-    let d_30_str = (Utc::now().date_naive() - Duration::days(30))
-        .format("%Y-%m-%d")
-        .to_string();
-    let d_31_str = (Utc::now().date_naive() - Duration::days(31))
-        .format("%Y-%m-%d")
-        .to_string();
+    let today_str = utc_date(Timestamp::now()).to_string();
+    let d_30_str = (utc_date(Timestamp::now()) - 30.days()).to_string();
+    let d_31_str = (utc_date(Timestamp::now()) - 31.days()).to_string();
 
     let cases: Vec<(&str, String, &str)> = vec![
         // 5 SQL controls + canonical spacing/casing control
@@ -1337,7 +1332,7 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
     // At/after 12:00 UTC, `Etc/GMT-14` (UTC+14) has PG CURRENT_DATE = today_utc + 1 (pulls +1d Row 6).
     // In BOTH halves of the UTC day, raw PG17 leaks the extra boundary row while lease-proxy's
     // plain-date rewriting prevents the shifted DB timezone from pulling any out-of-window row!
-    let utc_hour = Utc::now().hour();
+    let utc_hour = TimeZone::UTC.to_datetime(Timestamp::now()).hour();
     let (skew_tz, skew_sql, leaked_marker) = if utc_hour < 12 {
         (
             "Etc/GMT+12",
@@ -1409,10 +1404,8 @@ fn postgres17_audit7_c2_m7_h7_differential() {
     fs::write(&upstream_script, PG_MCP_UPSTREAM_PY).unwrap();
 
     let ok_date = d_ok();
-    let today_str = Utc::now().date_naive().format("%Y-%m-%d").to_string();
-    let d_30_str = (Utc::now().date_naive() - Duration::days(30))
-        .format("%Y-%m-%d")
-        .to_string();
+    let today_str = utc_date(Timestamp::now()).to_string();
+    let d_30_str = (utc_date(Timestamp::now()) - 30.days()).to_string();
 
     // =========================================================================
     // C2: PostgreSQL composite function-as-attribute (`t.to_json::text`,
@@ -1625,7 +1618,7 @@ fn postgres17_audit7_c2_m7_h7_differential() {
     // =========================================================================
     let mut h7_spec = PolicySpec::from_path(&base_policy_path).unwrap();
     h7_spec.time.max_lookback_days = Some(30);
-    h7_spec.time.max_date = Some(Utc::now().date_naive());
+    h7_spec.time.max_date = Some(utc_date(Timestamp::now()));
     let h7_fields: BTreeSet<String> = [
         "id",
         "account_id",

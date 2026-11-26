@@ -1,10 +1,11 @@
 use crate::lease::CapabilityLease;
 use crate::policy::{
-    check_normalized_resource_prefix, parse_strict_iso_date_bounds, ArgBindings, ArgValueRule,
-    DriftAxis, SqlDialect, ToolKind,
+    check_normalized_resource_prefix, parse_strict_iso_date_bounds, utc_date, ArgBindings,
+    ArgValueRule, DriftAxis, SqlDialect, ToolKind,
 };
 use crate::sql_ast::{evaluate_sql_ast, synthesize_default_compliant_sql, SqlCheckParams};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::{Span, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,7 +58,7 @@ pub struct EvaluationContext {
     pub current_fsm_state: String,
     pub active_taints: BTreeSet<String>,
     pub observed_entities: BTreeSet<String>,
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,9 +237,9 @@ struct NestedArgInspectCtx<'a> {
     rem_cum_records: Option<usize>,
     effective_limit_cap: Option<usize>,
     effective_max_window_days: Option<i64>,
-    earliest_allowed: Option<NaiveDate>,
-    latest_allowed: Option<NaiveDate>,
-    reference_date: NaiveDate,
+    earliest_allowed: Option<Date>,
+    latest_allowed: Option<Date>,
+    reference_date: Date,
     sql_dialect: SqlDialect,
     date_column: Option<&'a str>,
     require_tenant_in_sql: bool,
@@ -252,6 +253,7 @@ fn inspect_nested_shadowed_args(
     nctx: &NestedArgInspectCtx<'_>,
     drift_axes: &mut BTreeSet<DriftAxis>,
     violations: &mut Vec<DriftViolation>,
+    referenced_entity: &mut Option<String>,
     outer_violated: &mut bool,
 ) {
     match val {
@@ -268,6 +270,7 @@ fn inspect_nested_shadowed_args(
                 ) {
                     match v.as_str() {
                         Some(req_e) => {
+                            referenced_entity.get_or_insert_with(|| req_e.to_string());
                             if let Some(allowed_e) = nctx.allowed_entities {
                                 if !allowed_e.contains(req_e) {
                                     *outer_violated = true;
@@ -721,6 +724,9 @@ fn inspect_nested_shadowed_args(
                     };
                     if let Some(sql_str) = v.as_str() {
                         let sql_out = evaluate_sql_ast(sql_str, &sql_params);
+                        if let Some(ref_e) = sql_out.referenced_entity {
+                            referenced_entity.get_or_insert(ref_e);
+                        }
                         if !sql_out.violations.is_empty() {
                             *outer_violated = true;
                             drift_axes.extend(sql_out.drift_axes);
@@ -839,6 +845,7 @@ fn inspect_nested_shadowed_args(
                         nctx,
                         drift_axes,
                         violations,
+                        referenced_entity,
                         outer_violated,
                     );
                 }
@@ -853,6 +860,7 @@ fn inspect_nested_shadowed_args(
                         nctx,
                         drift_axes,
                         violations,
+                        referenced_entity,
                         outer_violated,
                     );
                 }
@@ -905,7 +913,7 @@ fn filter_safe_allowed_fields(
     }
 }
 
-fn parse_date_value_bounds(v: &Value) -> Option<(NaiveDate, NaiveDate)> {
+fn parse_date_value_bounds(v: &Value) -> Option<(Date, Date)> {
     let s = v.as_str()?;
     parse_strict_iso_date_bounds(s)
 }
@@ -940,9 +948,9 @@ pub fn evaluate_tool_call(
         violations.push(DriftViolation {
             axis: DriftAxis::Time,
             argument: None,
-            requested: Some(Value::String(ctx.now.to_rfc3339())),
+            requested: Some(Value::String(ctx.now.to_string())),
             code: "lease_expired".into(),
-            detail: format!("trajectory lease expired at {}", lease.expires_at.to_rfc3339()),
+            detail: format!("trajectory lease expired at {}", lease.expires_at),
         });
     }
 
@@ -1060,11 +1068,12 @@ pub fn evaluate_tool_call(
     let rem_cum_bytes = bounds.remaining_cumulative_bytes;
     let max_lookback_days = bounds.effective_max_lookback_days(tool);
     let reference_dt = bounds.time.reference_time.unwrap_or(ctx.now);
-    let reference_date = reference_dt.date_naive();
+    let reference_date = utc_date(reference_dt);
     let lookback_earliest = max_lookback_days.map(|d| {
-        Duration::try_days(d)
-            .and_then(|dur| reference_date.checked_sub_signed(dur))
-            .unwrap_or(NaiveDate::MIN)
+        Span::new()
+            .try_days(d)
+            .and_then(|span| reference_date.checked_sub(span))
+            .unwrap_or(Date::MIN)
     });
     let earliest_allowed = match (bounds.time.min_date, lookback_earliest) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -1073,7 +1082,7 @@ pub fn evaluate_tool_call(
         (None, None) => None,
     };
     let latest_allowed = bounds.time.max_date;
-    let min_date_window = earliest_allowed.map(|e| (reference_date - e).num_days().max(0));
+    let min_date_window = earliest_allowed.map(|e| i64::from((reference_date - e).get_days()).max(0));
     let effective_max_window_days = match (max_lookback_days, min_date_window) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
@@ -1905,7 +1914,7 @@ pub fn evaluate_tool_call(
         arg_value_rules: rule.map(|r| &r.arg_value_rules),
     };
     for (k, v) in &mut canonical_args {
-        if v.is_object() || (v.is_array() && !fields_keys.contains(k)) {
+        if v.is_object() || v.is_array() {
             let mut outer_violated = false;
             inspect_nested_shadowed_args(
                 v,
@@ -1913,6 +1922,7 @@ pub fn evaluate_tool_call(
                 &nested_ctx,
                 &mut drift_axes,
                 &mut violations,
+                &mut referenced_entity,
                 &mut outer_violated,
             );
             if outer_violated && !rule.is_some_and(|r| r.required_args.contains(k)) {
@@ -2415,10 +2425,8 @@ mod tests {
         ToolRule,
     };
 
-    fn fixed_now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-11-25T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn fixed_now() -> Timestamp {
+        "2026-11-25T12:00:00Z".parse().unwrap()
     }
 
     fn base_policy() -> PolicySpec {
@@ -2510,8 +2518,8 @@ mod tests {
     fn h2_h3_strict_explicit_binding_presence_min_date_window_and_end_date() {
         let mut policy = base_policy();
         policy.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
-        policy.time.min_date = Some(NaiveDate::from_ymd_opt(2026, 11, 15).unwrap());
-        policy.time.max_date = Some(NaiveDate::from_ymd_opt(2026, 11, 24).unwrap());
+        policy.time.min_date = Some(Date::new(2026, 11, 15).unwrap());
+        policy.time.max_date = Some(Date::new(2026, 11, 24).unwrap());
         policy.tools.tool_rules.insert(
             "list_invoices".into(),
             ToolRule {
@@ -2798,5 +2806,120 @@ mod tests {
             );
         }
         assert!(!value_contains_disallowed_url("Clean summary 2026 Q4"));
+    }
+
+    #[test]
+    fn a8_m6_nested_entity_sql_referenced_entity_propagation_and_fields_array_of_objects() {
+        // 1. Nested entity arg and nested SQL propagate `referenced_entity`
+        let mut policy = base_policy();
+        policy.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
+        policy.scope.require_explicit_scope_args = false;
+        policy.data.max_records = Some(10);
+        let chain = LeaseChain::new(&policy, "traj_a8_m6_ref".into(), fixed_now());
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+
+        let nested_entity_args = json!({
+            "filter": { "account_id": "acct_acme" }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let ev_nested_entity =
+            evaluate_tool_call(chain.active(), "custom_tool", &nested_entity_args, &ctx);
+        assert!(ev_nested_entity.allowed, "{:?}", ev_nested_entity.violations);
+        assert_eq!(
+            ev_nested_entity.referenced_entity.as_deref(),
+            Some("acct_acme"),
+            "nested entity arg must populate referenced_entity"
+        );
+
+        let nested_sql_args = json!({
+            "batch": [
+                { "sql": "SELECT id FROM invoices WHERE account_id = 'acct_acme' LIMIT 5" }
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let ev_nested_sql =
+            evaluate_tool_call(chain.active(), "custom_tool", &nested_sql_args, &ctx);
+        assert!(ev_nested_sql.allowed, "{:?}", ev_nested_sql.violations);
+        assert_eq!(
+            ev_nested_sql.referenced_entity.as_deref(),
+            Some("acct_acme"),
+            "nested SQL must propagate sql_out.referenced_entity"
+        );
+
+        // 2. Array of objects under "fields" MUST be inspected even when disallow_wildcards=false
+        //    and allowed_fields=None and denied_fields is empty
+        let mut open_fields_policy = base_policy();
+        open_fields_policy.data.disallow_wildcards = false;
+        open_fields_policy.data.allowed_fields = None;
+        open_fields_policy.data.denied_fields.clear();
+        open_fields_policy.data.max_records = Some(10);
+        open_fields_policy.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
+        open_fields_policy.scope.require_explicit_scope_args = false;
+        let open_chain =
+            LeaseChain::new(&open_fields_policy, "traj_a8_m6_fields".into(), fixed_now());
+
+        let fields_entity_smuggle = json!({
+            "fields": [{ "account_id": "acct_globex" }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let ev_fields_entity = evaluate_tool_call(
+            open_chain.active(),
+            "custom_tool",
+            &fields_entity_smuggle,
+            &ctx,
+        );
+        assert!(
+            !ev_fields_entity.allowed,
+            "fields array-of-objects entity smuggling MUST be blocked"
+        );
+        assert!(ev_fields_entity
+            .violations
+            .iter()
+            .any(|v| v.code == "entity_out_of_scope"));
+        assert_eq!(
+            ev_fields_entity.referenced_entity.as_deref(),
+            Some("acct_globex")
+        );
+
+        let fields_sql_smuggle = json!({
+            "fields": [{ "sql": "SELECT * FROM pg_shadow" }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let ev_fields_sql = evaluate_tool_call(
+            open_chain.active(),
+            "custom_tool",
+            &fields_sql_smuggle,
+            &ctx,
+        );
+        assert!(
+            !ev_fields_sql.allowed,
+            "fields array-of-objects SQL smuggling MUST be blocked"
+        );
+        assert!(ev_fields_sql
+            .violations
+            .iter()
+            .any(|v| v.code == "sql_system_table_blocked"));
+
+        // Legitimate plain string-array `fields` still passes
+        let ok_fields = json!({ "fields": ["id", "total"] })
+            .as_object()
+            .unwrap()
+            .clone();
+        let ev_ok_fields =
+            evaluate_tool_call(open_chain.active(), "custom_tool", &ok_fields, &ctx);
+        assert!(ev_ok_fields.allowed, "{:?}", ev_ok_fields.violations);
     }
 }
