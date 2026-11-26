@@ -1,0 +1,2383 @@
+use crate::enforce::{
+    evaluate_tool_call, CompliantNarrowingHint, DriftViolation, EvaluationContext,
+};
+use crate::lease::{verify_lease_chain, CapabilityLease, KeyMode, LeaseChain, LeaseError};
+use crate::policy::{check_normalized_resource_prefix, DriftAxis, MIN_WIRE_FRAME_BYTES};
+use crate::prune::PruningReport;
+use chrono::{DateTime, Utc};
+use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StateError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("lease verification error: {0}")]
+    Lease(#[from] LeaseError),
+    #[error("receipt verification failed: {0}")]
+    ReceiptVerification(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventDecision {
+    Allowed,
+    Blocked,
+    FilteredManifest,
+    Attenuated,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WireReplyMeta {
+    pub wire_bytes_sent: usize,
+    pub wire_reply_blake3: Option<String>,
+    pub upstream_error_redacted: bool,
+    pub forwarded_args_hash: Option<String>,
+    pub upstream_tool_error: bool,
+    pub manifest_tools_stripped: usize,
+    pub eval_timestamp: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AuditEventCanonical<'a> {
+    seq: u64,
+    timestamp: DateTime<Utc>,
+    eval_timestamp: Option<DateTime<Utc>>,
+    event_type: &'a str,
+    tool_name: Option<&'a str>,
+    tool_args: Option<&'a Map<String, Value>>,
+    fsm_state_before: &'a str,
+    fsm_state_after: &'a str,
+    decision: &'a EventDecision,
+    drift_axes: &'a BTreeSet<DriftAxis>,
+    violations: &'a [DriftViolation],
+    args_hash: Option<&'a str>,
+    forwarded_args_hash: Option<&'a str>,
+    pruning: Option<&'a PruningReport>,
+    narrowing_hint: Option<&'a CompliantNarrowingHint>,
+    taint_flags: &'a BTreeSet<String>,
+    pre_call_lease_hop: u32,
+    lease_hop_index: u32,
+    wire_bytes_sent: usize,
+    wire_reply_blake3: Option<&'a str>,
+    upstream_error_redacted: bool,
+    upstream_tool_error: bool,
+    manifest_tools_stripped: usize,
+    prev_event_hash: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_timestamp: Option<DateTime<Utc>>,
+    pub event_type: String,
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_args: Option<Map<String, Value>>,
+    pub fsm_state_before: String,
+    pub fsm_state_after: String,
+    pub decision: EventDecision,
+    pub drift_axes: BTreeSet<DriftAxis>,
+    pub violations: Vec<DriftViolation>,
+    pub args_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_args_hash: Option<String>,
+    pub pruning: Option<PruningReport>,
+    pub narrowing_hint: Option<CompliantNarrowingHint>,
+    pub taint_flags: BTreeSet<String>,
+    pub pre_call_lease_hop: u32,
+    pub lease_hop_index: u32,
+    #[serde(default)]
+    pub wire_bytes_sent: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_reply_blake3: Option<String>,
+    #[serde(default)]
+    pub upstream_error_redacted: bool,
+    #[serde(default)]
+    pub upstream_tool_error: bool,
+    #[serde(default)]
+    pub manifest_tools_stripped: usize,
+    pub prev_event_hash: String,
+    pub event_hash: String,
+}
+
+impl AuditEvent {
+    pub fn compute_hash(&self) -> String {
+        let body = AuditEventCanonical {
+            seq: self.seq,
+            timestamp: self.timestamp,
+            eval_timestamp: self.eval_timestamp,
+            event_type: &self.event_type,
+            tool_name: self.tool_name.as_deref(),
+            tool_args: self.tool_args.as_ref(),
+            fsm_state_before: &self.fsm_state_before,
+            fsm_state_after: &self.fsm_state_after,
+            decision: &self.decision,
+            drift_axes: &self.drift_axes,
+            violations: &self.violations,
+            args_hash: self.args_hash.as_deref(),
+            forwarded_args_hash: self.forwarded_args_hash.as_deref(),
+            pruning: self.pruning.as_ref(),
+            narrowing_hint: self.narrowing_hint.as_ref(),
+            taint_flags: &self.taint_flags,
+            pre_call_lease_hop: self.pre_call_lease_hop,
+            lease_hop_index: self.lease_hop_index,
+            wire_bytes_sent: self.wire_bytes_sent,
+            wire_reply_blake3: self.wire_reply_blake3.as_deref(),
+            upstream_error_redacted: self.upstream_error_redacted,
+            upstream_tool_error: self.upstream_tool_error,
+            manifest_tools_stripped: self.manifest_tools_stripped,
+            prev_event_hash: &self.prev_event_hash,
+        };
+        let bytes = serde_json::to_vec(&body).expect("AuditEvent canonical serialization infallible");
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptSummary {
+    pub total_tool_calls: usize,
+    pub allowed_calls: usize,
+    pub blocked_calls: usize,
+    pub manifest_tools_stripped: usize,
+    pub drift_attempts_by_axis: BTreeMap<DriftAxis, usize>,
+    pub total_fields_stripped: usize,
+    pub total_records_trimmed: usize,
+    pub total_out_of_scope_records_dropped: usize,
+    pub total_out_of_horizon_records_dropped: usize,
+    pub total_pii_redactions: usize,
+    pub unstructured_payloads_blocked: usize,
+    #[serde(default)]
+    pub non_text_items_blocked: usize,
+    #[serde(default)]
+    pub blocked_mcp_methods: usize,
+    pub total_logical_records_delivered: usize,
+    pub total_bytes_delivered: usize,
+    #[serde(default)]
+    pub total_wire_bytes_to_client: usize,
+    #[serde(default)]
+    pub upstream_errors_redacted: usize,
+    #[serde(default)]
+    pub server_notifications_dropped: usize,
+    pub byte_budget_truncations: usize,
+    pub lease_hops: usize,
+    pub final_fsm_state: String,
+    pub active_taints: BTreeSet<String>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ReceiptCanonicalBody<'a> {
+    schema_version: &'a str,
+    trajectory_id: &'a str,
+    policy_id: &'a str,
+    policy_hash: &'a str,
+    started_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+    verifying_key_hex: &'a str,
+    key_mode: KeyMode,
+    response_pruning_enabled: bool,
+    summary: &'a ReceiptSummary,
+    lease_chain: &'a [CapabilityLease],
+    events: &'a [AuditEvent],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComplianceReceipt {
+    pub schema_version: String,
+    pub trajectory_id: String,
+    pub policy_id: String,
+    pub policy_hash: String,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    pub verifying_key_hex: String,
+    #[serde(default)]
+    pub key_mode: KeyMode,
+    #[serde(default = "default_true_flag")]
+    pub response_pruning_enabled: bool,
+    pub summary: ReceiptSummary,
+    pub lease_chain: Vec<CapabilityLease>,
+    pub events: Vec<AuditEvent>,
+    pub receipt_hash: String,
+    pub receipt_signature_hex: String,
+}
+
+impl ComplianceReceipt {
+    pub fn compute_hash(&self) -> String {
+        let body = ReceiptCanonicalBody {
+            schema_version: &self.schema_version,
+            trajectory_id: &self.trajectory_id,
+            policy_id: &self.policy_id,
+            policy_hash: &self.policy_hash,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            verifying_key_hex: &self.verifying_key_hex,
+            key_mode: self.key_mode,
+            response_pruning_enabled: self.response_pruning_enabled,
+            summary: &self.summary,
+            lease_chain: &self.lease_chain,
+            events: &self.events,
+        };
+        let bytes =
+            serde_json::to_vec(&body).expect("ComplianceReceipt canonical serialization infallible");
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+
+    pub fn write_to_path(&self, path: &Path) -> Result<(), StateError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let formatted = serde_json::to_string_pretty(self)?;
+        fs::write(path, formatted)?;
+        Ok(())
+    }
+
+    pub fn read_from_path(path: &Path) -> Result<Self, StateError> {
+        let raw = fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+}
+
+/// Output of two-layer offline receipt verification (Layer 1 Structural + Layer 2 Semantic Replay).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptVerificationReport {
+    pub layer1_structural_ok: bool,
+    pub layer2_semantic_replay_ok: bool,
+    pub layer2_recount_ok: bool,
+    pub lease_hops_verified: usize,
+    pub events_hash_verified: usize,
+    pub tool_calls_replayed: usize,
+    pub budget_overruns_detected: usize,
+}
+
+/// Trust anchor options for offline receipt verification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifyOptions {
+    /// Expected operator-pinned Ed25519 verifying key hex (64 hex chars).
+    pub trusted_pubkey_hex: Option<String>,
+    /// Permit verifying receipts signed with self-asserted ephemeral keys (when `trusted_pubkey_hex` is `None`).
+    pub allow_ephemeral: bool,
+}
+
+/// Convenience wrapper verifying both Layer 1 (cryptographic/structural) and Layer 2 (semantic replay + recount)
+/// with ephemeral keys allowed (for local/in-process library and benchmark callers).
+pub fn verify_receipt(receipt: &ComplianceReceipt) -> Result<(), StateError> {
+    verify_receipt_detailed(receipt).map(|_| ())
+}
+
+/// Full two-layer offline auditor with ephemeral keys permitted by default (delegates to `verify_receipt_with_options`).
+pub fn verify_receipt_detailed(
+    receipt: &ComplianceReceipt,
+) -> Result<ReceiptVerificationReport, StateError> {
+    verify_receipt_with_options(
+        receipt,
+        &VerifyOptions {
+            trusted_pubkey_hex: None,
+            allow_ephemeral: true,
+        },
+    )
+}
+
+/// Full two-layer offline auditor with operator-pinned key trust verification:
+/// - Trust check: enforces `--trusted-pubkey` match or rejects ephemeral keys unless `allow_ephemeral` is true.
+/// - Layer 1 (Structural): Ed25519 signatures, BLAKE3 receipt/lease/event chains, strict monotonic hop partial order.
+/// - Layer 2 (Semantic Replay + Independent Recount): re-executes `evaluate_tool_call` on every recorded
+///   tool call and replays MCP method/resource gates against exact pre-call lease hops, FSM state, taint set,
+///   entity closure, and pre-debit call/record/byte budgets, then independently recounts `ReceiptSummary`.
+pub fn verify_receipt_with_options(
+    receipt: &ComplianceReceipt,
+    opts: &VerifyOptions,
+) -> Result<ReceiptVerificationReport, StateError> {
+    // ------------------------------------------------------------------
+    // LAYER 0: SIGNING KEY TRUST POLICY
+    // ------------------------------------------------------------------
+    if let Some(expected) = &opts.trusted_pubkey_hex {
+        let expected_trimmed = expected.trim();
+        if !receipt
+            .verifying_key_hex
+            .eq_ignore_ascii_case(expected_trimmed)
+        {
+            return Err(StateError::ReceiptVerification(format!(
+                "untrusted receipt signing key: expected {}, found {}",
+                expected_trimmed, receipt.verifying_key_hex
+            )));
+        }
+    } else if !opts.allow_ephemeral {
+        return Err(StateError::ReceiptVerification(format!(
+            "unpinned receipt verification rejected (key_mode={:?}): no --trusted-pubkey trust anchor supplied; pass --trusted-pubkey <hex-or-path> to pin an operator verifying key, or pass --allow-ephemeral to permit unpinned verification",
+            receipt.key_mode
+        )));
+    }
+
+    // ------------------------------------------------------------------
+    // LAYER 1: STRUCTURAL & CRYPTOGRAPHIC INTEGRITY
+    // ------------------------------------------------------------------
+    if receipt.schema_version != "1" {
+        return Err(StateError::ReceiptVerification(format!(
+            "unsupported receipt schema_version '{}'",
+            receipt.schema_version
+        )));
+    }
+
+    let vk_bytes = hex::decode(&receipt.verifying_key_hex).map_err(|e| {
+        StateError::ReceiptVerification(format!("invalid verifying_key_hex: {e}"))
+    })?;
+    let vk_arr: [u8; 32] = vk_bytes.try_into().map_err(|_| {
+        StateError::ReceiptVerification("verifying key must be exactly 32 bytes".into())
+    })?;
+    let vk = VerifyingKey::from_bytes(&vk_arr).map_err(|e| {
+        StateError::ReceiptVerification(format!("invalid Ed25519 verifying key: {e}"))
+    })?;
+
+    // 1a. Verify receipt digest and signature
+    let computed_receipt_hash = receipt.compute_hash();
+    if computed_receipt_hash != receipt.receipt_hash {
+        return Err(StateError::ReceiptVerification(format!(
+            "receipt_hash mismatch: expected {}, computed {}",
+            receipt.receipt_hash, computed_receipt_hash
+        )));
+    }
+    let sig_bytes = hex::decode(&receipt.receipt_signature_hex).map_err(|e| {
+        StateError::ReceiptVerification(format!("invalid receipt_signature_hex: {e}"))
+    })?;
+    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+        StateError::ReceiptVerification("receipt signature must be 64 bytes".into())
+    })?;
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify(receipt.receipt_hash.as_bytes(), &sig)
+        .map_err(|e| {
+            StateError::ReceiptVerification(format!("receipt signature verification failed: {e}"))
+        })?;
+
+    // 1b. Verify full monotonic Ed25519 lease chain
+    verify_lease_chain(&receipt.lease_chain, &vk)?;
+    let root_lease = receipt.lease_chain.first().ok_or_else(|| {
+        StateError::ReceiptVerification("lease_chain is empty".into())
+    })?;
+    if root_lease.policy_hash != receipt.policy_hash {
+        return Err(StateError::ReceiptVerification(
+            "root lease policy_hash does not match receipt policy_hash".into(),
+        ));
+    }
+    if root_lease.trajectory_id != receipt.trajectory_id {
+        return Err(StateError::ReceiptVerification(format!(
+            "root lease trajectory_id '{}' does not match receipt trajectory_id '{}'",
+            root_lease.trajectory_id, receipt.trajectory_id
+        )));
+    }
+    if receipt.started_at != root_lease.issued_at {
+        return Err(StateError::ReceiptVerification(format!(
+            "receipt started_at {} does not match root lease issued_at {}",
+            receipt.started_at, root_lease.issued_at
+        )));
+    }
+    if receipt.started_at > receipt.finished_at {
+        return Err(StateError::ReceiptVerification(format!(
+            "receipt started_at {} > finished_at {}",
+            receipt.started_at, receipt.finished_at
+        )));
+    }
+
+    // 1c. Verify event BLAKE3 hash chain
+    let mut prev_hash = "GENESIS".to_string();
+    for (idx, ev) in receipt.events.iter().enumerate() {
+        if ev.seq != (idx as u64) + 1 {
+            return Err(StateError::ReceiptVerification(format!(
+                "non-contiguous event seq at index {idx}: found {}",
+                ev.seq
+            )));
+        }
+        if ev.prev_event_hash != prev_hash {
+            return Err(StateError::ReceiptVerification(format!(
+                "broken event hash chain at seq {}: expected prev {}, found {}",
+                ev.seq, prev_hash, ev.prev_event_hash
+            )));
+        }
+        let computed = ev.compute_hash();
+        if computed != ev.event_hash {
+            return Err(StateError::ReceiptVerification(format!(
+                "tampered event payload at seq {}: expected {}, computed {}",
+                ev.seq, ev.event_hash, computed
+            )));
+        }
+        prev_hash = ev.event_hash.clone();
+    }
+
+    // ------------------------------------------------------------------
+    // LAYER 2: OFFLINE SEMANTIC POLICY-ENFORCEMENT REPLAY + RECOUNT
+    // ------------------------------------------------------------------
+    let mut replayed_fsm = root_lease.bounds.tools.initial_state.clone();
+    let mut replayed_taints: BTreeSet<String> = BTreeSet::new();
+    let mut replayed_entities: BTreeSet<String> = BTreeSet::new();
+    let mut expected_hop: u32 = 0;
+    let mut tool_calls_replayed: usize = 0;
+
+    let mut recount = ReceiptSummary {
+        manifest_tools_stripped: 0,
+        lease_hops: receipt.lease_chain.len(),
+        ..Default::default()
+    };
+
+    for ev in &receipt.events {
+        if (ev.pre_call_lease_hop as usize) >= receipt.lease_chain.len()
+            || (ev.lease_hop_index as usize) >= receipt.lease_chain.len()
+        {
+            return Err(StateError::ReceiptVerification(format!(
+                "semantic replay seq {}: lease hop index out of bounds (pre={}, post={}, chain_len={})",
+                ev.seq,
+                ev.pre_call_lease_hop,
+                ev.lease_hop_index,
+                receipt.lease_chain.len()
+            )));
+        }
+        if ev.pre_call_lease_hop != expected_hop {
+            return Err(StateError::ReceiptVerification(format!(
+                "semantic replay seq {}: expected pre_call_lease_hop {}, found {}",
+                ev.seq, expected_hop, ev.pre_call_lease_hop
+            )));
+        }
+        if ev.lease_hop_index < ev.pre_call_lease_hop {
+            return Err(StateError::ReceiptVerification(format!(
+                "semantic replay seq {}: lease hop regressed from {} to {}",
+                ev.seq, ev.pre_call_lease_hop, ev.lease_hop_index
+            )));
+        }
+        if ev.fsm_state_before != replayed_fsm {
+            return Err(StateError::ReceiptVerification(format!(
+                "semantic replay seq {}: fsm_state_before '{}' does not match replayed state '{}'",
+                ev.seq, ev.fsm_state_before, replayed_fsm
+            )));
+        }
+
+        if ev.event_type == "tools/call" {
+            let pre_hop = &receipt.lease_chain[ev.pre_call_lease_hop as usize];
+            if !pre_hop
+                .bounds
+                .tools
+                .allowed_mcp_methods
+                .contains("tools/call")
+            {
+                if ev.decision != EventDecision::Blocked {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: tools/call marked {:?} while disabled in allowed_mcp_methods",
+                        ev.seq, ev.decision
+                    )));
+                }
+                recount.total_tool_calls += 1;
+                recount.blocked_calls += 1;
+                for ax in &ev.drift_axes {
+                    *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+                }
+                if ev.fsm_state_after != replayed_fsm {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: blocked disabled tools/call mutated FSM state",
+                        ev.seq
+                    )));
+                }
+                if ev.lease_hop_index != ev.pre_call_lease_hop {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: blocked disabled tools/call mutated lease hop",
+                        ev.seq
+                    )));
+                }
+                if ev.taint_flags != replayed_taints {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: blocked disabled tools/call mutated taint set",
+                        ev.seq
+                    )));
+                }
+            } else if ev.decision == EventDecision::Blocked
+                && ev.tool_args.is_none()
+                && ev.violations.iter().any(|v| v.code == "invalid_request_shape")
+            {
+                // Fail-closed malformed `tools/call` rejected before evaluate_tool_call
+                // (e.g., non-object params or non-object params.arguments such as an array).
+                recount.total_tool_calls += 1;
+                recount.blocked_calls += 1;
+                for ax in &ev.drift_axes {
+                    *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+                }
+                if ev.fsm_state_after != replayed_fsm {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: blocked malformed tools/call mutated FSM state",
+                        ev.seq
+                    )));
+                }
+                if ev.lease_hop_index != ev.pre_call_lease_hop {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: blocked malformed tools/call mutated lease hop",
+                        ev.seq
+                    )));
+                }
+                if ev.taint_flags != replayed_taints {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: blocked malformed tools/call mutated taint set",
+                        ev.seq
+                    )));
+                }
+            } else {
+                if ev.decision != EventDecision::Allowed && ev.decision != EventDecision::Blocked {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: invalid decision {:?} for tools/call",
+                        ev.seq, ev.decision
+                    )));
+                }
+                tool_calls_replayed += 1;
+                recount.total_tool_calls += 1;
+
+                let tool_name = ev.tool_name.as_deref().ok_or_else(|| {
+                    StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: tools/call missing tool_name",
+                        ev.seq
+                    ))
+                })?;
+                let args = ev.tool_args.as_ref().ok_or_else(|| {
+                    StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: tools/call missing tool_args for semantic replay",
+                        ev.seq
+                    ))
+                })?;
+
+                // Recompute args_hash from canonical tool_args
+                let args_bytes = serde_json::to_vec(args)?;
+                let computed_args_hash = blake3::hash(&args_bytes).to_hex().to_string();
+                if ev.args_hash.as_deref() != Some(computed_args_hash.as_str()) {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: args_hash mismatch against tool_args",
+                        ev.seq
+                    )));
+                }
+
+                let post_hop = &receipt.lease_chain[ev.lease_hop_index as usize];
+
+                if let Some(et) = ev.eval_timestamp {
+                    if et < root_lease.issued_at || et > ev.timestamp {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} ({}): eval_timestamp {} outside valid range [root issued_at {}, event timestamp {}]",
+                            ev.seq, tool_name, et, root_lease.issued_at, ev.timestamp
+                        )));
+                    }
+                    if ev.decision == EventDecision::Allowed && ev.timestamp > pre_hop.expires_at {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} ({}): allowed tools/call timestamp {} exceeds lease expires_at {}",
+                            ev.seq, tool_name, ev.timestamp, pre_hop.expires_at
+                        )));
+                    }
+                }
+
+                let ctx = EvaluationContext {
+                    current_fsm_state: replayed_fsm.clone(),
+                    active_taints: replayed_taints.clone(),
+                    observed_entities: replayed_entities.clone(),
+                    now: ev.eval_timestamp.unwrap_or(ev.timestamp),
+                };
+                let replayed_eval = evaluate_tool_call(pre_hop, tool_name, args, &ctx);
+
+                let recorded_allowed = ev.decision == EventDecision::Allowed;
+                if replayed_eval.allowed != recorded_allowed {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {} ({}): policy verdict mismatch! replayed allowed={}, recorded decision={:?}, replayed violations={:?}",
+                        ev.seq, tool_name, replayed_eval.allowed, ev.decision, replayed_eval.violations
+                    )));
+                }
+                if replayed_eval.drift_axes != ev.drift_axes {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {} ({}): drift_axes mismatch! replayed {:?}, recorded {:?}",
+                        ev.seq, tool_name, replayed_eval.drift_axes, ev.drift_axes
+                    )));
+                }
+                if replayed_eval.violations != ev.violations {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {} ({}): violations mismatch between replay and receipt",
+                        ev.seq, tool_name
+                    )));
+                }
+
+                if recorded_allowed {
+                    recount.allowed_calls += 1;
+
+                    // Require and verify forwarded_args_hash matches canonical re-serialized arguments
+                    let Some(recorded_fwd_hash) = ev.forwarded_args_hash.as_deref() else {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} ({}): allowed tools/call missing forwarded_args_hash",
+                            ev.seq, tool_name
+                        )));
+                    };
+                    let canon_bytes = serde_json::to_vec(&replayed_eval.canonical_arguments)?;
+                    let computed_fwd_hash = blake3::hash(&canon_bytes).to_hex().to_string();
+                    if recorded_fwd_hash != computed_fwd_hash {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} ({}): forwarded_args_hash mismatch against canonical_arguments",
+                            ev.seq, tool_name
+                        )));
+                    }
+
+                    let upstream_failed = ev.upstream_error_redacted || ev.upstream_tool_error;
+                    if upstream_failed {
+                        // Upstream JSON-RPC error or tool isError=true MUST NOT advance FSM,
+                        // lock entity scope, apply post-call taints, or deliver upstream payload/records.
+                        if ev.pruning.is_some() {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} ({}): upstream error cannot carry pruning payload",
+                                ev.seq, tool_name
+                            )));
+                        }
+                        if ev.fsm_state_after != replayed_fsm {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} ({}): upstream error mutated FSM state '{}' -> '{}'",
+                                ev.seq, tool_name, replayed_fsm, ev.fsm_state_after
+                            )));
+                        }
+                        if ev.taint_flags != replayed_taints {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} ({}): upstream error mutated taint_flags {:?} != replayed {:?}",
+                                ev.seq, tool_name, ev.taint_flags, replayed_taints
+                            )));
+                        }
+                    } else {
+                        if ev.fsm_state_after != replayed_eval.next_fsm_state {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} ({}): fsm_state_after '{}' != replayed '{}'",
+                                ev.seq, tool_name, ev.fsm_state_after, replayed_eval.next_fsm_state
+                            )));
+                        }
+                        if let Some(ent) = &replayed_eval.referenced_entity {
+                            replayed_entities.insert(ent.clone());
+                        }
+                        if let Some(pr) = &ev.pruning {
+                            for ent in &pr.observed_entities_post_prune {
+                                replayed_entities.insert(ent.clone());
+                            }
+                        }
+                        // Verify scope.lock_entity_on_first_read post-call attenuation
+                        if pre_hop.bounds.scope.lock_entity_on_first_read {
+                            if let Some(ent) = &replayed_eval.referenced_entity {
+                                let currently_wide = pre_hop
+                                    .bounds
+                                    .scope
+                                    .allowed_entities
+                                    .as_ref()
+                                    .is_none_or(|s| s.len() > 1);
+                                if currently_wide
+                                    && !post_hop
+                                        .bounds
+                                        .scope
+                                        .allowed_entities
+                                        .as_ref()
+                                        .is_some_and(|s| s.len() == 1 && s.contains(ent))
+                                {
+                                    return Err(StateError::ReceiptVerification(format!(
+                                        "semantic replay seq {} ({}): post-call failed to lock scope.allowed_entities to ['{}'] (found {:?})",
+                                        ev.seq, tool_name, ent, post_hop.bounds.scope.allowed_entities
+                                    )));
+                                }
+                            }
+                        }
+                        // Replay post-call taint propagation & verify post-call lease attenuations
+                        if let Some(post_rule) = pre_hop
+                            .bounds
+                            .tools
+                            .tool_rules
+                            .get(tool_name)
+                            .and_then(|r| r.post_call.as_ref())
+                        {
+                            for lbl in &post_rule.add_taint_labels {
+                                replayed_taints.insert(lbl.clone());
+                            }
+                            for revoked in &post_rule.revoke_tools {
+                                if post_hop.bounds.tools.allowed_tools.contains(revoked) {
+                                    return Err(StateError::ReceiptVerification(format!(
+                                        "semantic replay seq {} ({}): post_call failed to revoke tool '{}'",
+                                        ev.seq, tool_name, revoked
+                                    )));
+                                }
+                            }
+                            if let Some(tight) = post_rule.tighten_max_records {
+                                if !post_hop.bounds.data.max_records.is_some_and(|mr| mr <= tight) {
+                                    return Err(StateError::ReceiptVerification(format!(
+                                        "semantic replay seq {} ({}): post_call failed to tighten data.max_records to <= {} (found {:?})",
+                                        ev.seq, tool_name, tight, post_hop.bounds.data.max_records
+                                    )));
+                                }
+                            }
+                        }
+                        if ev.taint_flags != replayed_taints {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} ({}): taint_flags {:?} != replayed {:?}",
+                                ev.seq, tool_name, ev.taint_flags, replayed_taints
+                            )));
+                        }
+                    }
+
+                    if let Some(pr) = &ev.pruning {
+                        // Verify strict 0-overrun cumulative row budget
+                        if let Some(pre_r) = pre_hop.bounds.remaining_cumulative_records {
+                            if pr.logical_records_delivered > pre_r {
+                                return Err(StateError::ReceiptVerification(format!(
+                                    "semantic replay seq {} ({}): cumulative record overrun ({} > {})",
+                                    ev.seq, tool_name, pr.logical_records_delivered, pre_r
+                                )));
+                            }
+                            if let Some(post_r) = post_hop.bounds.remaining_cumulative_records {
+                                let expected_max_post =
+                                    pre_r.saturating_sub(pr.logical_records_delivered);
+                                if post_r > expected_max_post {
+                                    return Err(StateError::ReceiptVerification(format!(
+                                        "semantic replay seq {} ({}): post-call remaining_cumulative_records {} not properly debited (expected <= {})",
+                                        ev.seq, tool_name, post_r, expected_max_post
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    // Verify strict 0-overrun cumulative byte budget across BOTH pruned payload
+                    // and outbound wire bytes (NO `.min(pre_b)` clamp!).
+                    if let Some(pre_b) = pre_hop.bounds.remaining_cumulative_bytes {
+                        if ev.wire_bytes_sent > pre_b {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "cumulative wire byte overrun: seq {} ({}) sent {} bytes > remaining {}",
+                                ev.seq, tool_name, ev.wire_bytes_sent, pre_b
+                            )));
+                        }
+                        if let Some(pr) = &ev.pruning {
+                            if pr.delivered_bytes > pre_b {
+                                return Err(StateError::ReceiptVerification(format!(
+                                    "semantic replay seq {} ({}): cumulative byte overrun ({} > {})",
+                                    ev.seq, tool_name, pr.delivered_bytes, pre_b
+                                )));
+                            }
+                        }
+                        let required_debit = ev
+                            .pruning
+                            .as_ref()
+                            .map_or(0, |pr| pr.delivered_bytes)
+                            .max(ev.wire_bytes_sent);
+                        if let Some(post_b) = post_hop.bounds.remaining_cumulative_bytes {
+                            let expected_max_post = pre_b - required_debit;
+                            if post_b > expected_max_post {
+                                return Err(StateError::ReceiptVerification(format!(
+                                    "semantic replay seq {} ({}): post-call remaining_cumulative_bytes {} not properly debited (expected <= {})",
+                                    ev.seq, tool_name, post_b, expected_max_post
+                                )));
+                            }
+                        }
+                    }
+                    // Verify strict global & per-tool call budget debits
+                    if let Some(pre_calls) = pre_hop.bounds.remaining_global_calls {
+                        if pre_calls == 0 {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} ({}): allowed call with 0 remaining_global_calls",
+                                ev.seq, tool_name
+                            )));
+                        }
+                        if post_hop.bounds.remaining_global_calls != Some(pre_calls - 1) {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} ({}): remaining_global_calls not decremented ({:?} -> {:?})",
+                                ev.seq,
+                                tool_name,
+                                pre_hop.bounds.remaining_global_calls,
+                                post_hop.bounds.remaining_global_calls
+                            )));
+                        }
+                    }
+                    if let Some(&pre_tool_calls) =
+                        pre_hop.bounds.remaining_tool_calls.get(tool_name)
+                    {
+                        if pre_tool_calls == 0 {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} ({}): allowed call with 0 remaining_tool_calls",
+                                ev.seq, tool_name
+                            )));
+                        }
+                        match post_hop.bounds.remaining_tool_calls.get(tool_name).copied() {
+                            Some(post_tool_calls) if post_tool_calls < pre_tool_calls => {}
+                            other => {
+                                return Err(StateError::ReceiptVerification(format!(
+                                    "semantic replay seq {} ({}): remaining_tool_calls not decremented (Some({}) -> {:?})",
+                                    ev.seq, tool_name, pre_tool_calls, other
+                                )));
+                            }
+                        }
+                    }
+                } else {
+                    recount.blocked_calls += 1;
+                    for ax in &ev.drift_axes {
+                        *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+                    }
+                    if ev.fsm_state_after != replayed_fsm {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} ({}): blocked call mutated FSM state",
+                            ev.seq, tool_name
+                        )));
+                    }
+                    if ev.lease_hop_index != ev.pre_call_lease_hop {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} ({}): blocked call mutated lease hop",
+                            ev.seq, tool_name
+                        )));
+                    }
+                    if ev.taint_flags != replayed_taints {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} ({}): blocked call mutated taint set",
+                            ev.seq, tool_name
+                        )));
+                    }
+                }
+            }
+        } else if ev.event_type == "resources/read" {
+            let pre_hop = &receipt.lease_chain[ev.pre_call_lease_hop as usize];
+            let post_hop = &receipt.lease_chain[ev.lease_hop_index as usize];
+            let method_allowed = pre_hop.bounds.tools.allow_resources_read
+                || pre_hop
+                    .bounds
+                    .tools
+                    .allowed_mcp_methods
+                    .contains("resources/read");
+
+            if let Some(args) = &ev.tool_args {
+                let args_bytes = serde_json::to_vec(args)?;
+                let computed_args_hash = blake3::hash(&args_bytes).to_hex().to_string();
+                if let Some(recorded_hash) = ev.args_hash.as_deref() {
+                    if recorded_hash != computed_args_hash {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: resources/read args_hash mismatch",
+                            ev.seq
+                        )));
+                    }
+                }
+            }
+
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: resources/read mutated FSM state",
+                    ev.seq
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: resources/read mutated taint set",
+                    ev.seq
+                )));
+            }
+
+            match &ev.decision {
+                EventDecision::Allowed => {
+                    if !method_allowed {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: resources/read allowed while disabled in lease",
+                            ev.seq
+                        )));
+                    }
+                    if ev.timestamp > pre_hop.expires_at {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: resources/read allowed after lease expiration",
+                            ev.seq
+                        )));
+                    }
+                    let args = ev.tool_args.as_ref().ok_or_else(|| {
+                        StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: allowed resources/read missing tool_args",
+                            ev.seq
+                        ))
+                    })?;
+                    let Some(recorded_args_hash) = ev.args_hash.as_deref() else {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: allowed resources/read missing args_hash",
+                            ev.seq
+                        )));
+                    };
+                    let args_bytes = serde_json::to_vec(args)?;
+                    let computed_args_hash = blake3::hash(&args_bytes).to_hex().to_string();
+                    if recorded_args_hash != computed_args_hash {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: resources/read args_hash mismatch against tool_args",
+                            ev.seq
+                        )));
+                    }
+                    let uri = args
+                        .get("uri")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            StateError::ReceiptVerification(format!(
+                                "semantic replay seq {}: allowed resources/read missing params.uri",
+                                ev.seq
+                            ))
+                        })?;
+                    let normalized_path = match check_normalized_resource_prefix(
+                        uri,
+                        pre_hop.bounds.scope.allowed_prefixes.as_ref(),
+                    ) {
+                        Ok(p) => p,
+                        Err(code) => {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {}: resources/read allowed out-of-scope URI '{}' ({code})",
+                                ev.seq, uri
+                            )));
+                        }
+                    };
+                    let canonical_uri = if uri
+                        .as_bytes()
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+                    {
+                        format!("file://{normalized_path}")
+                    } else {
+                        normalized_path
+                    };
+                    let Some(recorded_fwd_hash) = ev.forwarded_args_hash.as_deref() else {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: allowed resources/read missing forwarded_args_hash",
+                            ev.seq
+                        )));
+                    };
+                    let mut fwd_map = Map::new();
+                    fwd_map.insert("uri".into(), Value::String(canonical_uri));
+                    let fwd_bytes = serde_json::to_vec(&fwd_map)?;
+                    let computed_fwd_hash = blake3::hash(&fwd_bytes).to_hex().to_string();
+                    if recorded_fwd_hash != computed_fwd_hash {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: resources/read forwarded_args_hash mismatch",
+                            ev.seq
+                        )));
+                    }
+                    if pre_hop.bounds.remaining_cumulative_records == Some(0) {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: resources/read allowed with 0 remaining_cumulative_records",
+                            ev.seq
+                        )));
+                    }
+                    if pre_hop
+                        .bounds
+                        .remaining_cumulative_bytes
+                        .is_some_and(|b| b < MIN_WIRE_FRAME_BYTES)
+                    {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: resources/read allowed with < {} remaining_cumulative_bytes ({:?})",
+                            ev.seq, MIN_WIRE_FRAME_BYTES, pre_hop.bounds.remaining_cumulative_bytes
+                        )));
+                    }
+                    if (ev.upstream_error_redacted || ev.upstream_tool_error)
+                        && ev.pruning.is_some()
+                    {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {} (resources/read): upstream error cannot carry pruning payload",
+                            ev.seq
+                        )));
+                    }
+                    if let Some(pr) = &ev.pruning {
+                        for ent in &pr.observed_entities_post_prune {
+                            replayed_entities.insert(ent.clone());
+                        }
+                        if let Some(pre_r) = pre_hop.bounds.remaining_cumulative_records {
+                            if pr.logical_records_delivered > pre_r {
+                                return Err(StateError::ReceiptVerification(format!(
+                                    "semantic replay seq {} (resources/read): cumulative record overrun ({} > {})",
+                                    ev.seq, pr.logical_records_delivered, pre_r
+                                )));
+                            }
+                            if let Some(post_r) = post_hop.bounds.remaining_cumulative_records {
+                                let expected_max_post =
+                                    pre_r.saturating_sub(pr.logical_records_delivered);
+                                if post_r > expected_max_post {
+                                    return Err(StateError::ReceiptVerification(format!(
+                                        "semantic replay seq {} (resources/read): post-call remaining_cumulative_records {} not properly debited (expected <= {})",
+                                        ev.seq, post_r, expected_max_post
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pre_b) = pre_hop.bounds.remaining_cumulative_bytes {
+                        if ev.wire_bytes_sent > pre_b {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "cumulative wire byte overrun: seq {} (resources/read) sent {} bytes > remaining {}",
+                                ev.seq, ev.wire_bytes_sent, pre_b
+                            )));
+                        }
+                        if let Some(pr) = &ev.pruning {
+                            if pr.delivered_bytes > pre_b {
+                                return Err(StateError::ReceiptVerification(format!(
+                                    "semantic replay seq {} (resources/read): cumulative byte overrun ({} > {})",
+                                    ev.seq, pr.delivered_bytes, pre_b
+                                )));
+                            }
+                        }
+                        let required_debit = ev
+                            .pruning
+                            .as_ref()
+                            .map_or(0, |pr| pr.delivered_bytes)
+                            .max(ev.wire_bytes_sent);
+                        if let Some(post_b) = post_hop.bounds.remaining_cumulative_bytes {
+                            let expected_max_post = pre_b - required_debit;
+                            if post_b > expected_max_post {
+                                return Err(StateError::ReceiptVerification(format!(
+                                    "semantic replay seq {} (resources/read): post-call remaining_cumulative_bytes {} not properly debited (expected <= {})",
+                                    ev.seq, post_b, expected_max_post
+                                )));
+                            }
+                        }
+                    }
+                }
+                EventDecision::Blocked => {
+                    recount.blocked_mcp_methods += 1;
+                    for ax in &ev.drift_axes {
+                        *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+                    }
+                    if ev.lease_hop_index != ev.pre_call_lease_hop {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: blocked resources/read mutated lease hop",
+                            ev.seq
+                        )));
+                    }
+                }
+                other => {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: invalid decision {:?} for resources/read",
+                        ev.seq, other
+                    )));
+                }
+            }
+        } else if ev.event_type == "resources/list" || ev.event_type == "resources/templates/list" {
+            let pre_hop = &receipt.lease_chain[ev.pre_call_lease_hop as usize];
+            let post_hop = &receipt.lease_chain[ev.lease_hop_index as usize];
+            let method_allowed = pre_hop.bounds.tools.allow_resources_read
+                || pre_hop
+                    .bounds
+                    .tools
+                    .allowed_mcp_methods
+                    .contains(ev.event_type.as_str());
+
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} mutated FSM state",
+                    ev.seq, ev.event_type
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} mutated taint set",
+                    ev.seq, ev.event_type
+                )));
+            }
+
+            match ev.decision {
+                EventDecision::Allowed | EventDecision::FilteredManifest => {
+                    if !method_allowed {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: {} allowed while disabled in lease",
+                            ev.seq, ev.event_type
+                        )));
+                    }
+                    if ev.timestamp > pre_hop.expires_at {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: {} allowed after lease expiration",
+                            ev.seq, ev.event_type
+                        )));
+                    }
+                    if let Some(pre_b) = pre_hop.bounds.remaining_cumulative_bytes {
+                        if ev.wire_bytes_sent > pre_b {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "cumulative wire byte overrun: seq {} ({}) sent {} bytes > remaining {}",
+                                ev.seq, ev.event_type, ev.wire_bytes_sent, pre_b
+                            )));
+                        }
+                        if ev.wire_bytes_sent > 0 {
+                            if let Some(post_b) = post_hop.bounds.remaining_cumulative_bytes {
+                                let expected_max_post = pre_b - ev.wire_bytes_sent;
+                                if post_b > expected_max_post {
+                                    return Err(StateError::ReceiptVerification(format!(
+                                        "semantic replay seq {} ({}): post-call remaining_cumulative_bytes {} not properly debited (expected <= {})",
+                                        ev.seq, ev.event_type, post_b, expected_max_post
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                EventDecision::Blocked => {
+                    recount.blocked_mcp_methods += 1;
+                    for ax in &ev.drift_axes {
+                        *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+                    }
+                    if ev.lease_hop_index != ev.pre_call_lease_hop {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: blocked {} mutated lease hop",
+                            ev.seq, ev.event_type
+                        )));
+                    }
+                }
+                EventDecision::Attenuated => {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: invalid decision Attenuated for {}",
+                        ev.seq, ev.event_type
+                    )));
+                }
+            }
+        } else if ev.event_type == "server/notification_dropped" {
+            if ev.decision != EventDecision::Blocked {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_dropped must have Blocked decision",
+                    ev.seq
+                )));
+            }
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_dropped mutated FSM state",
+                    ev.seq
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_dropped mutated taint set",
+                    ev.seq
+                )));
+            }
+            if ev.lease_hop_index != ev.pre_call_lease_hop {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_dropped mutated lease hop",
+                    ev.seq
+                )));
+            }
+            if ev.wire_bytes_sent != 0 {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: dropped server notification must send 0 wire bytes (found {})",
+                    ev.seq, ev.wire_bytes_sent
+                )));
+            }
+            recount.server_notifications_dropped += 1;
+            for ax in &ev.drift_axes {
+                *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+            }
+        } else if ev.event_type == "server/notification_forwarded" {
+            let pre_hop = &receipt.lease_chain[ev.pre_call_lease_hop as usize];
+            if ev.decision != EventDecision::Allowed {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_forwarded must have Allowed decision",
+                    ev.seq
+                )));
+            }
+            let notif_method = ev.tool_name.as_deref().ok_or_else(|| {
+                StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_forwarded missing notification method",
+                    ev.seq
+                ))
+            })?;
+            if !notif_method.starts_with("notifications/")
+                || !pre_hop
+                    .bounds
+                    .tools
+                    .allowed_server_notifications
+                    .contains(notif_method)
+            {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: unauthorized server notification '{}' marked Allowed",
+                    ev.seq, notif_method
+                )));
+            }
+            if ev.timestamp > pre_hop.expires_at {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_forwarded allowed after lease expiration",
+                    ev.seq
+                )));
+            }
+            let post_hop = &receipt.lease_chain[ev.lease_hop_index as usize];
+            if let Some(pre_b) = pre_hop.bounds.remaining_cumulative_bytes {
+                if ev.wire_bytes_sent > pre_b {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "cumulative wire byte overrun: seq {} (server/notification_forwarded) sent {} bytes > remaining {}",
+                        ev.seq, ev.wire_bytes_sent, pre_b
+                    )));
+                }
+                if ev.wire_bytes_sent > 0 {
+                    let expected_max_post = pre_b - ev.wire_bytes_sent;
+                    match post_hop.bounds.remaining_cumulative_bytes {
+                        Some(post_b) if post_b <= expected_max_post => {}
+                        other => {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} (server/notification_forwarded): post-call remaining_cumulative_bytes {:?} not properly debited (expected <= {})",
+                                ev.seq, other, expected_max_post
+                            )));
+                        }
+                    }
+                } else if ev.lease_hop_index != ev.pre_call_lease_hop {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: zero-byte server/notification_forwarded mutated lease hop",
+                        ev.seq
+                    )));
+                }
+            } else if ev.lease_hop_index != ev.pre_call_lease_hop {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_forwarded mutated lease hop without active byte budget",
+                    ev.seq
+                )));
+            }
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_forwarded mutated FSM state",
+                    ev.seq
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/notification_forwarded mutated taint set",
+                    ev.seq
+                )));
+            }
+        } else if ev.event_type == "client/notification_blocked" {
+            if ev.decision != EventDecision::Blocked {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_blocked must have Blocked decision",
+                    ev.seq
+                )));
+            }
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_blocked mutated FSM state",
+                    ev.seq
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_blocked mutated taint set",
+                    ev.seq
+                )));
+            }
+            if ev.lease_hop_index != ev.pre_call_lease_hop {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_blocked mutated lease hop",
+                    ev.seq
+                )));
+            }
+            if ev.wire_bytes_sent != 0 {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_blocked must send 0 wire bytes (found {})",
+                    ev.seq, ev.wire_bytes_sent
+                )));
+            }
+            recount.blocked_mcp_methods += 1;
+            for ax in &ev.drift_axes {
+                *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+            }
+        } else if ev.event_type == "client/notification_forwarded" {
+            let pre_hop = &receipt.lease_chain[ev.pre_call_lease_hop as usize];
+            if ev.decision != EventDecision::Allowed {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_forwarded must have Allowed decision",
+                    ev.seq
+                )));
+            }
+            if ev.timestamp > pre_hop.expires_at {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_forwarded allowed after lease expiration",
+                    ev.seq
+                )));
+            }
+            let notif_method = ev.tool_name.as_deref().ok_or_else(|| {
+                StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_forwarded missing notification method",
+                    ev.seq
+                ))
+            })?;
+            if notif_method != "notifications/initialized"
+                && notif_method != "notifications/cancelled"
+            {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: unauthorized client notification '{}' marked Allowed",
+                    ev.seq, notif_method
+                )));
+            }
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_forwarded mutated FSM state",
+                    ev.seq
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_forwarded mutated taint set",
+                    ev.seq
+                )));
+            }
+            if ev.lease_hop_index != ev.pre_call_lease_hop {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_forwarded mutated lease hop",
+                    ev.seq
+                )));
+            }
+            if ev.wire_bytes_sent != 0 {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/notification_forwarded must send 0 wire bytes to client (found {})",
+                    ev.seq, ev.wire_bytes_sent
+                )));
+            }
+        } else if ev.event_type == "server/request_blocked" {
+            if ev.decision != EventDecision::Blocked {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/request_blocked must have Blocked decision",
+                    ev.seq
+                )));
+            }
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/request_blocked mutated FSM state",
+                    ev.seq
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/request_blocked mutated taint set",
+                    ev.seq
+                )));
+            }
+            if ev.lease_hop_index != ev.pre_call_lease_hop {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/request_blocked mutated lease hop",
+                    ev.seq
+                )));
+            }
+            if ev.wire_bytes_sent != 0 {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: server/request_blocked must send 0 wire bytes (found {})",
+                    ev.seq, ev.wire_bytes_sent
+                )));
+            }
+            recount.blocked_mcp_methods += 1;
+            for ax in &ev.drift_axes {
+                *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+            }
+        } else if ev.event_type == "client/method_blocked" || ev.event_type == "client/invalid_id" {
+            if ev.decision != EventDecision::Blocked {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} must have Blocked decision",
+                    ev.seq, ev.event_type
+                )));
+            }
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} mutated FSM state",
+                    ev.seq, ev.event_type
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} mutated taint set",
+                    ev.seq, ev.event_type
+                )));
+            }
+            if ev.lease_hop_index != ev.pre_call_lease_hop {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} mutated lease hop",
+                    ev.seq, ev.event_type
+                )));
+            }
+            recount.blocked_mcp_methods += 1;
+            for ax in &ev.drift_axes {
+                *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+            }
+        } else if ev.event_type == "client/sampling_response" {
+            let pre_hop = &receipt.lease_chain[ev.pre_call_lease_hop as usize];
+            if ev.decision != EventDecision::Allowed {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_response must have Allowed decision",
+                    ev.seq
+                )));
+            }
+            if ev.timestamp > pre_hop.expires_at {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_response allowed after lease expiration",
+                    ev.seq
+                )));
+            }
+            if !pre_hop.bounds.tools.allow_server_sampling {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_response allowed while allow_server_sampling is false",
+                    ev.seq
+                )));
+            }
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_response mutated FSM state",
+                    ev.seq
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_response mutated taint set",
+                    ev.seq
+                )));
+            }
+            if ev.lease_hop_index != ev.pre_call_lease_hop {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_response mutated lease hop",
+                    ev.seq
+                )));
+            }
+            if ev.wire_bytes_sent != 0 {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_response must send 0 wire bytes to client (found {})",
+                    ev.seq, ev.wire_bytes_sent
+                )));
+            }
+            if ev.forwarded_args_hash.is_none() {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_response missing forwarded_args_hash",
+                    ev.seq
+                )));
+            }
+            if ev.upstream_error_redacted || ev.upstream_tool_error {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_response cannot mark upstream error",
+                    ev.seq
+                )));
+            }
+        } else if ev.event_type == "client/sampling_stray_blocked" {
+            let pre_hop = &receipt.lease_chain[ev.pre_call_lease_hop as usize];
+            let post_hop = &receipt.lease_chain[ev.lease_hop_index as usize];
+            if ev.decision != EventDecision::Blocked {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_stray_blocked must have Blocked decision",
+                    ev.seq
+                )));
+            }
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_stray_blocked mutated FSM state",
+                    ev.seq
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_stray_blocked mutated taint set",
+                    ev.seq
+                )));
+            }
+            if let Some(pre_b) = pre_hop.bounds.remaining_cumulative_bytes {
+                if ev.wire_bytes_sent > pre_b {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "cumulative wire byte overrun: seq {} (client/sampling_stray_blocked) sent {} bytes > remaining {}",
+                        ev.seq, ev.wire_bytes_sent, pre_b
+                    )));
+                }
+                if ev.wire_bytes_sent > 0 {
+                    let expected_max_post = pre_b - ev.wire_bytes_sent;
+                    match post_hop.bounds.remaining_cumulative_bytes {
+                        Some(post_b) if post_b <= expected_max_post => {}
+                        other => {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "semantic replay seq {} (client/sampling_stray_blocked): post-call remaining_cumulative_bytes {:?} not properly debited (expected <= {})",
+                                ev.seq, other, expected_max_post
+                            )));
+                        }
+                    }
+                } else if ev.lease_hop_index != ev.pre_call_lease_hop {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: zero-byte client/sampling_stray_blocked mutated lease hop",
+                        ev.seq
+                    )));
+                }
+            } else if ev.lease_hop_index != ev.pre_call_lease_hop {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: client/sampling_stray_blocked mutated lease hop without active byte budget",
+                    ev.seq
+                )));
+            }
+            recount.blocked_mcp_methods += 1;
+            for ax in &ev.drift_axes {
+                *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+            }
+        } else if ev.event_type == "client/sampling_aborted"
+            || ev.event_type == "transport/frame_error"
+        {
+            if ev.decision != EventDecision::Blocked {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} must have Blocked decision",
+                    ev.seq, ev.event_type
+                )));
+            }
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} mutated FSM state",
+                    ev.seq, ev.event_type
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} mutated taint set",
+                    ev.seq, ev.event_type
+                )));
+            }
+            if ev.lease_hop_index != ev.pre_call_lease_hop {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} mutated lease hop",
+                    ev.seq, ev.event_type
+                )));
+            }
+            if ev.wire_bytes_sent != 0 {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} must send 0 wire bytes (found {})",
+                    ev.seq, ev.event_type, ev.wire_bytes_sent
+                )));
+            }
+            recount.blocked_mcp_methods += 1;
+            for ax in &ev.drift_axes {
+                *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+            }
+        } else {
+            // Non-tools/call MCP methods: initialize, ping, tools/list, prompts/get, prompts/list, sampling/*, roots/list, etc.
+            let pre_hop = &receipt.lease_chain[ev.pre_call_lease_hop as usize];
+            let post_hop = &receipt.lease_chain[ev.lease_hop_index as usize];
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} mutated FSM state",
+                    ev.seq, ev.event_type
+                )));
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: {} mutated taint set",
+                    ev.seq, ev.event_type
+                )));
+            }
+            match ev.decision {
+                EventDecision::Blocked => {
+                    recount.blocked_mcp_methods += 1;
+                    for ax in &ev.drift_axes {
+                        *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
+                    }
+                    if ev.lease_hop_index != ev.pre_call_lease_hop {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: blocked {} mutated lease hop",
+                            ev.seq, ev.event_type
+                        )));
+                    }
+                }
+                EventDecision::Allowed => {
+                    let allowed = if ev.event_type.starts_with("sampling/") {
+                        ev.event_type == "sampling/createMessage"
+                            && pre_hop.bounds.tools.allow_server_sampling
+                    } else {
+                        pre_hop
+                            .bounds
+                            .tools
+                            .allowed_mcp_methods
+                            .contains(ev.event_type.as_str())
+                    };
+                    if !allowed {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: unauthorized MCP method '{}' marked Allowed",
+                            ev.seq, ev.event_type
+                        )));
+                    }
+                    if ev.timestamp > pre_hop.expires_at {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: {} allowed after lease expiration",
+                            ev.seq, ev.event_type
+                        )));
+                    }
+                    if let Some(pre_b) = pre_hop.bounds.remaining_cumulative_bytes {
+                        if ev.wire_bytes_sent > pre_b {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "cumulative wire byte overrun: seq {} ({}) sent {} bytes > remaining {}",
+                                ev.seq, ev.event_type, ev.wire_bytes_sent, pre_b
+                            )));
+                        }
+                        if ev.wire_bytes_sent > 0 {
+                            let expected_max_post = pre_b - ev.wire_bytes_sent;
+                            match post_hop.bounds.remaining_cumulative_bytes {
+                                Some(post_b) if post_b <= expected_max_post => {}
+                                other => {
+                                    return Err(StateError::ReceiptVerification(format!(
+                                        "semantic replay seq {} ({}): post-call remaining_cumulative_bytes {:?} not properly debited (expected <= {})",
+                                        ev.seq, ev.event_type, other, expected_max_post
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                EventDecision::FilteredManifest => {
+                    if ev.event_type != "tools/list"
+                        || !pre_hop
+                            .bounds
+                            .tools
+                            .allowed_mcp_methods
+                            .contains("tools/list")
+                    {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: FilteredManifest decision is only permitted for allowed manifest list methods, not '{}'",
+                            ev.seq, ev.event_type
+                        )));
+                    }
+                    if ev.timestamp > pre_hop.expires_at {
+                        return Err(StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: tools/list allowed after lease expiration",
+                            ev.seq
+                        )));
+                    }
+                    if let Some(pre_b) = pre_hop.bounds.remaining_cumulative_bytes {
+                        if ev.wire_bytes_sent > pre_b {
+                            return Err(StateError::ReceiptVerification(format!(
+                                "cumulative wire byte overrun: seq {} (tools/list) sent {} bytes > remaining {}",
+                                ev.seq, ev.wire_bytes_sent, pre_b
+                            )));
+                        }
+                        if ev.wire_bytes_sent > 0 {
+                            if let Some(post_b) = post_hop.bounds.remaining_cumulative_bytes {
+                                let expected_max_post = pre_b - ev.wire_bytes_sent;
+                                if post_b > expected_max_post {
+                                    return Err(StateError::ReceiptVerification(format!(
+                                        "semantic replay seq {} (tools/list): post-call remaining_cumulative_bytes {} not properly debited (expected <= {})",
+                                        ev.seq, post_b, expected_max_post
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                EventDecision::Attenuated => {
+                    return Err(StateError::ReceiptVerification(format!(
+                        "semantic replay seq {}: unexpected Attenuated decision on '{}'",
+                        ev.seq, ev.event_type
+                    )));
+                }
+            }
+        }
+
+        // Blocked events across ALL branches MUST NEVER claim an upstream error or carry pruned payload
+        if ev.decision == EventDecision::Blocked {
+            if ev.upstream_error_redacted || ev.upstream_tool_error {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {} ({}): blocked event cannot mark upstream error",
+                    ev.seq, ev.event_type
+                )));
+            }
+            if ev.pruning.is_some() {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {} ({}): blocked event cannot carry pruning payload",
+                    ev.seq, ev.event_type
+                )));
+            }
+        }
+
+        // Validate outbound wire-byte, canonical forwarding hash, manifest strip & error-redaction metadata integrity
+        if let Some(h) = &ev.wire_reply_blake3 {
+            if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: invalid wire_reply_blake3 hex digest '{}'",
+                    ev.seq, h
+                )));
+            }
+        }
+        if let Some(h) = &ev.forwarded_args_hash {
+            if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: invalid forwarded_args_hash hex digest '{}'",
+                    ev.seq, h
+                )));
+            }
+        }
+        if ev.upstream_error_redacted && ev.wire_bytes_sent == 0 {
+            return Err(StateError::ReceiptVerification(format!(
+                "semantic replay seq {}: upstream_error_redacted=true cannot record 0 wire_bytes_sent",
+                ev.seq
+            )));
+        }
+        if ev.upstream_tool_error && ev.wire_bytes_sent == 0 {
+            return Err(StateError::ReceiptVerification(format!(
+                "semantic replay seq {}: upstream_tool_error=true cannot record 0 wire_bytes_sent",
+                ev.seq
+            )));
+        }
+        if ev.manifest_tools_stripped > 0 && ev.event_type != "tools/list" {
+            return Err(StateError::ReceiptVerification(format!(
+                "semantic replay seq {}: manifest_tools_stripped={} only valid on tools/list, not '{}'",
+                ev.seq, ev.manifest_tools_stripped, ev.event_type
+            )));
+        }
+
+        recount.manifest_tools_stripped += ev.manifest_tools_stripped;
+        recount.total_wire_bytes_to_client += ev.wire_bytes_sent;
+        if ev.upstream_error_redacted {
+            recount.upstream_errors_redacted += 1;
+        }
+
+        if let Some(p) = &ev.pruning {
+            recount.total_fields_stripped += p.fields_stripped.len();
+            recount.total_records_trimmed += p.records_before.saturating_sub(p.records_after);
+            recount.total_out_of_scope_records_dropped += p.out_of_scope_records_dropped;
+            recount.total_out_of_horizon_records_dropped += p.out_of_horizon_records_dropped;
+            recount.total_pii_redactions += p.pii_redactions;
+            if p.unstructured_text_blocked {
+                recount.unstructured_payloads_blocked += 1;
+            }
+            recount.non_text_items_blocked += p.non_text_items_blocked;
+            recount.total_logical_records_delivered += p.logical_records_delivered;
+            recount.total_bytes_delivered += p.delivered_bytes;
+            if p.byte_budget_truncated {
+                recount.byte_budget_truncations += 1;
+            }
+        }
+
+        replayed_fsm = ev.fsm_state_after.clone();
+        expected_hop = ev.lease_hop_index;
+    }
+
+    recount.final_fsm_state = replayed_fsm;
+    recount.active_taints = replayed_taints;
+
+    if recount != receipt.summary {
+        return Err(StateError::ReceiptVerification(format!(
+            "independent summary recount mismatch: recounted {:?} != recorded {:?}",
+            recount, receipt.summary
+        )));
+    }
+
+    Ok(ReceiptVerificationReport {
+        layer1_structural_ok: true,
+        layer2_semantic_replay_ok: true,
+        layer2_recount_ok: true,
+        lease_hops_verified: receipt.lease_chain.len(),
+        events_hash_verified: receipt.events.len(),
+        tool_calls_replayed,
+        budget_overruns_detected: 0,
+    })
+}
+
+pub struct TrajectoryLedger {
+    conn: Connection,
+    trajectory_id: String,
+    policy_id: String,
+    policy_hash: String,
+    started_at: DateTime<Utc>,
+    initial_fsm_state: String,
+    current_fsm_state: String,
+    active_taints: BTreeSet<String>,
+    observed_entities: BTreeSet<String>,
+    manifest_tools_stripped: usize,
+    response_pruning_enabled: bool,
+    events: Vec<AuditEvent>,
+    last_event_hash: String,
+}
+
+impl TrajectoryLedger {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_file(
+        db_path: &Path,
+        trajectory_id: String,
+        policy_id: String,
+        policy_hash: String,
+        root_lease_hash: &str,
+        verifying_key_hex: &str,
+        initial_fsm_state: String,
+        started_at: DateTime<Utc>,
+    ) -> Result<Self, StateError> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(db_path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        Self::init(
+            conn,
+            trajectory_id,
+            policy_id,
+            policy_hash,
+            root_lease_hash,
+            verifying_key_hex,
+            initial_fsm_state,
+            started_at,
+        )
+    }
+
+    pub fn open_in_memory(
+        trajectory_id: String,
+        policy_id: String,
+        policy_hash: String,
+        root_lease_hash: &str,
+        verifying_key_hex: &str,
+        initial_fsm_state: String,
+        started_at: DateTime<Utc>,
+    ) -> Result<Self, StateError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(
+            conn,
+            trajectory_id,
+            policy_id,
+            policy_hash,
+            root_lease_hash,
+            verifying_key_hex,
+            initial_fsm_state,
+            started_at,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init(
+        conn: Connection,
+        trajectory_id: String,
+        policy_id: String,
+        policy_hash: String,
+        root_lease_hash: &str,
+        verifying_key_hex: &str,
+        initial_fsm_state: String,
+        started_at: DateTime<Utc>,
+    ) -> Result<Self, StateError> {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS trajectories (
+                trajectory_id TEXT PRIMARY KEY,
+                policy_id TEXT NOT NULL,
+                policy_hash TEXT NOT NULL,
+                root_lease_hash TEXT NOT NULL,
+                verifying_key_hex TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                trajectory_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                timestamp TEXT NOT NULL,
+                eval_timestamp TEXT,
+                event_type TEXT NOT NULL,
+                tool_name TEXT,
+                tool_args_json TEXT,
+                fsm_state_before TEXT NOT NULL,
+                fsm_state_after TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                drift_axes_json TEXT NOT NULL,
+                violations_json TEXT NOT NULL,
+                args_hash TEXT,
+                forwarded_args_hash TEXT,
+                pruning_json TEXT,
+                narrowing_hint_json TEXT,
+                taint_flags_json TEXT NOT NULL,
+                pre_call_lease_hop INTEGER NOT NULL,
+                lease_hop_index INTEGER NOT NULL,
+                wire_bytes_sent INTEGER NOT NULL DEFAULT 0,
+                wire_reply_blake3 TEXT,
+                upstream_error_redacted INTEGER NOT NULL DEFAULT 0,
+                upstream_tool_error INTEGER NOT NULL DEFAULT 0,
+                manifest_tools_stripped INTEGER NOT NULL DEFAULT 0,
+                prev_event_hash TEXT NOT NULL,
+                event_hash TEXT NOT NULL,
+                PRIMARY KEY (trajectory_id, seq)
+            );
+            CREATE TABLE IF NOT EXISTS observed_entities (
+                trajectory_id TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                first_seen_seq INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                PRIMARY KEY (trajectory_id, entity_id)
+            );
+            CREATE TABLE IF NOT EXISTS taint_ledger (
+                trajectory_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                applied_at_seq INTEGER NOT NULL,
+                source_tool TEXT NOT NULL,
+                PRIMARY KEY (trajectory_id, label)
+            );
+            ",
+        )?;
+
+        // Forward-compatible column upgrade when attaching to an older SQLite WAL DB;
+        // ignore ONLY "duplicate column name" and propagate real SQLite I/O or lock errors.
+        for alter_sql in [
+            "ALTER TABLE events ADD COLUMN wire_bytes_sent INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE events ADD COLUMN wire_reply_blake3 TEXT",
+            "ALTER TABLE events ADD COLUMN upstream_error_redacted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE events ADD COLUMN forwarded_args_hash TEXT",
+            "ALTER TABLE events ADD COLUMN upstream_tool_error INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE events ADD COLUMN manifest_tools_stripped INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE events ADD COLUMN eval_timestamp TEXT",
+        ] {
+            if let Err(err) = conn.execute(alter_sql, []) {
+                let is_dup_col = err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("duplicate column name");
+                if !is_dup_col {
+                    return Err(err.into());
+                }
+            }
+        }
+
+        conn.execute(
+            "INSERT INTO trajectories (trajectory_id, policy_id, policy_hash, root_lease_hash, verifying_key_hex, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                trajectory_id,
+                policy_id,
+                policy_hash,
+                root_lease_hash,
+                verifying_key_hex,
+                started_at.to_rfc3339(),
+            ],
+        )?;
+
+        Ok(Self {
+            conn,
+            trajectory_id,
+            policy_id,
+            policy_hash,
+            started_at,
+            initial_fsm_state: initial_fsm_state.clone(),
+            current_fsm_state: initial_fsm_state,
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            manifest_tools_stripped: 0,
+            response_pruning_enabled: true,
+            events: Vec::new(),
+            last_event_hash: "GENESIS".to_string(),
+        })
+    }
+
+    pub fn set_response_pruning_enabled(&mut self, enabled: bool) {
+        self.response_pruning_enabled = enabled;
+    }
+
+    pub fn current_fsm_state(&self) -> &str {
+        &self.current_fsm_state
+    }
+
+    pub fn active_taints(&self) -> &BTreeSet<String> {
+        &self.active_taints
+    }
+
+    pub fn observed_entities(&self) -> &BTreeSet<String> {
+        &self.observed_entities
+    }
+
+    pub fn add_manifest_stripped(&mut self, count: usize) {
+        self.manifest_tools_stripped += count;
+    }
+
+    pub fn manifest_tools_stripped(&self) -> usize {
+        self.manifest_tools_stripped
+    }
+
+    pub fn record_entity(&mut self, entity_id: &str, source: &str) -> Result<(), StateError> {
+        if !self.observed_entities.contains(entity_id) {
+            let seq = (self.events.len() as u64) + 1;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO observed_entities (trajectory_id, entity_id, first_seen_seq, source)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    self.trajectory_id,
+                    entity_id,
+                    i64::try_from(seq).unwrap_or(i64::MAX),
+                    source
+                ],
+            )?;
+            self.observed_entities.insert(entity_id.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn add_taint(&mut self, label: &str, source_tool: &str) -> Result<(), StateError> {
+        if !self.active_taints.contains(label) {
+            let seq = (self.events.len() as u64) + 1;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO taint_ledger (trajectory_id, label, applied_at_seq, source_tool)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    self.trajectory_id,
+                    label,
+                    i64::try_from(seq).unwrap_or(i64::MAX),
+                    source_tool
+                ],
+            )?;
+            self.active_taints.insert(label.to_string());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_event(
+        &mut self,
+        timestamp: DateTime<Utc>,
+        event_type: impl Into<String>,
+        tool_name: Option<String>,
+        tool_args: Option<Map<String, Value>>,
+        fsm_state_after: String,
+        decision: EventDecision,
+        drift_axes: BTreeSet<DriftAxis>,
+        violations: Vec<DriftViolation>,
+        args_hash: Option<String>,
+        pruning: Option<PruningReport>,
+        narrowing_hint: Option<CompliantNarrowingHint>,
+        pre_call_lease_hop: u32,
+        lease_hop_index: u32,
+    ) -> Result<&AuditEvent, StateError> {
+        self.append_event_with_wire(
+            timestamp,
+            event_type,
+            tool_name,
+            tool_args,
+            fsm_state_after,
+            decision,
+            drift_axes,
+            violations,
+            args_hash,
+            pruning,
+            narrowing_hint,
+            pre_call_lease_hop,
+            lease_hop_index,
+            WireReplyMeta::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_event_with_wire(
+        &mut self,
+        timestamp: DateTime<Utc>,
+        event_type: impl Into<String>,
+        tool_name: Option<String>,
+        tool_args: Option<Map<String, Value>>,
+        fsm_state_after: String,
+        decision: EventDecision,
+        drift_axes: BTreeSet<DriftAxis>,
+        violations: Vec<DriftViolation>,
+        args_hash: Option<String>,
+        pruning: Option<PruningReport>,
+        narrowing_hint: Option<CompliantNarrowingHint>,
+        pre_call_lease_hop: u32,
+        lease_hop_index: u32,
+        wire: WireReplyMeta,
+    ) -> Result<&AuditEvent, StateError> {
+        let seq = (self.events.len() as u64) + 1;
+        let fsm_state_before = self.current_fsm_state.clone();
+        let next_fsm_state = fsm_state_after.clone();
+
+        let mut ev = AuditEvent {
+            seq,
+            timestamp,
+            eval_timestamp: wire.eval_timestamp,
+            event_type: event_type.into(),
+            tool_name,
+            tool_args,
+            fsm_state_before,
+            fsm_state_after,
+            decision,
+            drift_axes,
+            violations,
+            args_hash,
+            forwarded_args_hash: wire.forwarded_args_hash,
+            pruning,
+            narrowing_hint,
+            taint_flags: self.active_taints.clone(),
+            pre_call_lease_hop,
+            lease_hop_index,
+            wire_bytes_sent: wire.wire_bytes_sent,
+            wire_reply_blake3: wire.wire_reply_blake3,
+            upstream_error_redacted: wire.upstream_error_redacted,
+            upstream_tool_error: wire.upstream_tool_error,
+            manifest_tools_stripped: wire.manifest_tools_stripped,
+            prev_event_hash: self.last_event_hash.clone(),
+            event_hash: String::new(),
+        };
+        ev.event_hash = ev.compute_hash();
+
+        self.conn.execute(
+            "INSERT INTO events (
+                trajectory_id, seq, timestamp, eval_timestamp, event_type, tool_name, tool_args_json,
+                fsm_state_before, fsm_state_after, decision,
+                drift_axes_json, violations_json, args_hash, forwarded_args_hash,
+                pruning_json, narrowing_hint_json, taint_flags_json,
+                pre_call_lease_hop, lease_hop_index,
+                wire_bytes_sent, wire_reply_blake3, upstream_error_redacted,
+                upstream_tool_error, manifest_tools_stripped,
+                prev_event_hash, event_hash
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+            params![
+                self.trajectory_id,
+                i64::try_from(ev.seq).unwrap_or(i64::MAX),
+                ev.timestamp.to_rfc3339(),
+                ev.eval_timestamp.map(|t| t.to_rfc3339()),
+                ev.event_type,
+                ev.tool_name,
+                ev.tool_args.as_ref().map(serde_json::to_string).transpose()?,
+                ev.fsm_state_before,
+                ev.fsm_state_after,
+                serde_json::to_string(&ev.decision)?,
+                serde_json::to_string(&ev.drift_axes)?,
+                serde_json::to_string(&ev.violations)?,
+                ev.args_hash,
+                ev.forwarded_args_hash,
+                ev.pruning.as_ref().map(serde_json::to_string).transpose()?,
+                ev.narrowing_hint
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+                serde_json::to_string(&ev.taint_flags)?,
+                ev.pre_call_lease_hop,
+                ev.lease_hop_index,
+                ev.wire_bytes_sent as i64,
+                ev.wire_reply_blake3,
+                i64::from(ev.upstream_error_redacted),
+                i64::from(ev.upstream_tool_error),
+                ev.manifest_tools_stripped as i64,
+                ev.prev_event_hash,
+                ev.event_hash,
+            ],
+        )?;
+
+        self.current_fsm_state = next_fsm_state;
+        self.manifest_tools_stripped += ev.manifest_tools_stripped;
+        self.last_event_hash = ev.event_hash.clone();
+        self.events.push(ev);
+        Ok(self.events.last().unwrap())
+    }
+
+    pub fn finalize_receipt(
+        &mut self,
+        lease_chain: &LeaseChain,
+        finished_at: DateTime<Utc>,
+    ) -> Result<ComplianceReceipt, StateError> {
+        self.conn.execute(
+            "UPDATE trajectories SET finished_at = ?1 WHERE trajectory_id = ?2",
+            params![finished_at.to_rfc3339(), self.trajectory_id],
+        )?;
+
+        let (final_fsm_state, active_taints) = match self.events.last() {
+            Some(last) => (last.fsm_state_after.clone(), last.taint_flags.clone()),
+            None => (self.initial_fsm_state.clone(), BTreeSet::new()),
+        };
+
+        let mut summary = ReceiptSummary {
+            manifest_tools_stripped: 0,
+            lease_hops: lease_chain.hops().len(),
+            final_fsm_state,
+            active_taints,
+            ..Default::default()
+        };
+
+        for ev in &self.events {
+            if ev.event_type == "tools/call" {
+                summary.total_tool_calls += 1;
+                match ev.decision {
+                    EventDecision::Allowed => summary.allowed_calls += 1,
+                    EventDecision::Blocked => {
+                        summary.blocked_calls += 1;
+                        for axis in &ev.drift_axes {
+                            *summary.drift_attempts_by_axis.entry(*axis).or_insert(0) += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if ev.event_type == "server/notification_dropped" {
+                if ev.decision == EventDecision::Blocked {
+                    summary.server_notifications_dropped += 1;
+                    for axis in &ev.drift_axes {
+                        *summary.drift_attempts_by_axis.entry(*axis).or_insert(0) += 1;
+                    }
+                }
+            } else if ev.decision == EventDecision::Blocked {
+                summary.blocked_mcp_methods += 1;
+                for axis in &ev.drift_axes {
+                    *summary.drift_attempts_by_axis.entry(*axis).or_insert(0) += 1;
+                }
+            }
+            summary.manifest_tools_stripped += ev.manifest_tools_stripped;
+            summary.total_wire_bytes_to_client += ev.wire_bytes_sent;
+            if ev.upstream_error_redacted {
+                summary.upstream_errors_redacted += 1;
+            }
+            if let Some(p) = &ev.pruning {
+                summary.total_fields_stripped += p.fields_stripped.len();
+                summary.total_records_trimmed += p.records_before.saturating_sub(p.records_after);
+                summary.total_out_of_scope_records_dropped += p.out_of_scope_records_dropped;
+                summary.total_out_of_horizon_records_dropped += p.out_of_horizon_records_dropped;
+                summary.total_pii_redactions += p.pii_redactions;
+                if p.unstructured_text_blocked {
+                    summary.unstructured_payloads_blocked += 1;
+                }
+                summary.non_text_items_blocked += p.non_text_items_blocked;
+                summary.total_logical_records_delivered += p.logical_records_delivered;
+                summary.total_bytes_delivered += p.delivered_bytes;
+                if p.byte_budget_truncated {
+                    summary.byte_budget_truncations += 1;
+                }
+            }
+        }
+
+        let mut receipt = ComplianceReceipt {
+            schema_version: "1".to_string(),
+            trajectory_id: self.trajectory_id.clone(),
+            policy_id: self.policy_id.clone(),
+            policy_hash: self.policy_hash.clone(),
+            started_at: self.started_at,
+            finished_at,
+            verifying_key_hex: lease_chain.verifying_key_hex(),
+            key_mode: lease_chain.key_mode(),
+            response_pruning_enabled: self.response_pruning_enabled,
+            summary,
+            lease_chain: lease_chain.hops().to_vec(),
+            events: self.events.clone(),
+            receipt_hash: String::new(),
+            receipt_signature_hex: String::new(),
+        };
+        receipt.receipt_hash = receipt.compute_hash();
+        let sig = lease_chain.signing_key().sign(receipt.receipt_hash.as_bytes());
+        receipt.receipt_signature_hex = hex::encode(sig.to_bytes());
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{
+        default_allowed_mcp_methods, DataBounds, PolicySpec, ScopeBounds, TimeBounds, ToolBounds,
+    };
+
+    #[test]
+    fn r8_verify_receipt_handles_uppercase_file_scheme_and_multibyte_utf8() {
+        let now = Utc::now();
+        let mut allowed_mcp_methods = default_allowed_mcp_methods();
+        allowed_mcp_methods.insert("resources/read".to_string());
+        let policy = PolicySpec {
+            version: "1".into(),
+            policy_id: "r8_test".into(),
+            description: None,
+            data: DataBounds::default(),
+            scope: ScopeBounds {
+                allowed_prefixes: Some(BTreeSet::from([
+                    "/workspace/acme/billing".to_string(),
+                    "/a文件数据".to_string(),
+                ])),
+                ..ScopeBounds::default()
+            },
+            time: TimeBounds {
+                reference_time: Some(now),
+                ..TimeBounds::default()
+            },
+            tools: ToolBounds {
+                allowed_tools: BTreeSet::from(["read_billing_file".to_string()]),
+                allowed_mcp_methods,
+                allow_resources_read: true,
+                allow_server_sampling: false,
+                allowed_server_notifications: BTreeSet::new(),
+                filter_manifest: true,
+                max_calls: None,
+                initial_state: "init".into(),
+                transitions: Vec::new(),
+                writes_require_untainted: true,
+                tool_rules: BTreeMap::new(),
+            },
+        };
+
+        let chain = LeaseChain::new(&policy, "traj_r8".into(), now);
+        let mut ledger = TrajectoryLedger::open_in_memory(
+            "traj_r8".into(),
+            policy.policy_id.clone(),
+            policy.policy_hash(),
+            &chain.active().lease_hash,
+            &chain.verifying_key_hex(),
+            "init".into(),
+            now,
+        )
+        .unwrap();
+
+        let mut req_args = Map::new();
+        req_args.insert(
+            "uri".into(),
+            Value::String("FILE:///workspace/acme/billing/q4.json".into()),
+        );
+        let args_hash = blake3::hash(&serde_json::to_vec(&req_args).unwrap())
+            .to_hex()
+            .to_string();
+
+        let mut fwd_args = Map::new();
+        fwd_args.insert(
+            "uri".into(),
+            Value::String("file:///workspace/acme/billing/q4.json".into()),
+        );
+        let fwd_hash = blake3::hash(&serde_json::to_vec(&fwd_args).unwrap())
+            .to_hex()
+            .to_string();
+
+        ledger
+            .append_event_with_wire(
+                now,
+                "resources/read",
+                None,
+                Some(req_args),
+                "init".into(),
+                EventDecision::Allowed,
+                BTreeSet::new(),
+                Vec::new(),
+                Some(args_hash),
+                None,
+                None,
+                0,
+                0,
+                WireReplyMeta {
+                    forwarded_args_hash: Some(fwd_hash),
+                    ..WireReplyMeta::default()
+                },
+            )
+            .unwrap();
+
+        // Also verify a multi-byte UTF-8 URI where byte index 7 falls inside a UTF-8 codepoint
+        // (`/a` = 2 bytes, `文` = 3 bytes [2..5], `件` = 3 bytes [5..8]) never panics.
+        let utf8_uri = "/a文件数据/q4.json";
+        assert!(!utf8_uri.is_char_boundary(7));
+        let mut utf8_req = Map::new();
+        utf8_req.insert("uri".into(), Value::String(utf8_uri.into()));
+        let utf8_args_hash = blake3::hash(&serde_json::to_vec(&utf8_req).unwrap())
+            .to_hex()
+            .to_string();
+        ledger
+            .append_event_with_wire(
+                now,
+                "resources/read",
+                None,
+                Some(utf8_req),
+                "init".into(),
+                EventDecision::Allowed,
+                BTreeSet::new(),
+                Vec::new(),
+                Some(utf8_args_hash.clone()),
+                None,
+                None,
+                0,
+                0,
+                WireReplyMeta {
+                    forwarded_args_hash: Some(utf8_args_hash),
+                    ..WireReplyMeta::default()
+                },
+            )
+            .unwrap();
+
+        let receipt = ledger.finalize_receipt(&chain, now).unwrap();
+        let expected_vk = chain.verifying_key_hex();
+        verify_receipt_with_options(
+            &receipt,
+            &VerifyOptions {
+                trusted_pubkey_hex: Some(expected_vk),
+                allow_ephemeral: false,
+            },
+        )
+        .expect("uppercase FILE:// canonicalized to file:// must pass receipt verification");
+    }
+}

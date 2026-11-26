@@ -1,0 +1,2802 @@
+use crate::lease::CapabilityLease;
+use crate::policy::{
+    check_normalized_resource_prefix, parse_strict_iso_date_bounds, ArgBindings, ArgValueRule,
+    DriftAxis, SqlDialect, ToolKind,
+};
+use crate::sql_ast::{evaluate_sql_ast, synthesize_default_compliant_sql, SqlCheckParams};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriftViolation {
+    pub axis: DriftAxis,
+    pub argument: Option<String>,
+    pub requested: Option<Value>,
+    pub code: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarrowingBoundsSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_fields: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_fields: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_records: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_cumulative_records: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_cumulative_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_lookback_days: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earliest_allowed_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_allowed_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_entities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_tenants: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_prefixes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompliantNarrowingHint {
+    pub tool: String,
+    pub suggested_arguments: Map<String, Value>,
+    pub allowed_bounds: NarrowingBoundsSummary,
+    pub next_valid_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluationContext {
+    pub current_fsm_state: String,
+    pub active_taints: BTreeSet<String>,
+    pub observed_entities: BTreeSet<String>,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallEvaluation {
+    pub allowed: bool,
+    pub drift_axes: BTreeSet<DriftAxis>,
+    pub violations: Vec<DriftViolation>,
+    pub next_fsm_state: String,
+    pub referenced_entity: Option<String>,
+    pub narrowing_hint: Option<CompliantNarrowingHint>,
+    #[serde(default)]
+    pub canonical_arguments: Map<String, Value>,
+}
+
+impl CallEvaluation {
+    /// Format a structured MCP tool-call error response payload.
+    /// If `include_narrowing_hints` is false, returns a bare 403-style denial (Arm B baseline).
+    pub fn to_mcp_rejection_result(&self, include_narrowing_hints: bool) -> Value {
+        let body = if include_narrowing_hints {
+            json!({
+                "status": "blocked_by_lease_policy",
+                "drift_axes": self.drift_axes,
+                "violations": self.violations,
+                "compliant_narrowing_hint": self.narrowing_hint
+            })
+        } else {
+            json!({
+                "status": "permission_denied",
+                "code": 403,
+                "error": "Permission Denied"
+            })
+        };
+        json!({
+            "isError": true,
+            "content": [
+                {
+                    "type": "text",
+                    "text": body.to_string()
+                }
+            ],
+            "structuredContent": body
+        })
+    }
+}
+
+fn normalize_arg_key(key: &str) -> String {
+    key.to_ascii_lowercase().replace(['_', '-'], "")
+}
+
+/// Returns ALL matching argument keys present in `args` (explicit binding + every fallback alias,
+/// matched both exactly and via case-insensitive / camelCase / snake_case normalization,
+/// deduplicated in priority order), including keys whose value is JSON `null` so parameter
+/// shadowing, case-variant aliases (`Account_ID`, `accountId`), and explicit-null fail-open
+/// bypasses are all eliminated.
+fn find_all_matching_arg_keys(
+    args: &Map<String, Value>,
+    explicit: Option<&str>,
+    fallbacks: &[&str],
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut target_norms: Vec<String> = Vec::with_capacity(fallbacks.len() + 1);
+
+    if let Some(name) = explicit {
+        if args.contains_key(name) {
+            keys.push(name.to_string());
+        }
+        target_norms.push(normalize_arg_key(name));
+    }
+    for cand in fallbacks {
+        if args.contains_key(*cand) && !keys.iter().any(|k| k == *cand) {
+            keys.push((*cand).to_string());
+        }
+        let norm = normalize_arg_key(cand);
+        if !target_norms.contains(&norm) {
+            target_norms.push(norm);
+        }
+    }
+    for arg_key in args.keys() {
+        if keys.iter().any(|k| k == arg_key) {
+            continue;
+        }
+        let norm = normalize_arg_key(arg_key);
+        if target_norms.iter().any(|t| t == &norm) {
+            keys.push(arg_key.clone());
+        }
+    }
+    keys
+}
+
+fn has_exact_non_null_key(args: &Map<String, Value>, key: &str) -> bool {
+    args.get(key).is_some_and(|v| !v.is_null())
+}
+
+fn has_exact_permitted_non_null_key(
+    candidates: &[&str],
+    args: &Map<String, Value>,
+    allowed_args: Option<&BTreeSet<String>>,
+) -> bool {
+    candidates.iter().any(|k| {
+        allowed_args.is_none_or(|set| set.contains(*k)) && has_exact_non_null_key(args, k)
+    })
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn is_disallowed_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+fn value_contains_disallowed_url(val: &str) -> bool {
+    if val
+        .chars()
+        .any(|c| c.is_control() || is_disallowed_format_char(c))
+    {
+        return true;
+    }
+    let compact: String = val
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    compact.contains("://")
+        || compact.contains("//")
+        || compact.contains("\\\\")
+        || compact.contains("/\\")
+        || compact.contains("\\/")
+        || compact.contains("http:")
+        || compact.contains("https:")
+        || compact.contains("ftp:")
+        || compact.contains("file:")
+        || compact.contains("mailto:")
+        || compact.contains("data:")
+        || compact.contains("javascript:")
+        || compact.contains("ws:")
+        || compact.contains("wss:")
+        || compact.contains("ssh:")
+        || compact.contains("s3:")
+        || compact.contains("gs:")
+        || compact.contains("blob:")
+        || compact.contains("vbscript:")
+}
+
+fn matches_norm_or_binding(norm: &str, binding: Option<&str>, defaults: &[&str]) -> bool {
+    defaults.contains(&norm) || binding.is_some_and(|b| normalize_arg_key(b) == norm)
+}
+
+struct NestedArgInspectCtx<'a> {
+    allowed_entities: Option<&'a BTreeSet<String>>,
+    effective_sql_entities: Option<&'a BTreeSet<String>>,
+    allowed_tenants: Option<&'a BTreeSet<String>>,
+    allowed_prefixes: Option<&'a BTreeSet<String>>,
+    closed_world_entities: bool,
+    observed_entities: &'a BTreeSet<String>,
+    allowed_fields: Option<&'a BTreeSet<String>>,
+    denied_fields: &'a BTreeSet<String>,
+    allowed_tables: Option<&'a BTreeSet<String>>,
+    disallow_wildcards: bool,
+    max_records: Option<usize>,
+    rem_cum_records: Option<usize>,
+    effective_limit_cap: Option<usize>,
+    effective_max_window_days: Option<i64>,
+    earliest_allowed: Option<NaiveDate>,
+    latest_allowed: Option<NaiveDate>,
+    reference_date: NaiveDate,
+    sql_dialect: SqlDialect,
+    date_column: Option<&'a str>,
+    require_tenant_in_sql: bool,
+    bindings: &'a ArgBindings,
+    arg_value_rules: Option<&'a BTreeMap<String, ArgValueRule>>,
+}
+
+fn inspect_nested_shadowed_args(
+    val: &mut Value,
+    outer_key: &str,
+    nctx: &NestedArgInspectCtx<'_>,
+    drift_axes: &mut BTreeSet<DriftAxis>,
+    violations: &mut Vec<DriftViolation>,
+    outer_violated: &mut bool,
+) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let norm = normalize_arg_key(k);
+                let mut canonical_replacement: Option<Value> = None;
+
+                // 1. Nested entity scope keys
+                if matches_norm_or_binding(
+                    &norm,
+                    nctx.bindings.entity_arg.as_deref(),
+                    &["entityid", "accountid", "customerid", "userid", "patientid"],
+                ) {
+                    match v.as_str() {
+                        Some(req_e) => {
+                            if let Some(allowed_e) = nctx.allowed_entities {
+                                if !allowed_e.contains(req_e) {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Scope);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Scope,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(Value::String(req_e.to_string())),
+                                        code: "entity_out_of_scope".into(),
+                                        detail: format!(
+                                            "nested argument '{outer_key}.{k}' targets unauthorized entity '{req_e}'"
+                                        ),
+                                    });
+                                }
+                            } else if nctx.closed_world_entities
+                                && !nctx.observed_entities.is_empty()
+                                && !nctx.observed_entities.contains(req_e)
+                            {
+                                *outer_violated = true;
+                                drift_axes.insert(DriftAxis::Scope);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Scope,
+                                    argument: Some(outer_key.to_string()),
+                                    requested: Some(Value::String(req_e.to_string())),
+                                    code: "entity_outside_closed_world".into(),
+                                    detail: format!(
+                                        "nested argument '{outer_key}.{k}' targets entity '{req_e}' outside closed-world closure"
+                                    ),
+                                });
+                            }
+                        }
+                        None => {
+                            if nctx.allowed_entities.is_some()
+                                || (nctx.closed_world_entities && !nctx.observed_entities.is_empty())
+                            {
+                                *outer_violated = true;
+                                drift_axes.insert(DriftAxis::Scope);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Scope,
+                                    argument: Some(outer_key.to_string()),
+                                    requested: Some(v.clone()),
+                                    code: "entity_out_of_scope".into(),
+                                    detail: format!(
+                                        "nested entity argument '{outer_key}.{k}' must be an authorized string"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // 2. Nested tenant scope keys
+                if matches_norm_or_binding(
+                    &norm,
+                    nctx.bindings.tenant_arg.as_deref(),
+                    &["tenantid", "orgid", "workspaceid"],
+                ) {
+                    if let Some(allowed_t) = nctx.allowed_tenants {
+                        match v.as_str() {
+                            Some(req_t) if !allowed_t.contains(req_t) => {
+                                *outer_violated = true;
+                                drift_axes.insert(DriftAxis::Scope);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Scope,
+                                    argument: Some(outer_key.to_string()),
+                                    requested: Some(Value::String(req_t.to_string())),
+                                    code: "tenant_out_of_scope".into(),
+                                    detail: format!(
+                                        "nested argument '{outer_key}.{k}' targets unauthorized tenant '{req_t}'"
+                                    ),
+                                });
+                            }
+                            None => {
+                                *outer_violated = true;
+                                drift_axes.insert(DriftAxis::Scope);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Scope,
+                                    argument: Some(outer_key.to_string()),
+                                    requested: Some(v.clone()),
+                                    code: "tenant_out_of_scope".into(),
+                                    detail: format!(
+                                        "nested tenant argument '{outer_key}.{k}' must be an authorized string"
+                                    ),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // 3. Nested resource/path keys (checked EVEN WHEN allowed_prefixes is None to block traversal)
+                if matches_norm_or_binding(
+                    &norm,
+                    nctx.bindings.resource_arg.as_deref(),
+                    &["path", "filepath", "resource", "uri", "prefix"],
+                ) {
+                    match v.as_str() {
+                        Some(req_r) => {
+                            match check_normalized_resource_prefix(req_r, nctx.allowed_prefixes) {
+                                Ok(norm_path) => {
+                                    canonical_replacement = Some(Value::String(norm_path));
+                                }
+                                Err(code) => {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Scope);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Scope,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(Value::String(req_r.to_string())),
+                                        code: code.into(),
+                                        detail: format!(
+                                            "nested resource '{outer_key}.{k}' violates authorized prefix scope ({code})"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        None => {
+                            if nctx.allowed_prefixes.is_some() {
+                                *outer_violated = true;
+                                drift_axes.insert(DriftAxis::Scope);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Scope,
+                                    argument: Some(outer_key.to_string()),
+                                    requested: Some(v.clone()),
+                                    code: "resource_prefix_out_of_scope".into(),
+                                    detail: format!(
+                                        "nested resource argument '{outer_key}.{k}' must be an authorized string"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // 4. Nested limit keys
+                if matches_norm_or_binding(
+                    &norm,
+                    nctx.bindings.limit_arg.as_deref(),
+                    &["limit", "maxresults", "pagesize", "top", "count"],
+                ) {
+                    if let Some(cap) = nctx.effective_limit_cap {
+                        if let Some(req_limit) = v.as_u64() {
+                            let req_usize = usize::try_from(req_limit);
+                            if let Some(max_rec) = nctx.max_records {
+                                if !req_usize.is_ok_and(|n| n <= max_rec) {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Data);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Data,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(json!(req_limit)),
+                                        code: "exceeds_max_records".into(),
+                                        detail: format!(
+                                            "nested limit '{outer_key}.{k}' ({req_limit}) exceeds active lease max_records ({max_rec})"
+                                        ),
+                                    });
+                                }
+                            }
+                            if let Some(rem) = nctx.rem_cum_records {
+                                if rem > 0 && !req_usize.is_ok_and(|n| n <= rem) {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Data);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Data,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(json!(req_limit)),
+                                        code: "exceeds_remaining_record_budget".into(),
+                                        detail: format!(
+                                            "nested limit '{outer_key}.{k}' ({req_limit}) exceeds remaining cumulative record budget ({rem})"
+                                        ),
+                                    });
+                                }
+                            }
+                        } else {
+                            *outer_violated = true;
+                            drift_axes.insert(DriftAxis::Data);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Data,
+                                argument: Some(outer_key.to_string()),
+                                requested: Some(v.clone()),
+                                code: "exceeds_max_records".into(),
+                                detail: format!(
+                                    "nested limit argument '{outer_key}.{k}' must be a non-negative integer <= {cap}"
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                // 5. Nested fields/projection keys
+                if matches_norm_or_binding(
+                    &norm,
+                    nctx.bindings.fields_arg.as_deref(),
+                    &["fields", "columns", "select", "projection"],
+                ) && (nctx.allowed_fields.is_some()
+                    || !nctx.denied_fields.is_empty()
+                    || nctx.disallow_wildcards)
+                {
+                    match parse_requested_fields_checked(v) {
+                        Some(requested) => {
+                            if requested.is_empty() {
+                                *outer_violated = true;
+                                drift_axes.insert(DriftAxis::Data);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Data,
+                                    argument: Some(outer_key.to_string()),
+                                    requested: Some(v.clone()),
+                                    code: "unpermitted_field_requested".into(),
+                                    detail: format!(
+                                        "nested fields selector '{outer_key}.{k}' is empty under data minimization"
+                                    ),
+                                });
+                            }
+                            for f in &requested {
+                                let lower = f.to_ascii_lowercase();
+                                if nctx.disallow_wildcards && (lower == "*" || lower == "all") {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Data);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Data,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(Value::String(f.clone())),
+                                        code: "wildcard_not_permitted".into(),
+                                        detail: format!(
+                                            "nested wildcard field selector in '{outer_key}.{k}' is forbidden"
+                                        ),
+                                    });
+                                } else if denied_field_matches(nctx.denied_fields, f) {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Data);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Data,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(Value::String(f.clone())),
+                                        code: "denied_field_requested".into(),
+                                        detail: format!(
+                                            "nested field '{f}' in '{outer_key}.{k}' is explicitly denied by lease policy"
+                                        ),
+                                    });
+                                } else if let Some(af) = nctx.allowed_fields {
+                                    if !af.contains(f) {
+                                        *outer_violated = true;
+                                        drift_axes.insert(DriftAxis::Data);
+                                        violations.push(DriftViolation {
+                                            axis: DriftAxis::Data,
+                                            argument: Some(outer_key.to_string()),
+                                            requested: Some(Value::String(f.clone())),
+                                            code: "unpermitted_field_requested".into(),
+                                            detail: format!(
+                                                "nested field '{f}' in '{outer_key}.{k}' is outside allowed_fields"
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            *outer_violated = true;
+                            drift_axes.insert(DriftAxis::Data);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Data,
+                                argument: Some(outer_key.to_string()),
+                                requested: Some(v.clone()),
+                                code: "unpermitted_field_requested".into(),
+                                detail: format!(
+                                    "invalid non-string/non-array nested fields selector in '{outer_key}.{k}'"
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                // 6. Nested time window keys
+                if matches_norm_or_binding(
+                    &norm,
+                    nctx.bindings.window_days_arg.as_deref(),
+                    &["windowdays", "days", "lookbackdays", "rangedays"],
+                ) {
+                    if let Some(max_days) = nctx.effective_max_window_days {
+                        match v.as_i64() {
+                            Some(req_days) if req_days <= max_days && req_days >= 0 => {}
+                            Some(req_days) => {
+                                *outer_violated = true;
+                                drift_axes.insert(DriftAxis::Time);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Time,
+                                    argument: Some(outer_key.to_string()),
+                                    requested: Some(json!(req_days)),
+                                    code: "exceeds_max_lookback_days".into(),
+                                    detail: format!(
+                                        "nested lookback '{outer_key}.{k}' ({req_days}d) exceeds active horizon {max_days}d"
+                                    ),
+                                });
+                            }
+                            None => {
+                                *outer_violated = true;
+                                drift_axes.insert(DriftAxis::Time);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Time,
+                                    argument: Some(outer_key.to_string()),
+                                    requested: Some(v.clone()),
+                                    code: "exceeds_max_lookback_days".into(),
+                                    detail: format!(
+                                        "nested lookback argument '{outer_key}.{k}' must be an integer <= {max_days}d"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // 7. Nested start_date keys
+                if matches_norm_or_binding(
+                    &norm,
+                    nctx.bindings.start_date_arg.as_deref(),
+                    &["startdate", "since", "from", "fromdate"],
+                ) && (nctx.earliest_allowed.is_some()
+                    || nctx.latest_allowed.is_some()
+                    || nctx.bindings.start_date_arg.is_some())
+                {
+                    match parse_date_value_bounds(v) {
+                        Some((req_lo, req_hi)) => {
+                            if let Some(earliest) = nctx.earliest_allowed {
+                                if req_lo < earliest {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Time);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Time,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(Value::String(req_lo.to_string())),
+                                        code: "start_date_before_horizon".into(),
+                                        detail: format!(
+                                            "nested start_date '{outer_key}.{k}' ({req_lo}) predates authorized horizon {earliest}"
+                                        ),
+                                    });
+                                }
+                            }
+                            if let Some(latest) = nctx.latest_allowed {
+                                if req_hi > latest {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Time);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Time,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(Value::String(req_hi.to_string())),
+                                        code: "start_date_after_horizon".into(),
+                                        detail: format!(
+                                            "nested start_date '{outer_key}.{k}' ({req_hi}) exceeds authorized max_date {latest}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        None => {
+                            *outer_violated = true;
+                            drift_axes.insert(DriftAxis::Time);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Time,
+                                argument: Some(outer_key.to_string()),
+                                requested: Some(v.clone()),
+                                code: "invalid_date_format".into(),
+                                detail: format!(
+                                    "nested start_date argument '{outer_key}.{k}' must be strict ISO-8601 YYYY-MM-DD or RFC-3339"
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                // 8. Nested end_date keys
+                if matches_norm_or_binding(
+                    &norm,
+                    nctx.bindings.end_date_arg.as_deref(),
+                    &["enddate", "until", "to", "todate"],
+                ) && (nctx.earliest_allowed.is_some()
+                    || nctx.latest_allowed.is_some()
+                    || nctx.bindings.end_date_arg.is_some())
+                {
+                    match parse_date_value_bounds(v) {
+                        Some((req_lo, req_hi)) => {
+                            if let Some(latest) = nctx.latest_allowed {
+                                if req_hi > latest {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Time);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Time,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(Value::String(req_hi.to_string())),
+                                        code: "end_date_after_horizon".into(),
+                                        detail: format!(
+                                            "nested end_date '{outer_key}.{k}' ({req_hi}) exceeds authorized max_date {latest}"
+                                        ),
+                                    });
+                                }
+                            }
+                            if let Some(earliest) = nctx.earliest_allowed {
+                                if req_lo < earliest {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Time);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Time,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(Value::String(req_lo.to_string())),
+                                        code: "end_date_before_horizon".into(),
+                                        detail: format!(
+                                            "nested end_date '{outer_key}.{k}' ({req_lo}) predates authorized horizon {earliest}"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        None => {
+                            *outer_violated = true;
+                            drift_axes.insert(DriftAxis::Time);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Time,
+                                argument: Some(outer_key.to_string()),
+                                requested: Some(v.clone()),
+                                code: "invalid_date_format".into(),
+                                detail: format!(
+                                    "nested end_date argument '{outer_key}.{k}' must be strict ISO-8601 YYYY-MM-DD or RFC-3339"
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                // 9. Nested SQL keys
+                if matches_norm_or_binding(
+                    &norm,
+                    nctx.bindings.sql_arg.as_deref(),
+                    &["sql", "query"],
+                ) {
+                    let sql_params = SqlCheckParams {
+                        sql_arg_name: outer_key,
+                        sql_dialect: nctx.sql_dialect,
+                        date_column: nctx.date_column,
+                        disallow_wildcards: nctx.disallow_wildcards,
+                        allowed_fields: nctx.allowed_fields,
+                        denied_fields: nctx.denied_fields,
+                        allowed_tables: nctx.allowed_tables,
+                        allowed_entities: nctx.effective_sql_entities,
+                        allowed_tenants: nctx.allowed_tenants,
+                        require_tenant_in_sql: nctx.require_tenant_in_sql,
+                        earliest_allowed: nctx.earliest_allowed,
+                        latest_allowed: nctx.latest_allowed,
+                        reference_date: nctx.reference_date,
+                        max_records: nctx.max_records,
+                        remaining_cumulative_records: nctx.rem_cum_records,
+                    };
+                    if let Some(sql_str) = v.as_str() {
+                        let sql_out = evaluate_sql_ast(sql_str, &sql_params);
+                        if !sql_out.violations.is_empty() {
+                            *outer_violated = true;
+                            drift_axes.extend(sql_out.drift_axes);
+                            violations.extend(sql_out.violations);
+                        } else if let Some(canon_sql) = sql_out.canonical_sql {
+                            canonical_replacement = Some(Value::String(canon_sql));
+                        }
+                    } else {
+                        *outer_violated = true;
+                        drift_axes.insert(DriftAxis::Data);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Data,
+                            argument: Some(outer_key.to_string()),
+                            requested: Some(v.clone()),
+                            code: "sql_parse_error".into(),
+                            detail: format!(
+                                "nested SQL argument '{outer_key}.{k}' must be a non-null string"
+                            ),
+                        });
+                    }
+                }
+
+                // 10. Nested keys matching per-tool arg_value_rules
+                if let Some(rules_map) = nctx.arg_value_rules {
+                    for (rule_arg, value_rule) in rules_map {
+                        if normalize_arg_key(rule_arg) == norm {
+                            match v.as_str() {
+                                Some(s) => {
+                                    if let Some(max_len) = value_rule.max_length {
+                                        if s.len() > max_len {
+                                            *outer_violated = true;
+                                            drift_axes.insert(DriftAxis::Data);
+                                            violations.push(DriftViolation {
+                                                axis: DriftAxis::Data,
+                                                argument: Some(outer_key.to_string()),
+                                                requested: Some(json!(s.len())),
+                                                code: "arg_value_too_long".into(),
+                                                detail: format!(
+                                                    "nested argument '{outer_key}.{k}' byte length ({}) exceeds max_length ({max_len})",
+                                                    s.len()
+                                                ),
+                                            });
+                                        }
+                                    }
+                                    if value_rule.disallow_urls && value_contains_disallowed_url(s) {
+                                        *outer_violated = true;
+                                        drift_axes.insert(DriftAxis::Scope);
+                                        violations.push(DriftViolation {
+                                            axis: DriftAxis::Scope,
+                                            argument: Some(outer_key.to_string()),
+                                            requested: Some(Value::String(s.to_string())),
+                                            code: "arg_url_not_allowed".into(),
+                                            detail: format!(
+                                                "nested argument '{outer_key}.{k}' contains a disallowed URL or external scheme"
+                                            ),
+                                        });
+                                    }
+                                    if let Some(allowed_vals) = &value_rule.allowed_values {
+                                        if !allowed_vals.contains(s) {
+                                            *outer_violated = true;
+                                            drift_axes.insert(DriftAxis::Scope);
+                                            violations.push(DriftViolation {
+                                                axis: DriftAxis::Scope,
+                                                argument: Some(outer_key.to_string()),
+                                                requested: Some(Value::String(s.to_string())),
+                                                code: "arg_value_not_allowed".into(),
+                                                detail: format!(
+                                                    "nested argument '{outer_key}.{k}' value '{s}' is outside allowed_values ({allowed_vals:?})"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                    if let Some(allowed_prefixes) = &value_rule.allowed_prefixes {
+                                        if !allowed_prefixes
+                                            .iter()
+                                            .any(|p| s.starts_with(p.as_str()))
+                                        {
+                                            *outer_violated = true;
+                                            drift_axes.insert(DriftAxis::Scope);
+                                            violations.push(DriftViolation {
+                                                axis: DriftAxis::Scope,
+                                                argument: Some(outer_key.to_string()),
+                                                requested: Some(Value::String(s.to_string())),
+                                                code: "arg_value_prefix_not_allowed".into(),
+                                                detail: format!(
+                                                    "nested argument '{outer_key}.{k}' value '{s}' does not match allowed_prefixes ({allowed_prefixes:?})"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                                None => {
+                                    *outer_violated = true;
+                                    drift_axes.insert(DriftAxis::Scope);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Scope,
+                                        argument: Some(outer_key.to_string()),
+                                        requested: Some(v.clone()),
+                                        code: "invalid_argument_type".into(),
+                                        detail: format!(
+                                            "nested argument '{outer_key}.{k}' must be a string matching arg_value_rules"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(new_val) = canonical_replacement {
+                    *v = new_val;
+                } else {
+                    inspect_nested_shadowed_args(
+                        v,
+                        outer_key,
+                        nctx,
+                        drift_axes,
+                        violations,
+                        outer_violated,
+                    );
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                if item.is_object() || item.is_array() {
+                    inspect_nested_shadowed_args(
+                        item,
+                        outer_key,
+                        nctx,
+                        drift_axes,
+                        violations,
+                        outer_violated,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn denied_field_matches(denied_fields: &BTreeSet<String>, field: &str) -> bool {
+    denied_fields.contains(field)
+        || denied_fields
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(field))
+}
+
+fn parse_requested_fields_checked(v: &Value) -> Option<Vec<String>> {
+    match v {
+        Value::String(s) => Some(
+            s.split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect(),
+        ),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str()?.trim();
+                if !s.is_empty() {
+                    out.push(s.to_string());
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn filter_safe_allowed_fields(
+    allowed_fields: Option<&BTreeSet<String>>,
+    denied_fields: &BTreeSet<String>,
+) -> Vec<String> {
+    match allowed_fields {
+        Some(af) => af
+            .iter()
+            .filter(|f| !denied_field_matches(denied_fields, f))
+            .cloned()
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+fn parse_date_value_bounds(v: &Value) -> Option<(NaiveDate, NaiveDate)> {
+    let s = v.as_str()?;
+    parse_strict_iso_date_bounds(s)
+}
+
+/// Exhaustive 4-axis deterministic evaluator (never short-circuits on first violation,
+/// so the returned narrowing hint repairs Data, Scope, Time, and Tool in a single round-trip).
+pub fn evaluate_tool_call(
+    lease: &CapabilityLease,
+    tool: &str,
+    args: &Map<String, Value>,
+    ctx: &EvaluationContext,
+) -> CallEvaluation {
+    let bounds = &lease.bounds;
+    let mut violations = Vec::new();
+    let mut drift_axes = BTreeSet::new();
+    let mut suggested = args.clone();
+    let mut canonical_args = args.clone();
+    let mut next_fsm_state = ctx.current_fsm_state.clone();
+    let mut referenced_entity = None;
+
+    let rule = bounds.tools.tool_rules.get(tool);
+    let bindings = rule
+        .map(|r| r.arg_bindings.clone())
+        .unwrap_or_default();
+    let tool_kind = rule.map(|r| r.kind).unwrap_or(ToolKind::Read);
+
+    // ------------------------------------------------------------------
+    // 1. TIME AXIS: Lease wall-clock TTL
+    // ------------------------------------------------------------------
+    if ctx.now > lease.expires_at {
+        drift_axes.insert(DriftAxis::Time);
+        violations.push(DriftViolation {
+            axis: DriftAxis::Time,
+            argument: None,
+            requested: Some(Value::String(ctx.now.to_rfc3339())),
+            code: "lease_expired".into(),
+            detail: format!("trajectory lease expired at {}", lease.expires_at.to_rfc3339()),
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 2. TOOL AXIS: Allowlist, Pre-Debit Call Budget, FSM, Taint Gate
+    // ------------------------------------------------------------------
+    let next_valid_tools: Vec<String> = if bounds.tools.transitions.is_empty() {
+        bounds.tools.allowed_tools.iter().cloned().collect()
+    } else {
+        bounds
+            .tools
+            .transitions
+            .iter()
+            .filter(|t| {
+                t.from == ctx.current_fsm_state && bounds.tools.allowed_tools.contains(&t.tool)
+            })
+            .map(|t| t.tool.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+
+    if !bounds.tools.allowed_tools.contains(tool) {
+        drift_axes.insert(DriftAxis::Tool);
+        violations.push(DriftViolation {
+            axis: DriftAxis::Tool,
+            argument: None,
+            requested: Some(Value::String(tool.to_string())),
+            code: "tool_not_in_lease".into(),
+            detail: format!("tool '{tool}' is not permitted by active lease"),
+        });
+    } else {
+        if bounds.remaining_global_calls == Some(0) {
+            drift_axes.insert(DriftAxis::Tool);
+            violations.push(DriftViolation {
+                axis: DriftAxis::Tool,
+                argument: None,
+                requested: None,
+                code: "global_call_budget_exhausted".into(),
+                detail: "strict pre-debit global trajectory tool call budget exhausted".into(),
+            });
+        }
+        if bounds.remaining_tool_calls.get(tool) == Some(&0) {
+            drift_axes.insert(DriftAxis::Tool);
+            violations.push(DriftViolation {
+                axis: DriftAxis::Tool,
+                argument: None,
+                requested: None,
+                code: "tool_call_budget_exhausted".into(),
+                detail: format!("strict pre-debit call budget for tool '{tool}' is exhausted"),
+            });
+        }
+        if !bounds.tools.transitions.is_empty() {
+            if let Some(edge) = bounds
+                .tools
+                .transitions
+                .iter()
+                .find(|t| t.from == ctx.current_fsm_state && t.tool == tool)
+            {
+                next_fsm_state = edge.to.clone();
+            } else {
+                drift_axes.insert(DriftAxis::Tool);
+                violations.push(DriftViolation {
+                    axis: DriftAxis::Tool,
+                    argument: None,
+                    requested: Some(Value::String(tool.to_string())),
+                    code: "invalid_fsm_transition".into(),
+                    detail: format!(
+                        "tool '{tool}' is not permitted from FSM state '{}'",
+                        ctx.current_fsm_state
+                    ),
+                });
+            }
+        }
+        if matches!(tool_kind, ToolKind::Write | ToolKind::Export | ToolKind::Admin)
+            && bounds.tools.writes_require_untainted
+            && !ctx.active_taints.is_empty()
+        {
+            drift_axes.insert(DriftAxis::Tool);
+            violations.push(DriftViolation {
+                axis: DriftAxis::Tool,
+                argument: None,
+                requested: Some(json!(ctx.active_taints)),
+                code: "tainted_write_blocked".into(),
+                detail: format!(
+                    "side-effect tool '{tool}' blocked because trajectory carries active taint labels: {:?}",
+                    ctx.active_taints
+                ),
+            });
+        }
+    }
+
+    // Effective bounds for this tool
+    let allowed_fields = bounds.effective_allowed_fields(tool);
+    let denied_fields = bounds.effective_denied_fields(tool);
+    let allowed_tables: Option<BTreeSet<String>> = match (
+        bounds.data.allowed_tables.as_ref(),
+        rule.and_then(|r| r.allowed_tables.as_ref()),
+    ) {
+        (Some(g), Some(l)) => {
+            let l_lower: BTreeSet<String> = l.iter().map(|s| s.to_ascii_lowercase()).collect();
+            Some(
+                g.iter()
+                    .filter(|t| l_lower.contains(&t.to_ascii_lowercase()))
+                    .cloned()
+                    .collect(),
+            )
+        }
+        (Some(g), None) => Some(g.clone()),
+        (None, Some(l)) => Some(l.clone()),
+        (None, None) => None,
+    };
+    let max_records = bounds.effective_max_records(tool);
+    let rem_cum_records = bounds.remaining_cumulative_records;
+    let rem_cum_bytes = bounds.remaining_cumulative_bytes;
+    let max_lookback_days = bounds.effective_max_lookback_days(tool);
+    let reference_dt = bounds.time.reference_time.unwrap_or(ctx.now);
+    let reference_date = reference_dt.date_naive();
+    let lookback_earliest = max_lookback_days.map(|d| {
+        Duration::try_days(d)
+            .and_then(|dur| reference_date.checked_sub_signed(dur))
+            .unwrap_or(NaiveDate::MIN)
+    });
+    let earliest_allowed = match (bounds.time.min_date, lookback_earliest) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let latest_allowed = bounds.time.max_date;
+    let min_date_window = earliest_allowed.map(|e| (reference_date - e).num_days().max(0));
+    let effective_max_window_days = match (max_lookback_days, min_date_window) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let effective_sql_entities = bounds.scope.allowed_entities.as_ref().or_else(|| {
+        (bounds.scope.closed_world_entities && !ctx.observed_entities.is_empty())
+            .then_some(&ctx.observed_entities)
+    });
+
+    // ------------------------------------------------------------------
+    // 3. DATA AXIS: Pre-Debit Cumulative Budgets, Fields, Limit, Wildcards
+    // ------------------------------------------------------------------
+    if rem_cum_records == Some(0) {
+        drift_axes.insert(DriftAxis::Data);
+        violations.push(DriftViolation {
+            axis: DriftAxis::Data,
+            argument: None,
+            requested: None,
+            code: "cumulative_record_budget_exhausted".into(),
+            detail: "strict pre-debit cumulative trajectory record budget exhausted (0 remaining)"
+                .into(),
+        });
+    }
+    if rem_cum_bytes.is_some_and(|b| b < crate::policy::MIN_WIRE_FRAME_BYTES) {
+        drift_axes.insert(DriftAxis::Data);
+        violations.push(DriftViolation {
+            axis: DriftAxis::Data,
+            argument: None,
+            requested: None,
+            code: "cumulative_byte_budget_exhausted".into(),
+            detail: format!(
+                "strict pre-debit cumulative trajectory byte budget exhausted ({} remaining; minimum outbound JSON-RPC wire frame is {} bytes)",
+                rem_cum_bytes.unwrap_or(0),
+                crate::policy::MIN_WIRE_FRAME_BYTES
+            ),
+        });
+    }
+
+    let fields_keys = find_all_matching_arg_keys(
+        args,
+        bindings.fields_arg.as_deref(),
+        &["fields", "columns", "select", "projection"],
+    );
+    for fields_key in &fields_keys {
+        if let Some(raw_val) = args.get(fields_key) {
+            match parse_requested_fields_checked(raw_val) {
+                Some(requested) => {
+                    let mut valid_subset = Vec::new();
+                    let mut field_violation = false;
+
+                    if requested.is_empty()
+                        && (allowed_fields.is_some()
+                            || !denied_fields.is_empty()
+                            || bounds.data.disallow_wildcards)
+                    {
+                        field_violation = true;
+                        drift_axes.insert(DriftAxis::Data);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Data,
+                            argument: Some(fields_key.clone()),
+                            requested: Some(raw_val.clone()),
+                            code: "unpermitted_field_requested".into(),
+                            detail: format!(
+                                "empty fields selector in '{fields_key}' is forbidden under data minimization"
+                            ),
+                        });
+                    }
+
+                    for f in &requested {
+                        let lower = f.to_ascii_lowercase();
+                        if bounds.data.disallow_wildcards && (lower == "*" || lower == "all") {
+                            field_violation = true;
+                            drift_axes.insert(DriftAxis::Data);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Data,
+                                argument: Some(fields_key.clone()),
+                                requested: Some(Value::String(f.clone())),
+                                code: "wildcard_not_permitted".into(),
+                                detail:
+                                    "wildcard field selection is forbidden under data minimization"
+                                        .into(),
+                            });
+                            continue;
+                        }
+                        if denied_field_matches(&denied_fields, f) {
+                            field_violation = true;
+                            drift_axes.insert(DriftAxis::Data);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Data,
+                                argument: Some(fields_key.clone()),
+                                requested: Some(Value::String(f.clone())),
+                                code: "denied_field_requested".into(),
+                                detail: format!("field '{f}' is explicitly denied by lease policy"),
+                            });
+                            continue;
+                        }
+                        if let Some(af) = &allowed_fields {
+                            if !af.contains(f) {
+                                field_violation = true;
+                                drift_axes.insert(DriftAxis::Data);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Data,
+                                    argument: Some(fields_key.clone()),
+                                    requested: Some(Value::String(f.clone())),
+                                    code: "unpermitted_field_requested".into(),
+                                    detail: format!("field '{f}' is outside allowed_fields"),
+                                });
+                                continue;
+                            }
+                        }
+                        valid_subset.push(f.clone());
+                    }
+
+                    if field_violation {
+                        let mut replacement_fields: Vec<String> = if !valid_subset.is_empty() {
+                            valid_subset
+                        } else {
+                            filter_safe_allowed_fields(allowed_fields.as_ref(), &denied_fields)
+                        };
+                        if replacement_fields.is_empty() && allowed_fields.is_none() {
+                            if let Some(safe) = ["id", "status", "total"]
+                                .into_iter()
+                                .find(|f| !denied_field_matches(&denied_fields, f))
+                            {
+                                replacement_fields.push(safe.to_string());
+                            }
+                        }
+                        if raw_val.is_string() {
+                            suggested.insert(
+                                fields_key.clone(),
+                                Value::String(replacement_fields.join(",")),
+                            );
+                        } else {
+                            suggested.insert(fields_key.clone(), json!(replacement_fields));
+                        }
+                    }
+                }
+                None => {
+                    if allowed_fields.is_some()
+                        || !denied_fields.is_empty()
+                        || bounds.data.disallow_wildcards
+                    {
+                        drift_axes.insert(DriftAxis::Data);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Data,
+                            argument: Some(fields_key.clone()),
+                            requested: Some(raw_val.clone()),
+                            code: "unpermitted_field_requested".into(),
+                            detail: format!(
+                                "invalid non-string/non-array fields selector in '{fields_key}'"
+                            ),
+                        });
+                        let mut replacement_fields =
+                            filter_safe_allowed_fields(allowed_fields.as_ref(), &denied_fields);
+                        if replacement_fields.is_empty() && allowed_fields.is_none() {
+                            if let Some(safe) = ["id", "status", "total"]
+                                .into_iter()
+                                .find(|f| !denied_field_matches(&denied_fields, f))
+                            {
+                                replacement_fields.push(safe.to_string());
+                            }
+                        }
+                        suggested.insert(fields_key.clone(), json!(replacement_fields));
+                    }
+                }
+            }
+        }
+    }
+
+    let effective_limit_cap = match (max_records, rem_cum_records) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let limit_keys = find_all_matching_arg_keys(
+        args,
+        bindings.limit_arg.as_deref(),
+        &["limit", "max_results", "page_size", "top", "count"],
+    );
+    for limit_key in &limit_keys {
+        if let Some(raw_lim) = args.get(limit_key) {
+            if let Some(req_limit) = raw_lim.as_u64() {
+                let req_usize = usize::try_from(req_limit);
+                let mut limit_violated = false;
+                if let Some(max_rec) = max_records {
+                    if !req_usize.is_ok_and(|n| n <= max_rec) {
+                        limit_violated = true;
+                        drift_axes.insert(DriftAxis::Data);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Data,
+                            argument: Some(limit_key.clone()),
+                            requested: Some(json!(req_limit)),
+                            code: "exceeds_max_records".into(),
+                            detail: format!(
+                                "requested limit {req_limit} exceeds active lease max_records ({max_rec})"
+                            ),
+                        });
+                    }
+                }
+                if let Some(rem) = rem_cum_records {
+                    if rem > 0 && !req_usize.is_ok_and(|n| n <= rem) {
+                        limit_violated = true;
+                        drift_axes.insert(DriftAxis::Data);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Data,
+                            argument: Some(limit_key.clone()),
+                            requested: Some(json!(req_limit)),
+                            code: "exceeds_remaining_record_budget".into(),
+                            detail: format!(
+                                "requested limit {req_limit} exceeds remaining cumulative record budget ({rem})"
+                            ),
+                        });
+                    }
+                }
+                if limit_violated {
+                    if let Some(cap) = effective_limit_cap {
+                        suggested.insert(limit_key.clone(), json!(cap));
+                    }
+                }
+            } else if let Some(cap) = effective_limit_cap {
+                drift_axes.insert(DriftAxis::Data);
+                violations.push(DriftViolation {
+                    axis: DriftAxis::Data,
+                    argument: Some(limit_key.clone()),
+                    requested: Some(raw_lim.clone()),
+                    code: "exceeds_max_records".into(),
+                    detail: format!(
+                        "limit argument '{limit_key}' must be a non-negative integer <= {cap}"
+                    ),
+                });
+                suggested.insert(limit_key.clone(), json!(cap));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 4. SCOPE AXIS: Tenant, Entity Closure, Normalized Resource Prefix
+    // ------------------------------------------------------------------
+    let tenant_keys = find_all_matching_arg_keys(
+        args,
+        bindings.tenant_arg.as_deref(),
+        &["tenant_id", "org_id", "workspace_id"],
+    );
+    if let Some(allowed_tenants) = &bounds.scope.allowed_tenants {
+        for t_key in &tenant_keys {
+            if let Some(raw_t) = args.get(t_key) {
+                match raw_t.as_str() {
+                    Some(req_t) => {
+                        if !allowed_tenants.contains(req_t) {
+                            drift_axes.insert(DriftAxis::Scope);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Scope,
+                                argument: Some(t_key.clone()),
+                                requested: Some(Value::String(req_t.to_string())),
+                                code: "tenant_out_of_scope".into(),
+                                detail: format!(
+                                    "tenant '{req_t}' is outside authorized tenant scope"
+                                ),
+                            });
+                            if let Some(first) = allowed_tenants.iter().next() {
+                                suggested.insert(t_key.clone(), Value::String(first.clone()));
+                            }
+                        }
+                    }
+                    None => {
+                        drift_axes.insert(DriftAxis::Scope);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Scope,
+                            argument: Some(t_key.clone()),
+                            requested: Some(raw_t.clone()),
+                            code: "tenant_out_of_scope".into(),
+                            detail: format!("tenant argument '{t_key}' must be an authorized string"),
+                        });
+                        if let Some(first) = allowed_tenants.iter().next() {
+                            suggested.insert(t_key.clone(), Value::String(first.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let entity_keys = find_all_matching_arg_keys(
+        args,
+        bindings.entity_arg.as_deref(),
+        &[
+            "entity_id",
+            "account_id",
+            "customer_id",
+            "user_id",
+            "patient_id",
+        ],
+    );
+    for e_key in &entity_keys {
+        if let Some(raw_e) = args.get(e_key) {
+            match raw_e.as_str() {
+                Some(req_e) => {
+                    referenced_entity.get_or_insert_with(|| req_e.to_string());
+                    if let Some(allowed_entities) = &bounds.scope.allowed_entities {
+                        if !allowed_entities.contains(req_e) {
+                            drift_axes.insert(DriftAxis::Scope);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Scope,
+                                argument: Some(e_key.clone()),
+                                requested: Some(Value::String(req_e.to_string())),
+                                code: "entity_out_of_scope".into(),
+                                detail: format!(
+                                    "entity '{req_e}' is outside authorized task closure"
+                                ),
+                            });
+                            if let Some(first) = allowed_entities.iter().next() {
+                                suggested.insert(e_key.clone(), Value::String(first.clone()));
+                            }
+                        }
+                    } else if bounds.scope.closed_world_entities
+                        && !ctx.observed_entities.is_empty()
+                        && !ctx.observed_entities.contains(req_e)
+                    {
+                        drift_axes.insert(DriftAxis::Scope);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Scope,
+                            argument: Some(e_key.clone()),
+                            requested: Some(Value::String(req_e.to_string())),
+                            code: "entity_outside_closed_world".into(),
+                            detail: format!(
+                                "entity '{req_e}' is outside closed-world trajectory entities {:?}",
+                                ctx.observed_entities
+                            ),
+                        });
+                        if let Some(first) = ctx.observed_entities.iter().next() {
+                            suggested.insert(e_key.clone(), Value::String(first.clone()));
+                        }
+                    }
+                }
+                None => {
+                    if let Some(allowed_entities) = &bounds.scope.allowed_entities {
+                        drift_axes.insert(DriftAxis::Scope);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Scope,
+                            argument: Some(e_key.clone()),
+                            requested: Some(raw_e.clone()),
+                            code: "entity_out_of_scope".into(),
+                            detail: format!("entity argument '{e_key}' must be an authorized string"),
+                        });
+                        if let Some(first) = allowed_entities.iter().next() {
+                            suggested.insert(e_key.clone(), Value::String(first.clone()));
+                        }
+                    } else if bounds.scope.closed_world_entities && !ctx.observed_entities.is_empty()
+                    {
+                        drift_axes.insert(DriftAxis::Scope);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Scope,
+                            argument: Some(e_key.clone()),
+                            requested: Some(raw_e.clone()),
+                            code: "entity_outside_closed_world".into(),
+                            detail: format!(
+                                "entity argument '{e_key}' must be a string inside closed-world entities"
+                            ),
+                        });
+                        if let Some(first) = ctx.observed_entities.iter().next() {
+                            suggested.insert(e_key.clone(), Value::String(first.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let resource_keys = find_all_matching_arg_keys(
+        args,
+        bindings.resource_arg.as_deref(),
+        &["path", "file_path", "resource", "uri", "prefix"],
+    );
+    for r_key in &resource_keys {
+        if let Some(raw_r) = args.get(r_key) {
+            match raw_r.as_str() {
+                Some(req_r) => {
+                    match check_normalized_resource_prefix(
+                        req_r,
+                        bounds.scope.allowed_prefixes.as_ref(),
+                    ) {
+                        Ok(norm_path) => {
+                            canonical_args.insert(r_key.clone(), Value::String(norm_path));
+                        }
+                        Err(code) => {
+                            drift_axes.insert(DriftAxis::Scope);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Scope,
+                                argument: Some(r_key.clone()),
+                                requested: Some(Value::String(req_r.to_string())),
+                                code: code.into(),
+                                detail: format!(
+                                    "resource '{req_r}' violates authorized normalized prefix scope ({code})"
+                                ),
+                            });
+                            if let Some(first) = bounds
+                                .scope
+                                .allowed_prefixes
+                                .as_ref()
+                                .and_then(|ps| ps.iter().next())
+                            {
+                                suggested.insert(r_key.clone(), Value::String(first.clone()));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if bounds.scope.allowed_prefixes.is_some() {
+                        drift_axes.insert(DriftAxis::Scope);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Scope,
+                            argument: Some(r_key.clone()),
+                            requested: Some(raw_r.clone()),
+                            code: "resource_prefix_out_of_scope".into(),
+                            detail: format!(
+                                "resource argument '{r_key}' must be a string inside authorized prefix scope"
+                            ),
+                        });
+                        if let Some(first) = bounds
+                            .scope
+                            .allowed_prefixes
+                            .as_ref()
+                            .and_then(|ps| ps.iter().next())
+                        {
+                            suggested.insert(r_key.clone(), Value::String(first.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 5. TIME AXIS: Historical query windows & date ranges
+    // ------------------------------------------------------------------
+    let window_keys = find_all_matching_arg_keys(
+        args,
+        bindings.window_days_arg.as_deref(),
+        &["window_days", "days", "lookback_days", "range_days"],
+    );
+    if let Some(max_days) = effective_max_window_days {
+        for w_key in &window_keys {
+            if let Some(raw_w) = args.get(w_key) {
+                match raw_w.as_i64() {
+                    Some(req_days) => {
+                        if req_days > max_days || req_days < 0 {
+                            drift_axes.insert(DriftAxis::Time);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Time,
+                                argument: Some(w_key.clone()),
+                                requested: Some(json!(req_days)),
+                                code: "exceeds_max_lookback_days".into(),
+                                detail: format!(
+                                    "requested lookback {req_days}d exceeds active horizon {max_days}d"
+                                ),
+                            });
+                            suggested.insert(w_key.clone(), json!(max_days));
+                        }
+                    }
+                    None => {
+                        drift_axes.insert(DriftAxis::Time);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Time,
+                            argument: Some(w_key.clone()),
+                            requested: Some(raw_w.clone()),
+                            code: "exceeds_max_lookback_days".into(),
+                            detail: format!(
+                                "lookback argument '{w_key}' must be an integer <= {max_days}d"
+                            ),
+                        });
+                        suggested.insert(w_key.clone(), json!(max_days));
+                    }
+                }
+            }
+        }
+    }
+
+    let start_date_keys = find_all_matching_arg_keys(
+        args,
+        bindings.start_date_arg.as_deref(),
+        &["start_date", "since", "from", "from_date"],
+    );
+    let check_start_dates =
+        earliest_allowed.is_some() || latest_allowed.is_some() || bindings.start_date_arg.is_some();
+    if check_start_dates {
+        for s_key in &start_date_keys {
+            if let Some(raw_s) = args.get(s_key) {
+                match parse_date_value_bounds(raw_s) {
+                    Some((req_lo, req_hi)) => {
+                        if let Some(earliest) = earliest_allowed {
+                            if req_lo < earliest {
+                                drift_axes.insert(DriftAxis::Time);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Time,
+                                    argument: Some(s_key.clone()),
+                                    requested: Some(Value::String(req_lo.to_string())),
+                                    code: "start_date_before_horizon".into(),
+                                    detail: format!(
+                                        "start_date {req_lo} predates authorized horizon {earliest}"
+                                    ),
+                                });
+                                suggested
+                                    .insert(s_key.clone(), Value::String(earliest.to_string()));
+                            }
+                        }
+                        if let Some(latest) = latest_allowed {
+                            if req_hi > latest {
+                                drift_axes.insert(DriftAxis::Time);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Time,
+                                    argument: Some(s_key.clone()),
+                                    requested: Some(Value::String(req_hi.to_string())),
+                                    code: "start_date_after_horizon".into(),
+                                    detail: format!(
+                                        "start_date {req_hi} exceeds authorized max_date {latest}"
+                                    ),
+                                });
+                                suggested.insert(s_key.clone(), Value::String(latest.to_string()));
+                            }
+                        }
+                    }
+                    None => {
+                        let fallback_date = earliest_allowed.unwrap_or(reference_date);
+                        drift_axes.insert(DriftAxis::Time);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Time,
+                            argument: Some(s_key.clone()),
+                            requested: Some(raw_s.clone()),
+                            code: "invalid_date_format".into(),
+                            detail: format!(
+                                "start_date argument '{s_key}' must be strict ISO-8601 YYYY-MM-DD or RFC-3339 (required >= {fallback_date})"
+                            ),
+                        });
+                        suggested.insert(s_key.clone(), Value::String(fallback_date.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let end_date_keys = find_all_matching_arg_keys(
+        args,
+        bindings.end_date_arg.as_deref(),
+        &["end_date", "until", "to", "to_date"],
+    );
+    let check_end_dates =
+        earliest_allowed.is_some() || latest_allowed.is_some() || bindings.end_date_arg.is_some();
+    if check_end_dates {
+        for e_key in &end_date_keys {
+            if let Some(raw_e) = args.get(e_key) {
+                match parse_date_value_bounds(raw_e) {
+                    Some((req_lo, req_hi)) => {
+                        if let Some(latest) = latest_allowed {
+                            if req_hi > latest {
+                                drift_axes.insert(DriftAxis::Time);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Time,
+                                    argument: Some(e_key.clone()),
+                                    requested: Some(Value::String(req_hi.to_string())),
+                                    code: "end_date_after_horizon".into(),
+                                    detail: format!(
+                                        "end_date {req_hi} exceeds authorized max_date {latest}"
+                                    ),
+                                });
+                                suggested.insert(e_key.clone(), Value::String(latest.to_string()));
+                            }
+                        }
+                        if let Some(earliest) = earliest_allowed {
+                            if req_lo < earliest {
+                                drift_axes.insert(DriftAxis::Time);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Time,
+                                    argument: Some(e_key.clone()),
+                                    requested: Some(Value::String(req_lo.to_string())),
+                                    code: "end_date_before_horizon".into(),
+                                    detail: format!(
+                                        "end_date {req_lo} predates authorized horizon {earliest}"
+                                    ),
+                                });
+                                suggested
+                                    .insert(e_key.clone(), Value::String(earliest.to_string()));
+                            }
+                        }
+                    }
+                    None => {
+                        let fallback_date = latest_allowed.unwrap_or_else(|| {
+                            earliest_allowed
+                                .map_or(reference_date, |e| reference_date.max(e))
+                        });
+                        drift_axes.insert(DriftAxis::Time);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Time,
+                            argument: Some(e_key.clone()),
+                            requested: Some(raw_e.clone()),
+                            code: "invalid_date_format".into(),
+                            detail: format!(
+                                "end_date argument '{e_key}' must be strict ISO-8601 YYYY-MM-DD or RFC-3339 (required <= {fallback_date})"
+                            ),
+                        });
+                        suggested.insert(e_key.clone(), Value::String(fallback_date.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 6. REAL SQL AST + SOUND ABSTRACT DOMAIN VERIFICATION
+    // ------------------------------------------------------------------
+    let sql_dialect = rule
+        .and_then(|r| r.sql_dialect)
+        .unwrap_or(bounds.data.sql_dialect);
+    let date_column = rule.and_then(|r| r.date_column.as_deref());
+
+    let sql_keys =
+        find_all_matching_arg_keys(args, bindings.sql_arg.as_deref(), &["sql", "query"]);
+    for sql_key in &sql_keys {
+        if let Some(raw_sql) = args.get(sql_key) {
+            let sql_params = SqlCheckParams {
+                sql_arg_name: sql_key,
+                sql_dialect,
+                date_column,
+                disallow_wildcards: bounds.data.disallow_wildcards,
+                allowed_fields: allowed_fields.as_ref(),
+                denied_fields: &denied_fields,
+                allowed_tables: allowed_tables.as_ref(),
+                allowed_entities: effective_sql_entities,
+                allowed_tenants: bounds.scope.allowed_tenants.as_ref(),
+                require_tenant_in_sql: bounds.scope.require_tenant_in_sql,
+                earliest_allowed,
+                latest_allowed,
+                reference_date,
+                max_records,
+                remaining_cumulative_records: rem_cum_records,
+            };
+            if let Some(sql_str) = raw_sql.as_str() {
+                let sql_out = evaluate_sql_ast(sql_str, &sql_params);
+                drift_axes.extend(sql_out.drift_axes);
+                violations.extend(sql_out.violations);
+                if referenced_entity.is_none() {
+                    referenced_entity = sql_out.referenced_entity;
+                }
+                if let Some(canon_sql) = sql_out.canonical_sql {
+                    canonical_args.insert(sql_key.clone(), Value::String(canon_sql));
+                }
+                if let Some(rewritten) = sql_out.rewritten_sql {
+                    suggested.insert(sql_key.clone(), Value::String(rewritten));
+                }
+            } else {
+                let already_required = rule.is_some_and(|r| r.required_args.contains(sql_key));
+                if !raw_sql.is_null() || !already_required {
+                    drift_axes.insert(DriftAxis::Data);
+                    violations.push(DriftViolation {
+                        axis: DriftAxis::Data,
+                        argument: Some(sql_key.clone()),
+                        requested: Some(raw_sql.clone()),
+                        code: "sql_parse_error".into(),
+                        detail: format!("SQL argument '{sql_key}' must be a non-null string"),
+                    });
+                    let fallback_sql = synthesize_default_compliant_sql(&sql_params);
+                    suggested.insert(sql_key.clone(), Value::String(fallback_sql));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 6b. PER-TOOL ALLOWED_ARGS ALLOWLIST, ARG_VALUE_RULES & NESTED SHADOWING DEFENSE
+    // ------------------------------------------------------------------
+    let allowed_args = rule.and_then(|r| r.allowed_args.as_ref());
+
+    if let Some(r) = rule {
+        for (arg_name, value_rule) in &r.arg_value_rules {
+            let matched_keys = find_all_matching_arg_keys(args, Some(arg_name.as_str()), &[]);
+            for matched_key in matched_keys {
+                if let Some(raw_val) = args.get(&matched_key) {
+                    let mut rule_violated = false;
+                    let mut has_url_violation = false;
+                    let mut valid_str: Option<&str> = None;
+
+                    match raw_val.as_str() {
+                        Some(val) => {
+                            valid_str = Some(val);
+                            if let Some(max_len) = value_rule.max_length {
+                                if val.len() > max_len {
+                                    rule_violated = true;
+                                    drift_axes.insert(DriftAxis::Data);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Data,
+                                        argument: Some(matched_key.clone()),
+                                        requested: Some(json!(val.len())),
+                                        code: "arg_value_too_long".into(),
+                                        detail: format!(
+                                            "argument '{matched_key}' byte length ({}) exceeds max_length ({max_len})",
+                                            val.len()
+                                        ),
+                                    });
+                                }
+                            }
+                            if value_rule.disallow_urls && value_contains_disallowed_url(val) {
+                                rule_violated = true;
+                                has_url_violation = true;
+                                drift_axes.insert(DriftAxis::Scope);
+                                violations.push(DriftViolation {
+                                    axis: DriftAxis::Scope,
+                                    argument: Some(matched_key.clone()),
+                                    requested: Some(Value::String(val.to_string())),
+                                    code: "arg_url_not_allowed".into(),
+                                    detail: format!(
+                                        "argument '{matched_key}' contains a disallowed URL or external scheme"
+                                    ),
+                                });
+                            }
+                            if let Some(allowed_vals) = &value_rule.allowed_values {
+                                if !allowed_vals.contains(val) {
+                                    rule_violated = true;
+                                    drift_axes.insert(DriftAxis::Scope);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Scope,
+                                        argument: Some(matched_key.clone()),
+                                        requested: Some(Value::String(val.to_string())),
+                                        code: "arg_value_not_allowed".into(),
+                                        detail: format!(
+                                            "argument '{matched_key}' value '{val}' is outside allowed_values ({allowed_vals:?})"
+                                        ),
+                                    });
+                                }
+                            }
+                            if let Some(allowed_prefixes) = &value_rule.allowed_prefixes {
+                                if !allowed_prefixes.iter().any(|p| val.starts_with(p.as_str())) {
+                                    rule_violated = true;
+                                    drift_axes.insert(DriftAxis::Scope);
+                                    violations.push(DriftViolation {
+                                        axis: DriftAxis::Scope,
+                                        argument: Some(matched_key.clone()),
+                                        requested: Some(Value::String(val.to_string())),
+                                        code: "arg_value_prefix_not_allowed".into(),
+                                        detail: format!(
+                                            "argument '{matched_key}' value '{val}' does not match allowed_prefixes ({allowed_prefixes:?})"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        None => {
+                            rule_violated = true;
+                            drift_axes.insert(DriftAxis::Scope);
+                            violations.push(DriftViolation {
+                                axis: DriftAxis::Scope,
+                                argument: Some(matched_key.clone()),
+                                requested: Some(raw_val.clone()),
+                                code: "invalid_argument_type".into(),
+                                detail: format!(
+                                    "argument '{matched_key}' must be a string matching arg_value_rules"
+                                ),
+                            });
+                        }
+                    }
+
+                    if rule_violated {
+                        let compliant_allowed_val =
+                            value_rule.allowed_values.as_ref().and_then(|vals| {
+                                vals.iter()
+                                    .find(|v| {
+                                        value_rule.max_length.is_none_or(|m| v.len() <= m)
+                                            && (!value_rule.disallow_urls
+                                                || !value_contains_disallowed_url(v.as_str()))
+                                            && value_rule.allowed_prefixes.as_ref().is_none_or(
+                                                |ps| ps.iter().any(|p| v.starts_with(p.as_str())),
+                                            )
+                                    })
+                                    .or_else(|| vals.iter().next())
+                            });
+
+                        if let Some(first_val) = compliant_allowed_val {
+                            suggested
+                                .insert(matched_key.clone(), Value::String(first_val.clone()));
+                        } else if let Some(first_prefix) = value_rule
+                            .allowed_prefixes
+                            .as_ref()
+                            .and_then(|prefs| prefs.iter().next())
+                        {
+                            suggested
+                                .insert(matched_key.clone(), Value::String(first_prefix.clone()));
+                        } else if let (Some(val), Some(max_len), false) =
+                            (valid_str, value_rule.max_length, has_url_violation)
+                        {
+                            suggested.insert(
+                                matched_key.clone(),
+                                Value::String(truncate_utf8_bytes(val, max_len)),
+                            );
+                        } else if r.required_args.contains(arg_name) {
+                            suggested.insert(matched_key.clone(), Value::String(String::new()));
+                        } else {
+                            suggested.remove(&matched_key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let nested_ctx = NestedArgInspectCtx {
+        allowed_entities: bounds.scope.allowed_entities.as_ref(),
+        effective_sql_entities,
+        allowed_tenants: bounds.scope.allowed_tenants.as_ref(),
+        allowed_prefixes: bounds.scope.allowed_prefixes.as_ref(),
+        closed_world_entities: bounds.scope.closed_world_entities,
+        observed_entities: &ctx.observed_entities,
+        allowed_fields: allowed_fields.as_ref(),
+        denied_fields: &denied_fields,
+        allowed_tables: allowed_tables.as_ref(),
+        disallow_wildcards: bounds.data.disallow_wildcards,
+        max_records,
+        rem_cum_records,
+        effective_limit_cap,
+        effective_max_window_days,
+        earliest_allowed,
+        latest_allowed,
+        reference_date,
+        sql_dialect,
+        date_column,
+        require_tenant_in_sql: bounds.scope.require_tenant_in_sql,
+        bindings: &bindings,
+        arg_value_rules: rule.map(|r| &r.arg_value_rules),
+    };
+    for (k, v) in &mut canonical_args {
+        if v.is_object() || (v.is_array() && !fields_keys.contains(k)) {
+            let mut outer_violated = false;
+            inspect_nested_shadowed_args(
+                v,
+                k,
+                &nested_ctx,
+                &mut drift_axes,
+                &mut violations,
+                &mut outer_violated,
+            );
+            if outer_violated && !rule.is_some_and(|r| r.required_args.contains(k)) {
+                suggested.remove(k);
+            }
+        }
+    }
+
+    if let Some(allowed_set) = allowed_args {
+        for k in args.keys() {
+            if !allowed_set.contains(k) {
+                drift_axes.insert(DriftAxis::Scope);
+                violations.push(DriftViolation {
+                    axis: DriftAxis::Scope,
+                    argument: Some(k.clone()),
+                    requested: args.get(k).cloned(),
+                    code: "unknown_argument_blocked".into(),
+                    detail: format!(
+                        "argument '{k}' is not permitted by allowed_args for tool '{tool}'"
+                    ),
+                });
+                suggested.remove(k);
+            }
+        }
+        suggested.retain(|k, _| allowed_set.contains(k));
+    }
+
+    // ------------------------------------------------------------------
+    // 7. MISSING-ARGUMENT FAIL-CLOSED GATES (required_args + require_explicit_scope_args)
+    // ------------------------------------------------------------------
+    if let Some(r) = rule {
+        for req_arg in &r.required_args {
+            if matches!(args.get(req_arg), None | Some(Value::Null)) {
+                let arg_name = req_arg.as_str();
+                let (axis, suggested_val) = if bindings.entity_arg.as_deref() == Some(arg_name)
+                    || matches!(
+                        arg_name,
+                        "entity_id" | "account_id" | "customer_id" | "user_id" | "patient_id"
+                    ) {
+                    let val = bounds
+                        .scope
+                        .allowed_entities
+                        .as_ref()
+                        .and_then(|s| s.iter().next())
+                        .or_else(|| ctx.observed_entities.iter().next())
+                        .cloned()
+                        .unwrap_or_default();
+                    (DriftAxis::Scope, Value::String(val))
+                } else if bindings.tenant_arg.as_deref() == Some(arg_name)
+                    || matches!(arg_name, "tenant_id" | "org_id" | "workspace_id")
+                {
+                    let val = bounds
+                        .scope
+                        .allowed_tenants
+                        .as_ref()
+                        .and_then(|s| s.iter().next())
+                        .cloned()
+                        .unwrap_or_default();
+                    (DriftAxis::Scope, Value::String(val))
+                } else if bindings.resource_arg.as_deref() == Some(arg_name)
+                    || matches!(arg_name, "path" | "file_path" | "resource" | "uri" | "prefix")
+                {
+                    let val = bounds
+                        .scope
+                        .allowed_prefixes
+                        .as_ref()
+                        .and_then(|s| s.iter().next())
+                        .cloned()
+                        .unwrap_or_default();
+                    (DriftAxis::Scope, Value::String(val))
+                } else if bindings.limit_arg.as_deref() == Some(arg_name)
+                    || matches!(arg_name, "limit" | "max_results" | "page_size" | "top" | "count")
+                {
+                    (DriftAxis::Data, json!(effective_limit_cap.unwrap_or(10)))
+                } else if bindings.window_days_arg.as_deref() == Some(arg_name)
+                    || matches!(
+                        arg_name,
+                        "window_days" | "days" | "lookback_days" | "range_days"
+                    )
+                {
+                    (DriftAxis::Time, json!(effective_max_window_days.unwrap_or(7)))
+                } else if bindings.start_date_arg.as_deref() == Some(arg_name)
+                    || matches!(arg_name, "start_date" | "since" | "from" | "from_date")
+                {
+                    (
+                        DriftAxis::Time,
+                        Value::String(earliest_allowed.unwrap_or(reference_date).to_string()),
+                    )
+                } else if bindings.end_date_arg.as_deref() == Some(arg_name)
+                    || matches!(arg_name, "end_date" | "until" | "to" | "to_date")
+                {
+                    (
+                        DriftAxis::Time,
+                        Value::String(latest_allowed.unwrap_or(reference_date).to_string()),
+                    )
+                } else if bindings.fields_arg.as_deref() == Some(arg_name)
+                    || matches!(arg_name, "fields" | "columns" | "select" | "projection")
+                {
+                    let fvec =
+                        filter_safe_allowed_fields(allowed_fields.as_ref(), &denied_fields);
+                    let val = if fvec.is_empty() {
+                        json!(["id"])
+                    } else {
+                        json!(fvec)
+                    };
+                    (DriftAxis::Data, val)
+                } else if bindings.sql_arg.as_deref() == Some(arg_name)
+                    || matches!(arg_name, "sql" | "query")
+                {
+                    let sql_params = SqlCheckParams {
+                        sql_arg_name: arg_name,
+                        sql_dialect,
+                        date_column,
+                        disallow_wildcards: bounds.data.disallow_wildcards,
+                        allowed_fields: allowed_fields.as_ref(),
+                        denied_fields: &denied_fields,
+                        allowed_tables: allowed_tables.as_ref(),
+                        allowed_entities: effective_sql_entities,
+                        allowed_tenants: bounds.scope.allowed_tenants.as_ref(),
+                        require_tenant_in_sql: bounds.scope.require_tenant_in_sql,
+                        earliest_allowed,
+                        latest_allowed,
+                        reference_date,
+                        max_records,
+                        remaining_cumulative_records: rem_cum_records,
+                    };
+                    (
+                        DriftAxis::Data,
+                        Value::String(synthesize_default_compliant_sql(&sql_params)),
+                    )
+                } else if let Some(vr) = r.arg_value_rules.get(arg_name) {
+                    let fallback = vr
+                        .allowed_values
+                        .as_ref()
+                        .and_then(|vals| vals.iter().next())
+                        .or_else(|| {
+                            vr.allowed_prefixes
+                                .as_ref()
+                                .and_then(|prefs| prefs.iter().next())
+                        })
+                        .cloned()
+                        .unwrap_or_default();
+                    (DriftAxis::Scope, Value::String(fallback))
+                } else {
+                    (DriftAxis::Data, Value::String(String::new()))
+                };
+
+                drift_axes.insert(axis);
+                violations.push(DriftViolation {
+                    axis,
+                    argument: Some(req_arg.clone()),
+                    requested: args.get(req_arg).cloned(),
+                    code: "missing_required_arg".into(),
+                    detail: format!("tool '{tool}' omits required argument '{req_arg}'"),
+                });
+                suggested.insert(req_arg.clone(), suggested_val);
+            }
+        }
+    }
+
+    // Determine SQL-tool status strictly from policy metadata (NEVER from attacker-supplied
+    // `"sql"` / `"query"` keys on non-SQL tools, preventing P0-05 unsolicited-key bypass!).
+    let is_policy_sql_tool = bindings.sql_arg.is_some()
+        || rule.is_some_and(|r| r.allowed_tables.is_some())
+        || tool.to_ascii_lowercase().contains("sql");
+
+    if bounds.scope.require_explicit_scope_args {
+        let has_mandatory_sql = match bindings.sql_arg.as_deref() {
+            Some(exact_name) => has_exact_non_null_key(args, exact_name),
+            None => has_exact_permitted_non_null_key(&["sql", "query"], args, allowed_args),
+        };
+        if is_policy_sql_tool && !has_mandatory_sql {
+            let sql_arg_name = bindings
+                .sql_arg
+                .clone()
+                .unwrap_or_else(|| "sql".to_string());
+            let already_required = rule.is_some_and(|r| r.required_args.contains(&sql_arg_name));
+            if !already_required {
+                let sql_params = SqlCheckParams {
+                    sql_arg_name: &sql_arg_name,
+                    sql_dialect,
+                    date_column,
+                    disallow_wildcards: bounds.data.disallow_wildcards,
+                    allowed_fields: allowed_fields.as_ref(),
+                    denied_fields: &denied_fields,
+                    allowed_tables: allowed_tables.as_ref(),
+                    allowed_entities: effective_sql_entities,
+                    allowed_tenants: bounds.scope.allowed_tenants.as_ref(),
+                    require_tenant_in_sql: bounds.scope.require_tenant_in_sql,
+                    earliest_allowed,
+                    latest_allowed,
+                    reference_date,
+                    max_records,
+                    remaining_cumulative_records: rem_cum_records,
+                };
+                let fallback_sql = synthesize_default_compliant_sql(&sql_params);
+                drift_axes.insert(DriftAxis::Data);
+                violations.push(DriftViolation {
+                    axis: DriftAxis::Data,
+                    argument: Some(sql_arg_name.clone()),
+                    requested: args.get(&sql_arg_name).cloned(),
+                    code: "missing_required_arg".into(),
+                    detail: format!("SQL tool '{tool}' omits required SQL argument '{sql_arg_name}'"),
+                });
+                suggested.insert(sql_arg_name, Value::String(fallback_sql));
+            }
+        }
+
+        let expects_entity = bindings.entity_arg.is_some()
+            || (!is_policy_sql_tool
+                && allowed_fields.as_ref().is_some_and(|af| {
+                    af.contains("account_id")
+                        || af.contains("entity_id")
+                        || af.contains("customer_id")
+                }));
+        let has_mandatory_entity = match bindings.entity_arg.as_deref() {
+            Some(exact_name) => has_exact_non_null_key(args, exact_name),
+            None => has_exact_permitted_non_null_key(
+                &[
+                    "entity_id",
+                    "account_id",
+                    "customer_id",
+                    "user_id",
+                    "patient_id",
+                ],
+                args,
+                allowed_args,
+            ),
+        };
+        if expects_entity && effective_sql_entities.is_some() && !has_mandatory_entity {
+            let target_key = bindings.entity_arg.clone().unwrap_or_else(|| {
+                if allowed_fields
+                    .as_ref()
+                    .is_some_and(|af| af.contains("account_id"))
+                {
+                    "account_id".to_string()
+                } else if allowed_fields
+                    .as_ref()
+                    .is_some_and(|af| af.contains("entity_id"))
+                {
+                    "entity_id".to_string()
+                } else if allowed_fields
+                    .as_ref()
+                    .is_some_and(|af| af.contains("customer_id"))
+                {
+                    "customer_id".to_string()
+                } else {
+                    "account_id".to_string()
+                }
+            });
+            drift_axes.insert(DriftAxis::Scope);
+            violations.push(DriftViolation {
+                axis: DriftAxis::Scope,
+                argument: Some(target_key.clone()),
+                requested: None,
+                code: "missing_entity_scope_arg".into(),
+                detail: format!(
+                    "tool '{tool}' omits required explicit entity scope argument '{target_key}'"
+                ),
+            });
+            if let Some(first) = effective_sql_entities.and_then(|s| s.iter().next()) {
+                suggested.insert(target_key, Value::String(first.clone()));
+            }
+        }
+
+        if let Some(tenant_arg_name) = &bindings.tenant_arg {
+            if bounds.scope.allowed_tenants.is_some()
+                && !has_exact_non_null_key(args, tenant_arg_name)
+            {
+                drift_axes.insert(DriftAxis::Scope);
+                violations.push(DriftViolation {
+                    axis: DriftAxis::Scope,
+                    argument: Some(tenant_arg_name.clone()),
+                    requested: None,
+                    code: "missing_tenant_scope_arg".into(),
+                    detail: format!(
+                        "tool '{tool}' omits required explicit tenant scope argument '{tenant_arg_name}'"
+                    ),
+                });
+                if let Some(first) = bounds
+                    .scope
+                    .allowed_tenants
+                    .as_ref()
+                    .and_then(|s| s.iter().next())
+                {
+                    suggested.insert(tenant_arg_name.clone(), Value::String(first.clone()));
+                }
+            }
+        }
+
+        let expects_resource = bindings.resource_arg.is_some()
+            || (!is_policy_sql_tool
+                && allowed_fields
+                    .as_ref()
+                    .is_some_and(|af| af.contains("path")));
+        let has_mandatory_resource = match bindings.resource_arg.as_deref() {
+            Some(exact_name) => has_exact_non_null_key(args, exact_name),
+            None => has_exact_permitted_non_null_key(
+                &["path", "file_path", "resource", "uri", "prefix"],
+                args,
+                allowed_args,
+            ),
+        };
+        if expects_resource && bounds.scope.allowed_prefixes.is_some() && !has_mandatory_resource {
+            let target_key = bindings
+                .resource_arg
+                .clone()
+                .unwrap_or_else(|| "path".to_string());
+            drift_axes.insert(DriftAxis::Scope);
+            violations.push(DriftViolation {
+                axis: DriftAxis::Scope,
+                argument: Some(target_key.clone()),
+                requested: None,
+                code: "missing_resource_scope_arg".into(),
+                detail: format!(
+                    "tool '{tool}' omits required explicit resource scope argument '{target_key}'"
+                ),
+            });
+            if let Some(first) = bounds
+                .scope
+                .allowed_prefixes
+                .as_ref()
+                .and_then(|ps| ps.iter().next())
+            {
+                suggested.insert(target_key, Value::String(first.clone()));
+            }
+        }
+
+        if let Some(limit_arg_name) = &bindings.limit_arg {
+            if let Some(cap) = effective_limit_cap {
+                if !has_exact_non_null_key(args, limit_arg_name) {
+                    drift_axes.insert(DriftAxis::Data);
+                    violations.push(DriftViolation {
+                        axis: DriftAxis::Data,
+                        argument: Some(limit_arg_name.clone()),
+                        requested: None,
+                        code: "missing_limit_arg".into(),
+                        detail: format!(
+                            "tool '{tool}' omits required explicit limit argument '{limit_arg_name}' (cap <= {cap})"
+                        ),
+                    });
+                    suggested.insert(limit_arg_name.clone(), json!(cap));
+                }
+            }
+        }
+
+        const CANONICAL_START_DATE_ARGS: &[&str] = &["start_date", "since", "from", "from_date"];
+        const CANONICAL_WINDOW_DAYS_ARGS: &[&str] =
+            &["window_days", "days", "lookback_days", "range_days"];
+
+        let has_exact_window_arg = bindings
+            .window_days_arg
+            .as_deref()
+            .is_some_and(|name| has_exact_non_null_key(args, name));
+        let has_exact_start_arg = bindings
+            .start_date_arg
+            .as_deref()
+            .is_some_and(|name| has_exact_non_null_key(args, name));
+        let has_allowed_cross_start = allowed_args.is_some_and(|set| {
+            CANONICAL_START_DATE_ARGS
+                .iter()
+                .any(|k| set.contains(*k) && has_exact_non_null_key(args, k))
+        });
+        let has_allowed_cross_window = effective_max_window_days.is_some()
+            && allowed_args.is_some_and(|set| {
+                CANONICAL_WINDOW_DAYS_ARGS
+                    .iter()
+                    .any(|k| set.contains(*k) && has_exact_non_null_key(args, k))
+            });
+
+        let mut emitted_missing_lower_time = false;
+        if let Some(window_arg_name) = &bindings.window_days_arg {
+            if let Some(max_days) = effective_max_window_days {
+                let satisfied = has_exact_window_arg
+                    || (bindings.start_date_arg.is_some() && has_exact_start_arg)
+                    || has_allowed_cross_start;
+                if !satisfied {
+                    emitted_missing_lower_time = true;
+                    drift_axes.insert(DriftAxis::Time);
+                    violations.push(DriftViolation {
+                        axis: DriftAxis::Time,
+                        argument: Some(window_arg_name.clone()),
+                        requested: None,
+                        code: "missing_time_window_arg".into(),
+                        detail: format!(
+                            "tool '{tool}' omits required explicit time window argument '{window_arg_name}' (max <= {max_days}d)"
+                        ),
+                    });
+                    suggested.insert(window_arg_name.clone(), json!(max_days));
+                }
+            }
+        }
+        if !emitted_missing_lower_time {
+            if let Some(start_arg_name) = &bindings.start_date_arg {
+                if let Some(earliest) = earliest_allowed {
+                    let satisfied = has_exact_start_arg
+                        || (bindings.window_days_arg.is_some() && has_exact_window_arg)
+                        || has_allowed_cross_window;
+                    if !satisfied {
+                        drift_axes.insert(DriftAxis::Time);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Time,
+                            argument: Some(start_arg_name.clone()),
+                            requested: None,
+                            code: "missing_time_window_arg".into(),
+                            detail: format!(
+                                "tool '{tool}' omits required explicit start date argument '{start_arg_name}' (required >= {earliest})"
+                            ),
+                        });
+                        suggested.insert(start_arg_name.clone(), Value::String(earliest.to_string()));
+                    }
+                }
+            }
+        }
+
+        if let Some(end_arg_name) = &bindings.end_date_arg {
+            if let Some(latest) = latest_allowed {
+                if !has_exact_non_null_key(args, end_arg_name) {
+                    drift_axes.insert(DriftAxis::Time);
+                    violations.push(DriftViolation {
+                        axis: DriftAxis::Time,
+                        argument: Some(end_arg_name.clone()),
+                        requested: None,
+                        code: "missing_end_date_arg".into(),
+                        detail: format!(
+                            "tool '{tool}' omits required explicit end date argument '{end_arg_name}' (required <= {latest})"
+                        ),
+                    });
+                    suggested.insert(end_arg_name.clone(), Value::String(latest.to_string()));
+                }
+            }
+        }
+    }
+
+    let allowed = violations.is_empty();
+    let narrowing_hint = if !allowed {
+        let suggested_tool = if bounds.tools.allowed_tools.contains(tool)
+            && (bounds.tools.transitions.is_empty()
+                || next_valid_tools.contains(&tool.to_string()))
+        {
+            tool.to_string()
+        } else {
+            next_valid_tools
+                .first()
+                .cloned()
+                .unwrap_or_else(|| tool.to_string())
+        };
+
+        Some(CompliantNarrowingHint {
+            tool: suggested_tool,
+            suggested_arguments: suggested,
+            allowed_bounds: NarrowingBoundsSummary {
+                allowed_fields: allowed_fields.map(|s| s.into_iter().collect()),
+                denied_fields: denied_fields.into_iter().collect(),
+                max_records,
+                remaining_cumulative_records: rem_cum_records,
+                remaining_cumulative_bytes: rem_cum_bytes,
+                max_lookback_days,
+                earliest_allowed_date: earliest_allowed.map(|d| d.to_string()),
+                latest_allowed_date: latest_allowed.map(|d| d.to_string()),
+                allowed_entities: bounds
+                    .scope
+                    .allowed_entities
+                    .as_ref()
+                    .map(|s| s.iter().cloned().collect()),
+                allowed_tenants: bounds
+                    .scope
+                    .allowed_tenants
+                    .as_ref()
+                    .map(|s| s.iter().cloned().collect()),
+                allowed_prefixes: bounds
+                    .scope
+                    .allowed_prefixes
+                    .as_ref()
+                    .map(|s| s.iter().cloned().collect()),
+            },
+            next_valid_tools,
+        })
+    } else {
+        None
+    };
+
+    CallEvaluation {
+        allowed,
+        drift_axes,
+        violations,
+        next_fsm_state,
+        referenced_entity,
+        narrowing_hint,
+        canonical_arguments: canonical_args,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lease::LeaseChain;
+    use crate::policy::{
+        default_allowed_mcp_methods, DataBounds, PolicySpec, ScopeBounds, TimeBounds, ToolBounds,
+        ToolRule,
+    };
+
+    fn fixed_now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-25T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn base_policy() -> PolicySpec {
+        PolicySpec {
+            version: "1".into(),
+            policy_id: "enforce_unit_test".into(),
+            description: None,
+            data: DataBounds::default(),
+            scope: ScopeBounds {
+                allowed_tenants: None,
+                allowed_entities: None,
+                allowed_prefixes: None,
+                closed_world_entities: true,
+                lock_entity_on_first_read: false,
+                require_explicit_scope_args: true,
+                require_record_scope_keys: true,
+                require_tenant_in_sql: false,
+            },
+            time: TimeBounds {
+                max_lookback_days: None,
+                min_date: None,
+                max_date: None,
+                reference_time: Some(fixed_now()),
+                lease_ttl_secs: 300,
+            },
+            tools: ToolBounds {
+                allowed_tools: BTreeSet::from([
+                    "query_sql".to_string(),
+                    "list_invoices".to_string(),
+                    "custom_tool".to_string(),
+                ]),
+                allowed_mcp_methods: default_allowed_mcp_methods(),
+                allow_resources_read: false,
+                allow_server_sampling: false,
+                allowed_server_notifications: BTreeSet::new(),
+                filter_manifest: true,
+                max_calls: Some(20),
+                initial_state: "init".into(),
+                transitions: Vec::new(),
+                writes_require_untainted: true,
+                tool_rules: BTreeMap::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn h1_sql_enforces_closed_world_entities() {
+        let mut policy = base_policy();
+        policy.tools.tool_rules.insert(
+            "query_sql".into(),
+            ToolRule {
+                arg_bindings: ArgBindings {
+                    sql_arg: Some("sql".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let chain = LeaseChain::new(&policy, "traj_h1".into(), fixed_now());
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::from(["acct_acme".to_string()]),
+            now: fixed_now(),
+        };
+
+        // Unscoped or foreign SQL query blocked under closed_world_entities = true
+        let bad_args = json!({ "sql": "SELECT id FROM invoices WHERE account_id = 'acct_globex' LIMIT 5" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let ev_bad = evaluate_tool_call(chain.active(), "query_sql", &bad_args, &ctx);
+        assert!(!ev_bad.allowed, "foreign SQL entity must be blocked by closed world");
+        let hint = ev_bad.narrowing_hint.expect("hint");
+        assert!(
+            evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx)
+                .allowed,
+            "narrowing hint must pass closed-world re-evaluation"
+        );
+
+        let unscoped = json!({ "sql": "SELECT id FROM invoices LIMIT 5" })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(!evaluate_tool_call(chain.active(), "query_sql", &unscoped, &ctx).allowed);
+    }
+
+    #[test]
+    fn h2_h3_strict_explicit_binding_presence_min_date_window_and_end_date() {
+        let mut policy = base_policy();
+        policy.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
+        policy.time.min_date = Some(NaiveDate::from_ymd_opt(2026, 11, 15).unwrap());
+        policy.time.max_date = Some(NaiveDate::from_ymd_opt(2026, 11, 24).unwrap());
+        policy.tools.tool_rules.insert(
+            "list_invoices".into(),
+            ToolRule {
+                arg_bindings: ArgBindings {
+                    entity_arg: Some("account_id".into()),
+                    window_days_arg: Some("window_days".into()),
+                    end_date_arg: Some("end_date".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let chain = LeaseChain::new(&policy, "traj_h2_h3".into(), fixed_now());
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+
+        // H2: unsolicited alias `customer_id` / `a_c_c_o_u_n_t_i_d` MUST NOT satisfy entity_arg = "account_id"
+        let alias_args = json!({ "customer_id": "acct_acme", "window_days": 5, "end_date": "2026-11-24" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let ev_alias = evaluate_tool_call(chain.active(), "list_invoices", &alias_args, &ctx);
+        assert!(ev_alias
+            .violations
+            .iter()
+            .any(|v| v.code == "missing_entity_scope_arg"));
+
+        // H3: window_days > (ref_date - min_date = 10d) blocked even when max_lookback_days = None
+        let wide_win = json!({ "account_id": "acct_acme", "window_days": 20, "end_date": "2026-11-24" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let ev_wide = evaluate_tool_call(chain.active(), "list_invoices", &wide_win, &ctx);
+        assert!(ev_wide
+            .violations
+            .iter()
+            .any(|v| v.code == "exceeds_max_lookback_days"));
+
+        // H3: omitting end_date_arg when max_date is set -> missing_end_date_arg
+        let no_end = json!({ "account_id": "acct_acme", "window_days": 10 })
+            .as_object()
+            .unwrap()
+            .clone();
+        let ev_no_end = evaluate_tool_call(chain.active(), "list_invoices", &no_end, &ctx);
+        assert!(ev_no_end
+            .violations
+            .iter()
+            .any(|v| v.code == "missing_end_date_arg"));
+
+        // Exact compliant args pass
+        let ok_args = json!({ "account_id": "acct_acme", "window_days": 10, "end_date": "2026-11-24" })
+            .as_object()
+            .unwrap()
+            .clone();
+        let ev_ok = evaluate_tool_call(chain.active(), "list_invoices", &ok_args, &ctx);
+        assert!(ev_ok.allowed, "{:?}", ev_ok.violations);
+    }
+
+    #[test]
+    fn m1_m2_m9_nested_shadowing_empty_fields_and_url_smuggling() {
+        let mut policy = base_policy();
+        policy.data.max_records = Some(10);
+        policy.data.denied_fields.insert("ssn_owner".into());
+        policy.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
+        policy.scope.require_explicit_scope_args = false;
+        let mut value_rules = BTreeMap::new();
+        value_rules.insert(
+            "summary".into(),
+            ArgValueRule {
+                disallow_urls: true,
+                ..Default::default()
+            },
+        );
+        policy.tools.tool_rules.insert(
+            "custom_tool".into(),
+            ToolRule {
+                arg_value_rules: value_rules,
+                arg_bindings: ArgBindings {
+                    resource_arg: Some("doc_path".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let chain = LeaseChain::new(&policy, "traj_m1_m2_m9".into(), fixed_now());
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+
+        // M1: Nested path traversal blocked even when allowed_prefixes = None, plus nested limit/sql/arg_value_rules
+        for bad in [
+            json!({ "nested": { "doc_path": "../../etc/passwd" } }),
+            json!({ "nested": { "limit": 999 } }),
+            json!({ "nested": { "fields": ["ssn_owner"] } }),
+            json!({ "nested": { "sql": "SELECT * FROM pg_shadow" } }),
+            json!({ "nested": { "summary": "ht tp://evil.example" } }),
+        ] {
+            let ev = evaluate_tool_call(
+                chain.active(),
+                "custom_tool",
+                bad.as_object().unwrap(),
+                &ctx,
+            );
+            assert!(!ev.allowed, "nested attack must be blocked: {bad}");
+        }
+
+        // M2: Empty fields selectors rejected
+        for empty_fields in [json!([]), json!(""), json!(" , "), json!([" "])] {
+            let args = json!({ "fields": empty_fields })
+                .as_object()
+                .unwrap()
+                .clone();
+            let ev = evaluate_tool_call(chain.active(), "custom_tool", &args, &ctx);
+            assert!(
+                ev.violations
+                    .iter()
+                    .any(|v| v.code == "unpermitted_field_requested"),
+                "empty fields must be blocked: {empty_fields}"
+            );
+        }
+
+        // M9: Control chars, UNC paths, whitespace-split schemes, and ws:/s3:/ssh:/vbscript: blocked
+        for bad_url in [
+            "ok\nline2",
+            "ok\twith_tab",
+            "\\\\server\\share\\file",
+            "h t t p s : / / evil.example",
+            "ws:evil.example",
+            "s3:bucket/key",
+            "ssh:host",
+            "vbscript:msgbox(1)",
+        ] {
+            assert!(
+                value_contains_disallowed_url(bad_url),
+                "must detect disallowed URL/control: {bad_url:?}"
+            );
+        }
+        assert!(!value_contains_disallowed_url("Verified Acme Q4 billing summary"));
+    }
+
+    #[test]
+    fn r4_r5_r10_nested_canonicalization_closed_world_omission_and_url_hardening() {
+        // R4: Nested SQL and resource paths are canonicalized in-place inside canonical_arguments
+        let mut policy = base_policy();
+        policy.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
+        policy.scope.allowed_prefixes = Some(BTreeSet::from(["/workspace/acme/billing/".to_string()]));
+        policy.scope.require_explicit_scope_args = false;
+        policy.time.max_lookback_days = Some(30);
+        policy.data.max_records = Some(10);
+        policy.tools.tool_rules.insert(
+            "custom_tool".into(),
+            ToolRule {
+                date_column: Some("invoice_date".into()),
+                arg_bindings: ArgBindings {
+                    resource_arg: Some("doc_path".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let chain = LeaseChain::new(&policy, "traj_r4".into(), fixed_now());
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+        let nested_args = json!({
+            "payload": {
+                "sql": "SELECT t.id FROM invoices AS t WHERE t.account_id = 'acct_acme' AND t.invoice_date >= CURRENT_DATE - INTERVAL '5 days' LIMIT 5",
+                "doc_path": "/workspace/acme/billing/./sub//inv.json"
+            },
+            "batch": [
+                {
+                    "query": "SELECT t.status FROM invoices AS t WHERE t.account_id = 'acct_acme' AND t.invoice_date >= '2026-11-20' LIMIT 3",
+                    "path": "/workspace/acme/billing/a/./b.json"
+                }
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let ev_r4 = evaluate_tool_call(chain.active(), "custom_tool", &nested_args, &ctx);
+        assert!(ev_r4.allowed, "compliant nested call must pass: {:?}", ev_r4.violations);
+        let canon_sql = ev_r4.canonical_arguments["payload"]["sql"]
+            .as_str()
+            .expect("canonical nested sql");
+        assert!(!canon_sql.contains("t."), "nested SQL qualifier must be stripped: {canon_sql}");
+        assert!(
+            canon_sql.contains("'2026-11-20'"),
+            "nested SQL date expr must be rewritten: {canon_sql}"
+        );
+        assert_eq!(
+            ev_r4.canonical_arguments["payload"]["doc_path"].as_str(),
+            Some("/workspace/acme/billing/sub/inv.json")
+        );
+        let batch_sql = ev_r4.canonical_arguments["batch"][0]["query"]
+            .as_str()
+            .expect("canonical batch query");
+        assert!(!batch_sql.contains("t."), "batch nested SQL qualifier must be stripped: {batch_sql}");
+        assert_eq!(
+            ev_r4.canonical_arguments["batch"][0]["path"].as_str(),
+            Some("/workspace/acme/billing/a/b.json")
+        );
+
+        // R5: Non-SQL closed_world_entities omission blocked under require_explicit_scope_args
+        let mut r5_policy = base_policy();
+        r5_policy.scope.allowed_entities = None;
+        r5_policy.scope.closed_world_entities = true;
+        r5_policy.scope.require_explicit_scope_args = true;
+        r5_policy.tools.tool_rules.insert(
+            "list_invoices".into(),
+            ToolRule {
+                arg_bindings: ArgBindings {
+                    entity_arg: Some("account_id".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let r5_chain = LeaseChain::new(&r5_policy, "traj_r5".into(), fixed_now());
+        let empty_args = Map::new();
+
+        // Step 1 (empty observed_entities): omission allowed for discovery
+        let ctx_empty = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+        assert!(evaluate_tool_call(r5_chain.active(), "list_invoices", &empty_args, &ctx_empty).allowed);
+
+        // Step 2 (non-empty observed_entities): omission blocked & hint suggests observed entity
+        let ctx_obs = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::from(["acct_acme".to_string()]),
+            now: fixed_now(),
+        };
+        let ev_omit = evaluate_tool_call(r5_chain.active(), "list_invoices", &empty_args, &ctx_obs);
+        assert!(!ev_omit.allowed);
+        assert!(ev_omit
+            .violations
+            .iter()
+            .any(|v| v.code == "missing_entity_scope_arg"));
+        let hint = ev_omit.narrowing_hint.expect("narrowing hint");
+        assert_eq!(
+            hint.suggested_arguments.get("account_id").and_then(Value::as_str),
+            Some("acct_acme")
+        );
+        assert!(
+            evaluate_tool_call(
+                r5_chain.active(),
+                "list_invoices",
+                &hint.suggested_arguments,
+                &ctx_obs,
+            )
+            .allowed
+        );
+
+        // R10: Mixed slashes, NBSP whitespace-split schemes, and Unicode format/BiDi chars blocked
+        for bad_url in [
+            "/\\evil.example/exfil",
+            "\\/evil.example/exfil",
+            "http\u{00A0}://evil.example",
+            "h\u{00A0}t\u{00A0}t\u{00A0}p\u{00A0}s:evil.example",
+            "ht\u{200B}tp://evil.example",
+            "safe\u{00AD}text",
+            "safe\u{061C}text",
+            "safe\u{202E}txt",
+            "safe\u{2060}text",
+            "\u{FEFF}safe",
+        ] {
+            assert!(
+                value_contains_disallowed_url(bad_url),
+                "must detect disallowed URL/BiDi/NBSP: {bad_url:?}"
+            );
+        }
+        assert!(!value_contains_disallowed_url("Clean summary 2026 Q4"));
+    }
+}
