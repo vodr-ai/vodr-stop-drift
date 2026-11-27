@@ -1,4 +1,8 @@
-# Tag-gated cross-platform release build for lease-proxy (Vodr Stop Drift).
+# Tag-gated Unix release build for lease-proxy (Vodr Stop Drift).
+# Targets macOS arm64 (macos-15) and Linux x86_64/aarch64 (ubuntu-24.04) only
+# (Windows is unsupported in v0.2.0; macOS Intel dropped until verified on hardware;
+# macOS release binaries are unsigned / source-build recommended until Developer ID
+# signing is provisioned).
 # Triggered strictly by version tags (vX.Y.Z matching Cargo.toml) or manual dispatch;
 # never runs on pull requests. Produces verified SHA256SUMS and a draft GitHub release.
 name: Release
@@ -31,11 +35,9 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-14, ext: "", archive: tar.gz, run_tests: true }
-          - { target: x86_64-apple-darwin, os: macos-14, ext: "", archive: tar.gz, run_tests: false }
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, ext: "", archive: tar.gz, run_tests: true }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04, ext: "", archive: tar.gz, run_tests: false }
-          - { target: x86_64-pc-windows-msvc, os: windows-2022, ext: ".exe", archive: zip, run_tests: true }
+          - { target: aarch64-apple-darwin, os: macos-15, run_tests: true }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, run_tests: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04, run_tests: false }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -102,20 +104,12 @@ jobs:
           stage="$RUNNER_TEMP/lease-proxy-${{ matrix.target }}"
           rm -rf "$stage"
           mkdir -p "$stage/policies"
-          bin_name="lease-proxy${{ matrix.ext }}"
-          cp "target/${{ matrix.target }}/release/$bin_name" "$stage/$bin_name"
-          if [ -z "${{ matrix.ext }}" ]; then
-            chmod 755 "$stage/$bin_name"
-          fi
-          cp LICENSE NOTICE README.md "$stage/"
+          cp "target/${{ matrix.target }}/release/lease-proxy" "$stage/lease-proxy"
+          chmod 755 "$stage/lease-proxy"
+          cp LICENSE NOTICE README.md SECURITY.md "$stage/"
           cp policies/billing_minimal.toml "$stage/policies/"
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            archive="lease-proxy-${{ matrix.target }}.zip"
-            (cd "$stage" && 7z a "$OLDPWD/dist/$archive" .)
-          else
-            archive="lease-proxy-${{ matrix.target }}.tar.gz"
-            tar -czf "dist/$archive" -C "$stage" .
-          fi
+          archive="lease-proxy-${{ matrix.target }}.tar.gz"
+          tar -czf "dist/$archive" -C "$stage" .
           if command -v sha256sum >/dev/null 2>&1; then
             digest="$(sha256sum "dist/$archive" | awk '{print $1}')"
           else
@@ -150,13 +144,13 @@ jobs:
         shell: bash
         run: |
           cd dist
-          for f in lease-proxy-*.sha256; do
+          for f in lease-proxy-*.tar.gz.sha256; do
             name="${f%.sha256}"
             want="$(awk '{print $1}' "$f")"
             got="$(sha256sum "$name" | awk '{print $1}')"
             [ "$want" = "$got" ] || { echo "::error::checksum changed in transit for $name"; exit 1; }
           done
-          cat lease-proxy-*.sha256 | sort -k2 > SHA256SUMS
+          cat lease-proxy-*.tar.gz.sha256 | sort -k2 > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create draft GitHub release
@@ -165,9 +159,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           commit_sha="$(git rev-parse HEAD)"
-          notes="Built from commit ${commit_sha} of lease-proxy (Vodr Stop Drift). Verify downloaded archives against SHA256SUMS."
+          notes="Built from commit ${commit_sha} of lease-proxy (Vodr Stop Drift). Verify downloaded archives against SHA256SUMS. Note: macOS binaries are unsigned until Developer ID signing is provisioned; building from source is recommended on macOS."
           gh release create "$RELEASE_TAG" \
             --draft \
             --title "lease-proxy (Vodr Stop Drift) $RELEASE_TAG" \
             --notes "$notes" \
-            dist/lease-proxy-*.tar.gz dist/lease-proxy-*.zip dist/SHA256SUMS
+            dist/lease-proxy-*.tar.gz dist/SHA256SUMS

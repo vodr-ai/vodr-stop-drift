@@ -107,7 +107,7 @@ lease-proxy verify-receipt dev_receipt.json --allow-ephemeral
 
 Wrap any stdio MCP server directly inside your MCP client config so every tool call, SQL query, resource read, and response passes through `lease-proxy` with an operator-pinned Ed25519 receipt.
 
-Both examples below wrap the bundled `lease-proxy mock-server` using the matching `policies/billing_minimal.toml` template with absolute paths (so they work regardless of the MCP host's working directory). To wrap a third-party stdio MCP server instead, first generate a matching policy with `lease-proxy init-policy --from-server /abs/path/to/my_policy.toml -- <your-mcp-server-cmd>`, replace the fail-closed placeholders with your real tables/entities/prefixes, and point `--policy` and `-- <your-mcp-server-cmd>` to your server.
+Both examples below wrap the bundled `lease-proxy mock-server` using the matching `policies/billing_minimal.toml` template with absolute paths (so they work regardless of the MCP host's working directory). To wrap a third-party stdio MCP server instead, first generate a matching policy with `lease-proxy init-policy --from-server /ABSOLUTE/PATH/TO/my_policy.toml -- <your-mcp-server-cmd>`, replace the fail-closed placeholders with your real tables/entities/prefixes, and point `--policy` and `-- <your-mcp-server-cmd>` to your server.
 
 ### Claude Desktop (`claude_desktop_config.json`)
 
@@ -118,13 +118,13 @@ Both examples below wrap the bundled `lease-proxy mock-server` using the matchin
       "command": "/usr/local/bin/lease-proxy",
       "args": [
         "wrap",
-        "--policy", "/absolute/path/to/policies/billing_minimal.toml",
-        "--signing-key", "/absolute/path/to/operator.key",
+        "--policy", "/ABSOLUTE/PATH/TO/policies/billing_minimal.toml",
+        "--signing-key", "/ABSOLUTE/PATH/TO/operator.key",
         "--entity", "acct_acme",
         "--tenant", "tenant_acme",
         "--days", "30",
-        "--db", "/absolute/path/to/claude_trajectory.db",
-        "--receipt", "/absolute/path/to/claude_billing_receipt.json",
+        "--db", "/ABSOLUTE/PATH/TO/claude_trajectory.db",
+        "--receipt", "/ABSOLUTE/PATH/TO/claude_billing_receipt.json",
         "--",
         "/usr/local/bin/lease-proxy", "mock-server"
       ]
@@ -142,13 +142,13 @@ Both examples below wrap the bundled `lease-proxy mock-server` using the matchin
       "command": "/usr/local/bin/lease-proxy",
       "args": [
         "wrap",
-        "--policy", "/absolute/path/to/policies/billing_minimal.toml",
-        "--signing-key", "/absolute/path/to/operator.key",
+        "--policy", "/ABSOLUTE/PATH/TO/policies/billing_minimal.toml",
+        "--signing-key", "/ABSOLUTE/PATH/TO/operator.key",
         "--entity", "acct_acme",
         "--tenant", "tenant_acme",
         "--days", "30",
-        "--db", "/absolute/path/to/cursor_trajectory.db",
-        "--receipt", "/absolute/path/to/cursor_billing_receipt.json",
+        "--db", "/ABSOLUTE/PATH/TO/cursor_trajectory.db",
+        "--receipt", "/ABSOLUTE/PATH/TO/cursor_billing_receipt.json",
         "--",
         "/usr/local/bin/lease-proxy", "mock-server"
       ]
@@ -161,19 +161,19 @@ Both examples below wrap the bundled `lease-proxy mock-server` using the matchin
 
 1. **Generate an operator-pinned keypair** (`0o600` private key on Unix):
    ```bash
-   lease-proxy keygen --out /absolute/path/to/operator.key --pub-out /absolute/path/to/operator.pub
+   lease-proxy keygen --out /ABSOLUTE/PATH/TO/operator.key --pub-out /ABSOLUTE/PATH/TO/operator.pub
    ```
-2. **Launch your MCP client with the wrapped server config** (or test directly via `lease-proxy wrap --policy policies/billing_minimal.toml --signing-key /absolute/path/to/operator.key --receipt /absolute/path/to/smoke_receipt.json -- lease-proxy mock-server`), issue one compliant read tool call (`get_account` for `acct_acme`) and one out-of-scope or denied-column probe, confirm the probe receives a structured `blocked_by_lease_policy` narrowing hint, and close the session so the receipt flushes.
+2. **Launch your MCP client with the wrapped server config** (or test directly via `lease-proxy wrap --policy policies/billing_minimal.toml --signing-key /ABSOLUTE/PATH/TO/operator.key --receipt /ABSOLUTE/PATH/TO/smoke_receipt.json -- lease-proxy mock-server`), issue one compliant read tool call (`get_account` for `acct_acme`) and one out-of-scope or denied-column probe, confirm the probe receives a structured `blocked_by_lease_policy` narrowing hint, and close the session so the receipt flushes.
 3. **Offline-verify the signed receipt** against your pinned public key (Layers 0, 1, and 2):
    ```bash
-   lease-proxy verify-receipt /absolute/path/to/smoke_receipt.json --trusted-pubkey /absolute/path/to/operator.pub
+   lease-proxy verify-receipt /ABSOLUTE/PATH/TO/smoke_receipt.json --trusted-pubkey /ABSOLUTE/PATH/TO/operator.pub
    ```
 
 ## Known Scope, Dependencies & Environments
 
 - **Dependencies & CVE scanning**: `jiff 1.0` replaced `chrono`; `Cargo.lock` resolves **`151` transitive crates (`152` total packages including `lease-proxy`)** (15 direct runtime dependencies and 2 dev-dependencies in `Cargo.toml`). Verified via `cargo audit --deny warnings` against the RustSec advisory database (**`0` vulnerabilities and `0` warnings**, exit code `0`; `rusqlite 0.43` / bundled `libsqlite3-sys 0.40.0` remediates `RUSTSEC-2026-0459` / `CVE-2026-119375`).
-- **Operating systems & CI matrix**: Locally verified on **macOS (`arm64`)** with live PostgreSQL 17 and bundled SQLite. GitHub Actions CI (`.github/workflows/ci.yml`) is configured to build and test **Linux (`ubuntu-24.04` + live PostgreSQL 17 + bundled SQLite)**, **macOS (`macos-14` + live PostgreSQL 17 + bundled SQLite)**, **Windows (`windows-2022` + bundled SQLite)**, `cargo clippy --all-targets -- -D warnings`, and `cargo audit --deny warnings` once pushed to a GitHub remote. Unix-only signal handling (`SIGINT`/`SIGTERM`) and `0o600` private-key permission tests remain `#[cfg(unix)]`.
-- **SQL engines**: Standard `cargo test --all-targets` runs mandatory live differential test suites against BOTH a throwaway local **PostgreSQL 17** server (`tests/postgres_differential.rs`, requiring local `initdb`/`pg_ctl`/`psql` on Linux/macOS) AND the in-process bundled **SQLite** engine (`tests/sqlite_differential.rs`, zero external binaries, runs on Linux, macOS, and Windows). `sql_dialect` also supports `mysql` and `generic` AST parsing via `sqlparser` covered by unit/integration/E2E/fuzz tests, though **MySQL** has not been integration-tested against a live MySQL daemon.
+- **Operating systems & CI matrix (Unix-only in v0.2.0)**: Targets **`macOS arm64`** (source-build recommended until Developer ID signing is provisioned) and **`Linux x86_64` / `aarch64`** via GitHub Actions **`macos-15`** and **`ubuntu-24.04`** (`.github/workflows/ci.yml`, running live PostgreSQL 17 + bundled SQLite differential tests, `cargo clippy --all-targets -- -D warnings`, and `cargo audit --deny warnings`). Locally verified on **macOS (`arm64`)**. **Windows is unsupported in v0.2.0** (`src/proxy.rs` registers `SIGINT`/`SIGTERM` unconditionally via `signal-hook`, and `lease-proxy keygen` relies on Unix `0o600` private-key file permissions).
+- **SQL engines**: Standard `cargo test --all-targets` runs mandatory live differential test suites against BOTH a throwaway local **PostgreSQL 17** server (`tests/postgres_differential.rs`, requiring local `initdb`/`pg_ctl`/`psql`) AND the in-process bundled **SQLite** engine (`tests/sqlite_differential.rs`, zero external binaries, runs on macOS and Linux). `sql_dialect` also supports `mysql` and `generic` AST parsing via `sqlparser` covered by unit/integration/E2E/fuzz tests, though **MySQL** has not been integration-tested against a live MySQL daemon.
 - **MCP clients**: Automated E2E tests exercise the real `lease-proxy` stdio binary against the bundled `mock-server`, local PostgreSQL 17 harness, in-process SQLite transport, and scripted transports — live LLM host integration (Claude Desktop, Cursor, or IDE agents) should follow the 3-step live smoke checklist above.
 - **Transport**: Only **newline-delimited JSON-RPC 2.0 over stdio** is implemented. MCP **Streamable HTTP / SSE** transports are not supported.
 

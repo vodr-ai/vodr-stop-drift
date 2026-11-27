@@ -1,7 +1,8 @@
 # Continuous Integration for lease-proxy (Vodr Stop Drift).
+# Unix-only (v0.2.0 targets macOS arm64 + Linux x86_64/aarch64; Windows unsupported).
 # Runs supply-chain audit (zero vulnerabilities, zero warnings), clippy,
-# unit/integration/security/fuzz/SQLite-differential suites across Linux, macOS,
-# and Windows, plus mandatory live PostgreSQL 17 differential tests on Linux & macOS.
+# and the full test suite (incl. mandatory live PostgreSQL 17 & bundled SQLite
+# differential tests) plus release benchmark on ubuntu-24.04 and macos-15.
 name: CI
 
 on:
@@ -80,7 +81,7 @@ jobs:
 
   macos:
     name: macOS (arm64 + PostgreSQL 17 + SQLite)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -109,43 +110,3 @@ jobs:
         run: |
           cargo build --release --offline --locked
           ./target/release/lease-proxy bench
-
-  windows:
-    name: Windows (x86_64 + SQLite)
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - name: Install Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
-
-      - name: Fetch locked dependencies
-        shell: bash
-        run: cargo fetch --locked
-
-      - name: Clippy
-        shell: bash
-        run: cargo clippy --all-targets --offline --locked -- -D warnings
-
-      - name: Run cross-platform test suite (incl. live SQLite differential)
-        shell: bash
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: |
-          cargo test --offline --locked \
-            --lib \
-            --bins \
-            --test integration \
-            --test security_hardening \
-            --test property_fuzz \
-            --test external_audit_probes \
-            --test sqlite_differential
-
-      - name: Build release binary & verify 42-scenario benchmark
-        shell: bash
-        run: |
-          cargo build --release --offline --locked
-          ./target/release/lease-proxy.exe bench

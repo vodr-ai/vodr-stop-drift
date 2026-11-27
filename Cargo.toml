@@ -4,6 +4,8 @@ version = "0.2.0"
 edition = "2021"
 description = "Vodr Stop Drift — local-first deterministic MCP capability attenuation proxy preventing authorization drift"
 license = "Apache-2.0"
+repository = "https://github.com/vodr-ai/vodr-stop-drift"
+homepage = "https://github.com/vodr-ai/vodr-stop-drift"
 
 [dependencies]
 blake3 = "1.5"
