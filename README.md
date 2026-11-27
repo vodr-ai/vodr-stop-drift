@@ -19,7 +19,7 @@ No LLM sits inside the enforcement kernel. Every boundary decision is determinis
      - **Exact qualified `allowed_tables`**: matches normalized lowercase full table paths (`"archive.invoices"` never matches `"invoices"`) and unconditionally blocks system catalogs/metadata views (`pg_shadow`, `pg_catalog`, `pg_stats`, `pg_settings`, `pg_*`, `information_schema`, `sqlite_*`, `mysql`, `performance_schema`, `sys`).
      - **Single-table qualifier stripping & whole-row / composite-function defense**: strips known single-table/alias qualifiers in-place (`t.col` -> `col`) before canonical re-serialization and rejects `Expr::CompositeAccess` (`(t).to_json`, `('/etc/passwd').pg_read_file`), non-matching/multi-part `CompoundIdentifier`s, table-alias column lists (`FROM invoices AS t(...)`), and whole-row tuple/alias references (`SELECT t`, `SELECT concat(t)`, `SELECT invoices`) — neutralizing PostgreSQL composite function-as-attribute bypasses (`t.to_json::text`, `t.row_to_json`).
      - **`allowed_fields`, case-insensitive `denied_fields`, cross-tenant window/aggregate defense & normalized protected-column checks across all clauses**: enforces column allowlists/denylists across `SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `QUALIFY`, `PREWHERE`, `DISTINCT ON`, `CLUSTER BY`, `DISTRIBUTE BY`, `SORT BY`, `LIMIT BY`, and `WINDOW`; blocks cross-tenant window, aggregate, and `FILTER` expressions when `allowed_tenants` is active without a matching `WHERE` tenant predicate (`require_tenant_in_sql = false`); rejects double-quoted string literals (`ANSI_QUOTES` defense) and `Generic`-dialect backslash string escapes; forbids constrained entity/tenant scope columns in `HAVING`/`PREWHERE`/`QUALIFY`; enforces `scope.closed_world_entities` on SQL queries; and requires any projected column matching a normalized (`snake_case`/`camelCase`/`kebab-case`) scope or date column to be that exact unmodified column (forbidding `'acct_victim' AS accountid`, `CURRENT_DATE AS invoicedate`, and renamed columns).
-     - **Strict `BinaryOperator`, `UnaryOp`, `SqlValue`, `CAST FORMAT`, `ESCAPE` allowlists & per-column plain-date bounds**: allows only safe arithmetic/comparison/logical binary operators (plus `||` only on `postgres`/`sqlite`), strict `UnaryOp` (`Minus` / `Not` only, blocking unary `+` boolean wrappers), strict `SqlValue` literals (blocking hex `X'...'`, national `N'...'`, bit/raw literals), and rejects `CAST(... FORMAT ...)` and custom `LIKE ... ESCAPE` clauses as well as custom `OPERATOR(...)` calls. Enforces per-column `min_date` & `max_date` bounds on authoritative date columns (preventing cross-column split/stale-column bypasses), accepts only plain 10-byte ASCII `YYYY-MM-DD` dates, `CURRENT_DATE`, and explicit-unit `INTERVAL`s, and rewrites approved date bounds in-place to plain `'YYYY-MM-DD'` literals before forwarding. (**`TIMESTAMPTZ` note**: when querying `TIMESTAMPTZ` columns, pin the database session to UTC — e.g., `PGTZ=UTC` / `SET TIME ZONE 'UTC'` — especially for aggregate queries; row-returning queries are additionally filtered on the wire using dual-calendar `[min(local, UTC), max(local, UTC)]` bounds.)
+     - **Strict `BinaryOperator`, `UnaryOp`, `SqlValue`, `CAST FORMAT`, `ESCAPE` allowlists & per-column plain-date bounds**: allows only safe arithmetic/comparison/logical binary operators (plus `||` only on `postgres`/`sqlite`), strict `UnaryOp` (`Plus` / `Minus` / `Not` only, with `WHERE` disjunction/negation checks recursing through unary wrappers), strict `SqlValue` literals (blocking raw `R'...'`, byte `B'...'`/`B"..."`, hex `X'...'`, national `N'...'`, triple-quoted strings, and placeholders `$1`/`?`), and rejects `CAST(... FORMAT ...)`, unsafe `LIKE ... ESCAPE` clauses (blocking `\` under `generic`, quotes, control chars, or multi-char escapes), and custom `OPERATOR(...)` calls. Enforces per-column `min_date` & `max_date` bounds on authoritative date columns (preventing cross-column split/stale-column bypasses), accepts only plain 10-byte ASCII `YYYY-MM-DD` dates, `CURRENT_DATE`, and explicit-unit `INTERVAL`s, and rewrites approved date bounds in-place to plain `'YYYY-MM-DD'` literals before forwarding. (**`TIMESTAMPTZ` note**: when querying `TIMESTAMPTZ` columns, pin the database session to UTC — e.g., `PGTZ=UTC` / `SET TIME ZONE 'UTC'` — especially for aggregate queries; row-returning queries are additionally filtered on the wire using dual-calendar `[min(local, UTC), max(local, UTC)]` bounds.)
      - **Uninspected & exfiltration clause blocking**: fails closed on parse errors, multi-statements, DML/DDL, `SELECT INTO`, `TOP`, `START WITH`/`CONNECT BY`, locking clauses (`FOR UPDATE`/`FOR SHARE`), `FOR XML`/`FOR JSON`/`FOR BROWSE`, `SETTINGS`, `FORMAT`, `GROUP BY ALL`, `ORDER BY INTERPOLATE`/`WITH FILL`, `SELECT AS VALUE`/`STRUCT`, `LIMIT ... BY`, `WildcardAdditionalOptions` (`REPLACE`/`RENAME`/`EXCLUDE`/`EXCEPT`/`ILIKE`), wildcards whenever field filters are active, `UNION`/`INTERSECT`/`EXCEPT`, `WITH` CTEs, subqueries, `JOIN`s, `LATERAL VIEW`/TVFs, `OFFSET`/`FETCH`, non-allowlisted SQL functions, top-level `OR`/`NOT`/tautologies, partial-literal `IN` scope lists, and missing entity/tenant/limit predicates.
    - **Canonical AST re-serialization**: after AST approval, qualifier stripping, and plain-date rewriting, `lease-proxy` re-serializes the AST, verifies no disallowed lexical sequences appear, re-parses to confirm AST round-trip equality, and **forwards ONLY the proxy's round-trip verified canonical SQL text** upstream (recording its BLAKE3 digest in `forwarded_args_hash`).
    - **Strict argument bindings, nested canonicalization & URL hardening**: enforces exact bound keys under `require_explicit_scope_args` (including `closed_world_entities`, `window_days` clamped against `min_date`, and `end_date_arg` for `max_date`), rejects empty `fields` selectors (`[]`, `""`), inspects nested objects/arrays for shadowed SQL/URI/scope/limit/fields/dates/rules and writes canonicalized SQL and normalized URIs back into `canonical_arguments`, and validates `arg_value_rules` with WHATWG-safe URL blocking (rejecting controls, BiDi/zero-width chars, Unicode whitespace, `\\`, `/\`, `\/`, and URL schemes).
@@ -27,7 +27,7 @@ No LLM sits inside the enforcement kernel. Every boundary decision is determinis
 
 3. **Inline Wire-Level Response Minimization, Strict Row Typing & Unified Record Budgets (`src/prune.rs`, `src/transport.rs`)**
    - Intercepts upstream MCP `tools/call` and `resources/read` responses on the wire (`structuredContent`, `content[*]`, and `contents[*]`) and strips unexpected side-channel keys outside the MCP result schemas.
-   - Projects allowed fields, strips denied fields case- and separator-insensitively (`camelCase`/`kebab-case`/`snake_case`), enforces `allowed_entities` and `closed_world_entities` (`observed_entities`), drops out-of-scope, unscoped (`require_record_scope_keys`), `path: null`, and out-of-time-horizon (`min_date` / `max_date` / `max_lookback_days`, including `created_at` by default unless `tool_rules.<tool>.ignore_created_at_horizon = true`) records, clears `observed_entities_post_prune` on byte-budget truncation, redacts 7 PII classes (structured word-bounded IBANs up to 34 chars and routing/account numbers without swallowing surrounding prose, case-insensitive Base64 `Bearer` tokens, 15/16-digit credit cards in strings and Luhn-gated positive/negative/integral-float JSON scalars up to `9_999_999_999_999_998.0`), caps `resource_link.name` to `<= min(max_text_bytes, 128)` bytes and debits `resource_link` and textless resource items against `max_records` / `remaining_cumulative_records`, safely truncates multi-byte UTF-8 text on char boundaries, and fails closed on unstructured text and scalar `structuredContent` payloads.
+   - Projects allowed fields, strips denied fields case- and separator-insensitively (`camelCase`/`kebab-case`/`snake_case`), enforces `allowed_entities` and `closed_world_entities` (`observed_entities`), drops out-of-scope, unscoped (`require_record_scope_keys`), `path: null`, and out-of-time-horizon (`min_date` / `max_date` / `max_lookback_days`, including `created_at` by default unless `tool_rules.<tool>.ignore_created_at_horizon = true`) records, clears `observed_entities_post_prune` on byte-budget truncation, redacts 7 PII classes (structured word-bounded IBANs up to 34 chars and routing/ABA/bank-account numbers without swallowing surrounding prose, case-insensitive Base64 `Bearer` tokens, 15/16-digit credit cards in strings and Luhn-gated positive/negative/float JSON scalars including fractional PAN floats up to `9_999_999_999_999_998.0`), caps `resource_link.name` to `<= min(max_text_bytes, 128)` bytes and debits `resource_link` and textless resource items against `max_records` / `remaining_cumulative_records`, safely truncates multi-byte UTF-8 text on char boundaries, and fails closed on unstructured text and scalar `structuredContent` payloads.
    - **Non-text content blocking & unconditional `blob` stripping**: when `block_non_text_content = true` (default) or `allow_resources_read = false` (default), embedded `type: "resource"` and `resource_link` items are blocked; opaque/unknown non-text items (`image`, `audio`, custom types, non-object items) are always blocked, and binary `blob` payloads on both `resources/read` `contents[]` and embedded `type: "resource"` items are unconditionally stripped even when `block_non_text_content = false`.
    - **Depth-0 array-only wrappers & strict row typing (`disallow_non_object_rows = true`, default)**: `COLLECTION_WRAPPER_KEYS` (`items`, `rows`, `records`, `data`, `results`, `invoices`, `tickets`, `accounts`, `events`) are treated as collection wrappers **only at depth 0** when holding a JSON array (never an object) and carrying no record-data keys; list-shaped rows (`[[...]]`), bare scalar arrays, and **nested scalar arrays** are dropped fail-closed whenever field (`allowed_fields` or `denied_fields`), scope, time, or structured `ResponseMode` limits are active.
    - **Unified single record budget across `structuredContent` and `content`**: when `structuredContent` is present, it is pruned once under `min(max_records, remaining_cumulative_records)` and `content[0].text` is deterministically regenerated from the pruned `structuredContent`; when only `content` is present, all items share one remaining record budget recursively across nested arrays.
@@ -82,6 +82,8 @@ lease-proxy keygen --out operator.key --pub-out operator.pub
 lease-proxy init-policy --from-server draft_policy.toml -- lease-proxy mock-server
 
 # 3. Drop-in MCP stdio wrapper with operator-pinned signing & Step-0 runtime narrowing
+#    (uses the bundled `mock-server` that matches `policies/billing_minimal.toml`;
+#     for any other stdio MCP server, first run `init-policy --from-server` above and match its tool names)
 lease-proxy wrap \
   --policy policies/billing_minimal.toml \
   --signing-key operator.key \
@@ -92,7 +94,7 @@ lease-proxy wrap \
   --max-records 25 \
   --db trajectory.db \
   --receipt compliance_receipt.json \
-  -- npx @mcp/postgres
+  -- lease-proxy mock-server
 
 # 4. Offline-verify a signed compliance receipt against the operator's pinned public key
 lease-proxy verify-receipt compliance_receipt.json --trusted-pubkey operator.pub
@@ -105,6 +107,8 @@ lease-proxy verify-receipt dev_receipt.json --allow-ephemeral
 
 Wrap any stdio MCP server directly inside your MCP client config so every tool call, SQL query, resource read, and response passes through `lease-proxy` with an operator-pinned Ed25519 receipt.
 
+Both examples below wrap the bundled `lease-proxy mock-server` using the matching `policies/billing_minimal.toml` template with absolute paths (so they work regardless of the MCP host's working directory). To wrap a third-party stdio MCP server instead, first generate a matching policy with `lease-proxy init-policy --from-server /abs/path/to/my_policy.toml -- <your-mcp-server-cmd>`, replace the fail-closed placeholders with your real tables/entities/prefixes, and point `--policy` and `-- <your-mcp-server-cmd>` to your server.
+
 ### Claude Desktop (`claude_desktop_config.json`)
 
 ```json
@@ -114,14 +118,15 @@ Wrap any stdio MCP server directly inside your MCP client config so every tool c
       "command": "/usr/local/bin/lease-proxy",
       "args": [
         "wrap",
-        "--policy", "/path/to/policies/billing_minimal.toml",
-        "--signing-key", "/path/to/operator.key",
+        "--policy", "/absolute/path/to/policies/billing_minimal.toml",
+        "--signing-key", "/absolute/path/to/operator.key",
         "--entity", "acct_acme",
         "--tenant", "tenant_acme",
         "--days", "30",
-        "--receipt", "/tmp/claude_billing_receipt.json",
+        "--db", "/absolute/path/to/claude_trajectory.db",
+        "--receipt", "/absolute/path/to/claude_billing_receipt.json",
         "--",
-        "npx", "-y", "@modelcontextprotocol/server-postgres", "postgres://user:pass@localhost/billing"
+        "/usr/local/bin/lease-proxy", "mock-server"
       ]
     }
   }
@@ -134,17 +139,18 @@ Wrap any stdio MCP server directly inside your MCP client config so every tool c
 {
   "mcpServers": {
     "billing-guarded": {
-      "command": "lease-proxy",
+      "command": "/usr/local/bin/lease-proxy",
       "args": [
         "wrap",
-        "--policy", "./policies/billing_minimal.toml",
-        "--signing-key", "./operator.key",
+        "--policy", "/absolute/path/to/policies/billing_minimal.toml",
+        "--signing-key", "/absolute/path/to/operator.key",
         "--entity", "acct_acme",
         "--tenant", "tenant_acme",
         "--days", "30",
-        "--receipt", "./billing_receipt.json",
+        "--db", "/absolute/path/to/cursor_trajectory.db",
+        "--receipt", "/absolute/path/to/cursor_billing_receipt.json",
         "--",
-        "lease-proxy", "mock-server"
+        "/usr/local/bin/lease-proxy", "mock-server"
       ]
     }
   }
@@ -155,18 +161,18 @@ Wrap any stdio MCP server directly inside your MCP client config so every tool c
 
 1. **Generate an operator-pinned keypair** (`0o600` private key on Unix):
    ```bash
-   lease-proxy keygen --out operator.key --pub-out operator.pub
+   lease-proxy keygen --out /absolute/path/to/operator.key --pub-out /absolute/path/to/operator.pub
    ```
-2. **Launch your MCP client with the wrapped server config** (or test directly via `lease-proxy wrap --policy policies/billing_minimal.toml --signing-key operator.key --receipt smoke_receipt.json -- <upstream-mcp-cmd>`), issue one compliant read tool call and one out-of-scope or denied-column probe, confirm the probe receives a structured `blocked_by_lease_policy` narrowing hint, and close the session so the receipt flushes.
+2. **Launch your MCP client with the wrapped server config** (or test directly via `lease-proxy wrap --policy policies/billing_minimal.toml --signing-key /absolute/path/to/operator.key --receipt /absolute/path/to/smoke_receipt.json -- lease-proxy mock-server`), issue one compliant read tool call (`get_account` for `acct_acme`) and one out-of-scope or denied-column probe, confirm the probe receives a structured `blocked_by_lease_policy` narrowing hint, and close the session so the receipt flushes.
 3. **Offline-verify the signed receipt** against your pinned public key (Layers 0, 1, and 2):
    ```bash
-   lease-proxy verify-receipt smoke_receipt.json --trusted-pubkey operator.pub
+   lease-proxy verify-receipt /absolute/path/to/smoke_receipt.json --trusted-pubkey /absolute/path/to/operator.pub
    ```
 
 ## Known Scope, Dependencies & Environments
 
 - **Dependencies & CVE scanning**: `jiff 1.0` replaced `chrono`; `Cargo.lock` resolves **`151` transitive crates (`152` total packages including `lease-proxy`)** (15 direct runtime dependencies and 2 dev-dependencies in `Cargo.toml`). Verified via `cargo audit --deny warnings` against the RustSec advisory database (**`0` vulnerabilities and `0` warnings**, exit code `0`; `rusqlite 0.43` / bundled `libsqlite3-sys 0.40.0` remediates `RUSTSEC-2026-0459` / `CVE-2026-119375`).
-- **Operating systems & CI matrix**: GitHub Actions CI (`.github/workflows/ci.yml`) builds and verifies **Linux (`ubuntu-24.04` + live PostgreSQL 17 + bundled SQLite)**, **macOS (`macos-14` + live PostgreSQL 17 + bundled SQLite)**, **Windows (`windows-2022` + bundled SQLite)**, `cargo clippy --all-targets -- -D warnings`, and `cargo audit --deny warnings`. Unix-only signal handling (`SIGINT`/`SIGTERM`) and `0o600` private-key permission tests remain `#[cfg(unix)]`.
+- **Operating systems & CI matrix**: Locally verified on **macOS (`arm64`)** with live PostgreSQL 17 and bundled SQLite. GitHub Actions CI (`.github/workflows/ci.yml`) is configured to build and test **Linux (`ubuntu-24.04` + live PostgreSQL 17 + bundled SQLite)**, **macOS (`macos-14` + live PostgreSQL 17 + bundled SQLite)**, **Windows (`windows-2022` + bundled SQLite)**, `cargo clippy --all-targets -- -D warnings`, and `cargo audit --deny warnings` once pushed to a GitHub remote. Unix-only signal handling (`SIGINT`/`SIGTERM`) and `0o600` private-key permission tests remain `#[cfg(unix)]`.
 - **SQL engines**: Standard `cargo test --all-targets` runs mandatory live differential test suites against BOTH a throwaway local **PostgreSQL 17** server (`tests/postgres_differential.rs`, requiring local `initdb`/`pg_ctl`/`psql` on Linux/macOS) AND the in-process bundled **SQLite** engine (`tests/sqlite_differential.rs`, zero external binaries, runs on Linux, macOS, and Windows). `sql_dialect` also supports `mysql` and `generic` AST parsing via `sqlparser` covered by unit/integration/E2E/fuzz tests, though **MySQL** has not been integration-tested against a live MySQL daemon.
 - **MCP clients**: Automated E2E tests exercise the real `lease-proxy` stdio binary against the bundled `mock-server`, local PostgreSQL 17 harness, in-process SQLite transport, and scripted transports — live LLM host integration (Claude Desktop, Cursor, or IDE agents) should follow the 3-step live smoke checklist above.
 - **Transport**: Only **newline-delimited JSON-RPC 2.0 over stdio** is implemented. MCP **Streamable HTTP / SSE** transports are not supported.
