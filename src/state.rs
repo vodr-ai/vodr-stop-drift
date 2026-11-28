@@ -1,7 +1,9 @@
 use crate::enforce::{
     evaluate_tool_call, CompliantNarrowingHint, DriftViolation, EvaluationContext,
 };
-use crate::lease::{verify_lease_chain, CapabilityLease, KeyMode, LeaseChain, LeaseError};
+use crate::lease::{
+    verify_lease_chain, AttenuationDelta, CapabilityLease, KeyMode, LeaseChain, LeaseError,
+};
 use crate::policy::{check_normalized_resource_prefix, DriftAxis, MIN_WIRE_FRAME_BYTES};
 use crate::prune::PruningReport;
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
@@ -13,7 +15,16 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+
+/// Default total elapsed wall-clock budget for a single SQLite ledger operation across
+/// BOTH internal `busy_timeout` waits and jittered retry backoff.
+pub const DEFAULT_SQLITE_LOCK_BUDGET: Duration = Duration::from_secs(5);
+
+/// Maximum per-attempt SQLite `busy_timeout` slice so retries and lease-expiry checks
+/// stay responsive without stalling shutdown or crossing TTL deadlines.
+const SQLITE_BUSY_SLICE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -27,6 +38,11 @@ pub enum StateError {
     Lease(#[from] LeaseError),
     #[error("receipt verification failed: {0}")]
     ReceiptVerification(String),
+    #[error("capability lease expired ({now} > {expires_at}) before ledger commit")]
+    LeaseExpiredBeforeCommit {
+        now: Timestamp,
+        expires_at: Timestamp,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1858,8 +1874,27 @@ pub fn verify_receipt_with_options(
     })
 }
 
+/// Uncommitted audit event payload staged for atomic deadline-bounded persistence via
+/// [`TrajectoryLedger::commit_reply_before_expiry`].
+#[derive(Debug, Clone)]
+pub struct PendingLedgerEvent {
+    pub event_type: String,
+    pub tool_name: Option<String>,
+    pub tool_args: Option<Map<String, Value>>,
+    pub fsm_state_after: String,
+    pub decision: EventDecision,
+    pub drift_axes: BTreeSet<DriftAxis>,
+    pub violations: Vec<DriftViolation>,
+    pub args_hash: Option<String>,
+    pub pruning: Option<PruningReport>,
+    pub narrowing_hint: Option<CompliantNarrowingHint>,
+    pub pre_call_lease_hop: u32,
+    pub wire: WireReplyMeta,
+}
+
 pub struct TrajectoryLedger {
     conn: Connection,
+    lock_budget: Duration,
     trajectory_id: String,
     policy_id: String,
     policy_hash: String,
@@ -1881,28 +1916,55 @@ fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
     )
 }
 
-/// Retry transient `SQLITE_BUSY` / `SQLITE_LOCKED` errors with bounded jittered exponential
-/// backoff. Needed alongside `busy_timeout` because SQLite intentionally skips `busy_timeout`
-/// on concurrent `SHARED -> RESERVED` lock upgrades (such as simultaneous first-open
-/// `PRAGMA journal_mode = WAL` transitions on a brand-new database file).
-fn retry_sqlite_busy<T, F>(mut op: F) -> Result<T, rusqlite::Error>
+fn remaining_lease_duration(now: Timestamp, expires_at: Timestamp) -> Duration {
+    if now >= expires_at {
+        return Duration::ZERO;
+    }
+    let signed = expires_at.duration_since(now);
+    let nanos = signed.as_nanos();
+    if nanos <= 0 {
+        Duration::ZERO
+    } else if nanos > i128::from(u64::MAX) {
+        DEFAULT_SQLITE_LOCK_BUDGET
+    } else {
+        Duration::from_nanos(nanos as u64)
+    }
+}
+
+/// Retry transient `SQLITE_BUSY` / `SQLITE_LOCKED` errors within ONE single elapsed-time
+/// `deadline` covering BOTH SQLite's internal `busy_timeout` waits AND jittered retry backoff.
+/// Never multiplies `attempts * busy_timeout` and never sleeps past `deadline`.
+fn retry_sqlite_with_deadline<T, F>(
+    conn: &mut Connection,
+    deadline: Instant,
+    mut op: F,
+) -> Result<T, rusqlite::Error>
 where
-    F: FnMut() -> Result<T, rusqlite::Error>,
+    F: FnMut(&mut Connection) -> Result<T, rusqlite::Error>,
 {
-    const MAX_ATTEMPTS: usize = 64;
     let mut rng = rand::thread_rng();
-    for attempt in 0..MAX_ATTEMPTS {
-        match op() {
+    let mut attempt: u32 = 0;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let _ = conn.busy_timeout(rem.min(SQLITE_BUSY_SLICE));
+        match op(conn) {
             Ok(v) => return Ok(v),
-            Err(err) if is_sqlite_busy_or_locked(&err) && attempt + 1 < MAX_ATTEMPTS => {
+            Err(err) if is_sqlite_busy_or_locked(&err) => {
+                let rem_after = deadline.saturating_duration_since(Instant::now());
+                if rem_after.is_zero() {
+                    return Err(err);
+                }
                 let base_ms = (2u64 << attempt.min(5)).min(50);
                 let jitter_ms = rng.gen_range(0..=base_ms);
-                std::thread::sleep(std::time::Duration::from_millis(base_ms + jitter_ms));
+                let sleep_dur = Duration::from_millis(base_ms + jitter_ms).min(rem_after);
+                if !sleep_dur.is_zero() {
+                    std::thread::sleep(sleep_dur);
+                }
+                attempt = attempt.saturating_add(1);
             }
             Err(err) => return Err(err),
         }
     }
-    unreachable!("retry_sqlite_busy always returns inside the loop")
 }
 
 impl TrajectoryLedger {
@@ -1917,17 +1979,48 @@ impl TrajectoryLedger {
         initial_fsm_state: String,
         started_at: Timestamp,
     ) -> Result<Self, StateError> {
+        Self::open_file_with_budget(
+            db_path,
+            trajectory_id,
+            policy_id,
+            policy_hash,
+            root_lease_hash,
+            verifying_key_hex,
+            initial_fsm_state,
+            started_at,
+            DEFAULT_SQLITE_LOCK_BUDGET,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_file_with_budget(
+        db_path: &Path,
+        trajectory_id: String,
+        policy_id: String,
+        policy_hash: String,
+        root_lease_hash: &str,
+        verifying_key_hex: &str,
+        initial_fsm_state: String,
+        started_at: Timestamp,
+        lock_budget: Duration,
+    ) -> Result<Self, StateError> {
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(db_path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        retry_sqlite_busy(|| conn.pragma_update(None, "journal_mode", "WAL"))?;
-        retry_sqlite_busy(|| conn.pragma_update(None, "synchronous", "NORMAL"))?;
+        let deadline = Instant::now() + lock_budget;
+        let mut conn = Connection::open(db_path)?;
+        retry_sqlite_with_deadline(&mut conn, deadline, |c| {
+            c.pragma_update(None, "journal_mode", "WAL")
+        })?;
+        retry_sqlite_with_deadline(&mut conn, deadline, |c| {
+            c.pragma_update(None, "synchronous", "NORMAL")
+        })?;
         Self::init(
             conn,
+            lock_budget,
+            deadline,
             trajectory_id,
             policy_id,
             policy_hash,
@@ -1948,8 +2041,11 @@ impl TrajectoryLedger {
         started_at: Timestamp,
     ) -> Result<Self, StateError> {
         let conn = Connection::open_in_memory()?;
+        let deadline = Instant::now() + DEFAULT_SQLITE_LOCK_BUDGET;
         Self::init(
             conn,
+            DEFAULT_SQLITE_LOCK_BUDGET,
+            deadline,
             trajectory_id,
             policy_id,
             policy_hash,
@@ -1960,9 +2056,16 @@ impl TrajectoryLedger {
         )
     }
 
+    /// Override the per-operation elapsed SQLite lock wait budget (defaults to 5s).
+    pub fn set_lock_budget(&mut self, budget: Duration) {
+        self.lock_budget = budget;
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn init(
         mut conn: Connection,
+        lock_budget: Duration,
+        deadline: Instant,
         trajectory_id: String,
         policy_id: String,
         policy_hash: String,
@@ -1972,11 +2075,11 @@ impl TrajectoryLedger {
         started_at: Timestamp,
     ) -> Result<Self, StateError> {
         let started_at_str = started_at.to_string();
-        retry_sqlite_busy(|| {
+        retry_sqlite_with_deadline(&mut conn, deadline, |c| {
             // Acquire RESERVED upfront via BEGIN IMMEDIATE so SQLite's busy_timeout handles
             // concurrent schema initialization cleanly instead of failing immediately on
             // SHARED -> RESERVED deadlock avoidance.
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(
                 "
                 CREATE TABLE IF NOT EXISTS trajectories (
@@ -2073,6 +2176,7 @@ impl TrajectoryLedger {
 
         Ok(Self {
             conn,
+            lock_budget,
             trajectory_id,
             policy_id,
             policy_hash,
@@ -2116,11 +2220,13 @@ impl TrajectoryLedger {
         if !self.observed_entities.contains(entity_id) {
             let seq = (self.events.len() as u64) + 1;
             let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
-            retry_sqlite_busy(|| {
-                self.conn.execute(
+            let deadline = Instant::now() + self.lock_budget;
+            let trajectory_id = self.trajectory_id.clone();
+            retry_sqlite_with_deadline(&mut self.conn, deadline, |c| {
+                c.execute(
                     "INSERT OR IGNORE INTO observed_entities (trajectory_id, entity_id, first_seen_seq, source)
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![self.trajectory_id, entity_id, seq_i64, source],
+                    params![trajectory_id, entity_id, seq_i64, source],
                 )
             })?;
             self.observed_entities.insert(entity_id.to_string());
@@ -2132,11 +2238,13 @@ impl TrajectoryLedger {
         if !self.active_taints.contains(label) {
             let seq = (self.events.len() as u64) + 1;
             let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
-            retry_sqlite_busy(|| {
-                self.conn.execute(
+            let deadline = Instant::now() + self.lock_budget;
+            let trajectory_id = self.trajectory_id.clone();
+            retry_sqlite_with_deadline(&mut self.conn, deadline, |c| {
+                c.execute(
                     "INSERT OR IGNORE INTO taint_ledger (trajectory_id, label, applied_at_seq, source_tool)
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![self.trajectory_id, label, seq_i64, source_tool],
+                    params![trajectory_id, label, seq_i64, source_tool],
                 )
             })?;
             self.active_taints.insert(label.to_string());
@@ -2249,8 +2357,10 @@ impl TrajectoryLedger {
             .transpose()?;
         let taint_flags_json = serde_json::to_string(&ev.taint_flags)?;
 
-        retry_sqlite_busy(|| {
-            self.conn.execute(
+        let deadline = Instant::now() + self.lock_budget;
+        let trajectory_id = self.trajectory_id.clone();
+        retry_sqlite_with_deadline(&mut self.conn, deadline, |c| {
+            c.execute(
                 "INSERT INTO events (
                     trajectory_id, seq, timestamp, eval_timestamp, event_type, tool_name, tool_args_json,
                     fsm_state_before, fsm_state_after, decision,
@@ -2262,7 +2372,7 @@ impl TrajectoryLedger {
                     prev_event_hash, event_hash
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
                 params![
-                    self.trajectory_id,
+                    trajectory_id,
                     seq_i64,
                     ts_str,
                     eval_ts_str,
@@ -2299,16 +2409,322 @@ impl TrajectoryLedger {
         Ok(self.events.last().unwrap())
     }
 
+    /// Atomically commit an approved reply's observed entities, post-call taints, optional
+    /// monotonic lease attenuation, and audit event inside a single `BEGIN IMMEDIATE` SQLite
+    /// transaction strictly bounded by BOTH `self.lock_budget` AND the active lease's `expires_at`.
+    ///
+    /// Guarantees:
+    /// - Retries stop immediately once `clock_now() > expires_at` (never retrying past TTL).
+    /// - `commit_now` is captured and re-checked `<= expires_at` *while holding the SQLite
+    ///   write lock*, immediately before `tx.commit()`.
+    /// - On [`StateError::LeaseExpiredBeforeCommit`] (or any SQLite/lease error), ZERO rows
+    ///   are written to SQLite and ZERO in-memory ledger or `lease_chain` state is mutated,
+    ///   so an undelivered reply is never logged as sent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_reply_before_expiry<FNow>(
+        &mut self,
+        lease_chain: &mut LeaseChain,
+        attenuation: Option<(AttenuationDelta, String)>,
+        min_timestamp: Timestamp,
+        clock_now: FNow,
+        entities: &[(String, String)],
+        taints: &[(String, String)],
+        pending: PendingLedgerEvent,
+    ) -> Result<Timestamp, StateError>
+    where
+        FNow: Fn() -> Timestamp,
+    {
+        let expires_at = lease_chain.active().expires_at;
+        let lock_deadline = Instant::now() + self.lock_budget;
+
+        let new_entities: Vec<(&str, &str)> = entities
+            .iter()
+            .filter(|(e, _)| !self.observed_entities.contains(e.as_str()))
+            .map(|(e, s)| (e.as_str(), s.as_str()))
+            .collect();
+        let new_taints: Vec<(&str, &str)> = taints
+            .iter()
+            .filter(|(t, _)| !self.active_taints.contains(t.as_str()))
+            .map(|(t, s)| (t.as_str(), s.as_str()))
+            .collect();
+
+        let mut next_taints = self.active_taints.clone();
+        for (lbl, _) in &new_taints {
+            next_taints.insert((*lbl).to_string());
+        }
+
+        // Pre-serialize constant JSON payloads once outside the retry loop.
+        let seq = (self.events.len() as u64) + 1;
+        let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
+        let fsm_state_before = self.current_fsm_state.clone();
+        let eval_ts_str = pending.wire.eval_timestamp.map(|t| t.to_string());
+        let tool_args_json = pending
+            .tool_args
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let decision_json = serde_json::to_string(&pending.decision)?;
+        let drift_axes_json = serde_json::to_string(&pending.drift_axes)?;
+        let violations_json = serde_json::to_string(&pending.violations)?;
+        let pruning_json = pending
+            .pruning
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let narrowing_hint_json = pending
+            .narrowing_hint
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let taint_flags_json = serde_json::to_string(&next_taints)?;
+
+        let mut rng = rand::thread_rng();
+        let mut attempt: u32 = 0;
+
+        loop {
+            let check_now = clock_now().max(min_timestamp);
+            if check_now > expires_at {
+                return Err(StateError::LeaseExpiredBeforeCommit {
+                    now: check_now,
+                    expires_at,
+                });
+            }
+            let lease_rem = remaining_lease_duration(check_now, expires_at);
+            let lock_rem = lock_deadline.saturating_duration_since(Instant::now());
+            let slice = lock_rem.min(lease_rem).min(SQLITE_BUSY_SLICE);
+            let _ = self.conn.busy_timeout(slice);
+
+            let tx = match self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+            {
+                Ok(tx) => tx,
+                Err(err) if is_sqlite_busy_or_locked(&err) => {
+                    let after_now = clock_now().max(min_timestamp);
+                    if after_now > expires_at {
+                        return Err(StateError::LeaseExpiredBeforeCommit {
+                            now: after_now,
+                            expires_at,
+                        });
+                    }
+                    let lease_rem_after = remaining_lease_duration(after_now, expires_at);
+                    let lock_rem_after = lock_deadline.saturating_duration_since(Instant::now());
+                    if lease_rem_after.is_zero() {
+                        // On a real clock at the exact expiry boundary, a 2ms pause crosses
+                        // expires_at so the caller withholds cleanly; on a frozen synthetic
+                        // clock, fall back to the lock budget.
+                        std::thread::sleep(Duration::from_millis(2).min(lock_rem_after));
+                        let boundary_now = clock_now().max(min_timestamp);
+                        if boundary_now > expires_at {
+                            return Err(StateError::LeaseExpiredBeforeCommit {
+                                now: boundary_now,
+                                expires_at,
+                            });
+                        }
+                    }
+                    let rem_budget = lock_deadline.saturating_duration_since(Instant::now());
+                    if rem_budget.is_zero() {
+                        return Err(err.into());
+                    }
+                    let base_ms = (2u64 << attempt.min(5)).min(50);
+                    let jitter_ms = rng.gen_range(0..=base_ms);
+                    let max_sleep = if lease_rem_after.is_zero() {
+                        rem_budget
+                    } else {
+                        rem_budget.min(lease_rem_after)
+                    };
+                    let sleep_dur = Duration::from_millis(base_ms + jitter_ms).min(max_sleep);
+                    if !sleep_dur.is_zero() {
+                        std::thread::sleep(sleep_dur);
+                    }
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+            // We now hold SQLite's RESERVED write lock. Re-read the clock before preparing
+            // the hop or committing so SQLite lock contention can NEVER push delivery past TTL.
+            let commit_now = clock_now().max(min_timestamp);
+            if commit_now > expires_at {
+                drop(tx);
+                return Err(StateError::LeaseExpiredBeforeCommit {
+                    now: commit_now,
+                    expires_at,
+                });
+            }
+
+            let prepared_hop = match &attenuation {
+                Some((delta, reason)) => Some(lease_chain.prepare_attenuate(
+                    delta.clone(),
+                    reason.clone(),
+                    commit_now,
+                )?),
+                None => None,
+            };
+            let post_call_hop = prepared_hop
+                .as_ref()
+                .map_or(pending.pre_call_lease_hop, |h| h.hop_index);
+
+            let mut ev = AuditEvent {
+                seq,
+                timestamp: commit_now,
+                eval_timestamp: pending.wire.eval_timestamp,
+                event_type: pending.event_type.clone(),
+                tool_name: pending.tool_name.clone(),
+                tool_args: pending.tool_args.clone(),
+                fsm_state_before: fsm_state_before.clone(),
+                fsm_state_after: pending.fsm_state_after.clone(),
+                decision: pending.decision.clone(),
+                drift_axes: pending.drift_axes.clone(),
+                violations: pending.violations.clone(),
+                args_hash: pending.args_hash.clone(),
+                forwarded_args_hash: pending.wire.forwarded_args_hash.clone(),
+                pruning: pending.pruning.clone(),
+                narrowing_hint: pending.narrowing_hint.clone(),
+                taint_flags: next_taints.clone(),
+                pre_call_lease_hop: pending.pre_call_lease_hop,
+                lease_hop_index: post_call_hop,
+                wire_bytes_sent: pending.wire.wire_bytes_sent,
+                wire_reply_blake3: pending.wire.wire_reply_blake3.clone(),
+                upstream_error_redacted: pending.wire.upstream_error_redacted,
+                upstream_tool_error: pending.wire.upstream_tool_error,
+                manifest_tools_stripped: pending.wire.manifest_tools_stripped,
+                prev_event_hash: self.last_event_hash.clone(),
+                event_hash: String::new(),
+            };
+            ev.event_hash = ev.compute_hash();
+            let ts_str = ev.timestamp.to_string();
+
+            let tx_res: Result<(), rusqlite::Error> = (|| {
+                for (ent, src) in &new_entities {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO observed_entities (trajectory_id, entity_id, first_seen_seq, source)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![self.trajectory_id, ent, seq_i64, src],
+                    )?;
+                }
+                for (lbl, src_tool) in &new_taints {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO taint_ledger (trajectory_id, label, applied_at_seq, source_tool)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![self.trajectory_id, lbl, seq_i64, src_tool],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO events (
+                        trajectory_id, seq, timestamp, eval_timestamp, event_type, tool_name, tool_args_json,
+                        fsm_state_before, fsm_state_after, decision,
+                        drift_axes_json, violations_json, args_hash, forwarded_args_hash,
+                        pruning_json, narrowing_hint_json, taint_flags_json,
+                        pre_call_lease_hop, lease_hop_index,
+                        wire_bytes_sent, wire_reply_blake3, upstream_error_redacted,
+                        upstream_tool_error, manifest_tools_stripped,
+                        prev_event_hash, event_hash
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                    params![
+                        self.trajectory_id,
+                        seq_i64,
+                        ts_str,
+                        eval_ts_str,
+                        ev.event_type,
+                        ev.tool_name,
+                        tool_args_json,
+                        ev.fsm_state_before,
+                        ev.fsm_state_after,
+                        decision_json,
+                        drift_axes_json,
+                        violations_json,
+                        ev.args_hash,
+                        ev.forwarded_args_hash,
+                        pruning_json,
+                        narrowing_hint_json,
+                        taint_flags_json,
+                        ev.pre_call_lease_hop,
+                        ev.lease_hop_index,
+                        ev.wire_bytes_sent as i64,
+                        ev.wire_reply_blake3,
+                        i64::from(ev.upstream_error_redacted),
+                        i64::from(ev.upstream_tool_error),
+                        ev.manifest_tools_stripped as i64,
+                        ev.prev_event_hash,
+                        ev.event_hash,
+                    ],
+                )?;
+                tx.commit()
+            })();
+
+            match tx_res {
+                Ok(()) => {
+                    if let Some(hop) = prepared_hop {
+                        lease_chain.commit_prepared(hop);
+                    }
+                    for (ent, _) in &new_entities {
+                        self.observed_entities.insert((*ent).to_string());
+                    }
+                    for (lbl, _) in &new_taints {
+                        self.active_taints.insert((*lbl).to_string());
+                    }
+                    self.current_fsm_state = pending.fsm_state_after;
+                    self.manifest_tools_stripped += ev.manifest_tools_stripped;
+                    self.last_event_hash = ev.event_hash.clone();
+                    self.events.push(ev);
+                    return Ok(commit_now);
+                }
+                Err(err) if is_sqlite_busy_or_locked(&err) => {
+                    let after_now = clock_now().max(min_timestamp);
+                    if after_now > expires_at {
+                        return Err(StateError::LeaseExpiredBeforeCommit {
+                            now: after_now,
+                            expires_at,
+                        });
+                    }
+                    let lease_rem_after = remaining_lease_duration(after_now, expires_at);
+                    let lock_rem_after = lock_deadline.saturating_duration_since(Instant::now());
+                    if lease_rem_after.is_zero() {
+                        std::thread::sleep(Duration::from_millis(2).min(lock_rem_after));
+                        let boundary_now = clock_now().max(min_timestamp);
+                        if boundary_now > expires_at {
+                            return Err(StateError::LeaseExpiredBeforeCommit {
+                                now: boundary_now,
+                                expires_at,
+                            });
+                        }
+                    }
+                    let rem_budget = lock_deadline.saturating_duration_since(Instant::now());
+                    if rem_budget.is_zero() {
+                        return Err(err.into());
+                    }
+                    let base_ms = (2u64 << attempt.min(5)).min(50);
+                    let jitter_ms = rng.gen_range(0..=base_ms);
+                    let max_sleep = if lease_rem_after.is_zero() {
+                        rem_budget
+                    } else {
+                        rem_budget.min(lease_rem_after)
+                    };
+                    let sleep_dur = Duration::from_millis(base_ms + jitter_ms).min(max_sleep);
+                    if !sleep_dur.is_zero() {
+                        std::thread::sleep(sleep_dur);
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
     pub fn finalize_receipt(
         &mut self,
         lease_chain: &LeaseChain,
         finished_at: Timestamp,
     ) -> Result<ComplianceReceipt, StateError> {
         let finished_str = finished_at.to_string();
-        retry_sqlite_busy(|| {
-            self.conn.execute(
+        let deadline = Instant::now() + self.lock_budget;
+        let trajectory_id = self.trajectory_id.clone();
+        retry_sqlite_with_deadline(&mut self.conn, deadline, |c| {
+            c.execute(
                 "UPDATE trajectories SET finished_at = ?1 WHERE trajectory_id = ?2",
-                params![finished_str, self.trajectory_id],
+                params![finished_str, trajectory_id],
             )
         })?;
 
@@ -2917,24 +3333,27 @@ mod tests {
         let mut policy = crate::policy::PolicySpec::from_path(&policy_path).unwrap();
         policy.data.max_cumulative_bytes = None;
 
-        // Run 3 fresh brand-new DB rounds, each slamming 32 threads through a Barrier
-        // simultaneously into TrajectoryLedger::open_file + entity/taint/event/finalize writes.
+        // Run 3 fresh brand-new DB rounds, each slamming 32 threads through barriers
+        // simultaneously into TrajectoryLedger::open_file + entity/event/taint/finalize writes.
         for round in 0..3usize {
             let db_path = dir.path().join(format!("wal_stress_round_{round}.sqlite"));
-            let barrier = Arc::new(Barrier::new(32));
+            let open_barrier = Arc::new(Barrier::new(32));
+            let taint_barrier = Arc::new(Barrier::new(32));
             let mut handles = Vec::with_capacity(32);
 
             for worker in 0..32usize {
                 let db_p = db_path.clone();
-                let bar = Arc::clone(&barrier);
+                let open_bar = Arc::clone(&open_barrier);
+                let taint_bar = Arc::clone(&taint_barrier);
                 let pol = policy.clone();
                 handles.push(std::thread::spawn(move || {
                     let t0: Timestamp = "2026-11-27T12:00:00Z".parse().unwrap();
                     let traj_id = format!("traj_r{round}_w{worker}");
+                    let taint_label = format!("taint_r{round}_w{worker}");
                     let chain = LeaseChain::new(&pol, traj_id.clone(), t0);
                     let reply_hash = blake3::hash(b"{}\n").to_hex().to_string();
 
-                    bar.wait();
+                    open_bar.wait();
 
                     let mut ledger = TrajectoryLedger::open_file(
                         &db_p,
@@ -2976,6 +3395,17 @@ mod tests {
                             )
                             .expect("concurrent append_event_with_wire must succeed");
                     }
+
+                    taint_bar.wait();
+
+                    ledger
+                        .add_taint(&taint_label, "stress_tool")
+                        .expect("concurrent add_taint must succeed");
+                    assert!(
+                        ledger.active_taints().contains(&taint_label),
+                        "active_taints must record persisted taint label"
+                    );
+
                     let receipt = ledger
                         .finalize_receipt(&chain, t0 + jiff::SignedDuration::from_secs(1))
                         .expect("concurrent finalize_receipt must succeed");
@@ -2994,8 +3424,170 @@ mod tests {
             let ev_cnt: i64 = conn
                 .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
                 .unwrap();
+            let ent_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM observed_entities", [], |r| r.get(0))
+                .unwrap();
+            let taint_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM taint_ledger", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(traj_cnt, 32);
             assert_eq!(ev_cnt, 128);
+            assert_eq!(ent_cnt, 32);
+            assert_eq!(taint_cnt, 32);
         }
+    }
+
+    #[test]
+    fn p1_sqlite_lock_wait_strictly_capped_by_single_elapsed_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("lock_budget_cap.sqlite");
+        let policy_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+        let mut policy = crate::policy::PolicySpec::from_path(&policy_path).unwrap();
+        policy.data.max_cumulative_bytes = None;
+
+        let t0: Timestamp = "2026-11-27T12:00:00Z".parse().unwrap();
+        let chain = LeaseChain::new(&policy, "traj_budget_cap".into(), t0);
+        let budget = Duration::from_millis(250);
+        let max_allowed = Duration::from_millis(1200);
+
+        let mut ledger = TrajectoryLedger::open_file_with_budget(
+            &db_path,
+            "traj_budget_cap".into(),
+            policy.policy_id.clone(),
+            policy.policy_hash(),
+            &chain.hops()[0].lease_hash,
+            &chain.verifying_key_hex(),
+            policy.tools.initial_state.clone(),
+            t0,
+            budget,
+        )
+        .unwrap();
+
+        // Hold an exclusive write lock on a separate connection so every ledger write contends.
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let t_open = Instant::now();
+        let open_err = TrajectoryLedger::open_file_with_budget(
+            &db_path,
+            "traj_budget_open_blocked".into(),
+            policy.policy_id.clone(),
+            policy.policy_hash(),
+            &chain.hops()[0].lease_hash,
+            &chain.verifying_key_hex(),
+            policy.tools.initial_state.clone(),
+            t0,
+            budget,
+        )
+        .err()
+        .expect("open_file_with_budget must fail when DB is exclusively locked");
+        let open_elapsed = t_open.elapsed();
+        assert!(
+            matches!(&open_err, StateError::Sqlite(e) if is_sqlite_busy_or_locked(e)),
+            "expected SQLITE_BUSY/LOCKED on open_file, got: {open_err:?}"
+        );
+        assert!(
+            open_elapsed >= Duration::from_millis(200) && open_elapsed < max_allowed,
+            "open_file_with_budget elapsed {open_elapsed:?} escaped single {budget:?} budget"
+        );
+
+        let t_ent = Instant::now();
+        let ent_err = ledger
+            .record_entity("acct_locked", "test")
+            .expect_err("record_entity must fail under exclusive lock");
+        let ent_elapsed = t_ent.elapsed();
+        assert!(matches!(&ent_err, StateError::Sqlite(e) if is_sqlite_busy_or_locked(e)));
+        assert!(
+            ent_elapsed >= Duration::from_millis(200) && ent_elapsed < max_allowed,
+            "record_entity elapsed {ent_elapsed:?} escaped single {budget:?} budget"
+        );
+        assert!(ledger.observed_entities().is_empty());
+
+        let t_taint = Instant::now();
+        let taint_err = ledger
+            .add_taint("taint_locked", "test")
+            .expect_err("add_taint must fail under exclusive lock");
+        let taint_elapsed = t_taint.elapsed();
+        assert!(matches!(&taint_err, StateError::Sqlite(e) if is_sqlite_busy_or_locked(e)));
+        assert!(
+            taint_elapsed >= Duration::from_millis(200) && taint_elapsed < max_allowed,
+            "add_taint elapsed {taint_elapsed:?} escaped single {budget:?} budget"
+        );
+        assert!(ledger.active_taints().is_empty());
+
+        let reply_hash = blake3::hash(b"{}\n").to_hex().to_string();
+        let t_ev = Instant::now();
+        let ev_err = ledger
+            .append_event_with_wire(
+                t0,
+                "ping",
+                None,
+                None,
+                policy.tools.initial_state.clone(),
+                EventDecision::Allowed,
+                BTreeSet::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                0,
+                0,
+                WireReplyMeta {
+                    wire_bytes_sent: 3,
+                    wire_reply_blake3: Some(reply_hash.clone()),
+                    ..WireReplyMeta::default()
+                },
+            )
+            .expect_err("append_event_with_wire must fail under exclusive lock");
+        let ev_elapsed = t_ev.elapsed();
+        assert!(matches!(&ev_err, StateError::Sqlite(e) if is_sqlite_busy_or_locked(e)));
+        assert!(
+            ev_elapsed >= Duration::from_millis(200) && ev_elapsed < max_allowed,
+            "append_event_with_wire elapsed {ev_elapsed:?} escaped single {budget:?} budget"
+        );
+
+        let t_fin = Instant::now();
+        let fin_err = ledger
+            .finalize_receipt(&chain, t0 + jiff::SignedDuration::from_secs(1))
+            .expect_err("finalize_receipt must fail under exclusive lock");
+        let fin_elapsed = t_fin.elapsed();
+        assert!(matches!(&fin_err, StateError::Sqlite(e) if is_sqlite_busy_or_locked(e)));
+        assert!(
+            fin_elapsed >= Duration::from_millis(200) && fin_elapsed < max_allowed,
+            "finalize_receipt elapsed {fin_elapsed:?} escaped single {budget:?} budget"
+        );
+
+        // Once the external lock releases, subsequent writes and receipt finalization succeed.
+        blocker.execute_batch("COMMIT").unwrap();
+        drop(blocker);
+
+        ledger
+            .append_event_with_wire(
+                t0,
+                "ping",
+                None,
+                None,
+                policy.tools.initial_state.clone(),
+                EventDecision::Allowed,
+                BTreeSet::new(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                0,
+                0,
+                WireReplyMeta {
+                    wire_bytes_sent: 3,
+                    wire_reply_blake3: Some(reply_hash),
+                    ..WireReplyMeta::default()
+                },
+            )
+            .unwrap();
+        let receipt = ledger
+            .finalize_receipt(&chain, t0 + jiff::SignedDuration::from_secs(1))
+            .unwrap();
+        assert_eq!(receipt.events.len(), 1);
+        verify_receipt_detailed(&receipt).unwrap();
     }
 }

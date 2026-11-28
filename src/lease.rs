@@ -518,6 +518,23 @@ impl LeaseChain {
         reason: impl Into<String>,
         now: Timestamp,
     ) -> Result<&CapabilityLease, LeaseError> {
+        let next = self.prepare_attenuate(delta, reason, now)?;
+        Ok(self.commit_prepared(next))
+    }
+
+    /// Commit a child hop previously signed via [`Self::prepare_attenuate`].
+    pub fn commit_prepared(&mut self, next: CapabilityLease) -> &CapabilityLease {
+        self.hops.push(next);
+        self.active()
+    }
+
+    /// Compute and sign the next monotonic child hop WITHOUT mutating `self.hops` yet.
+    pub fn prepare_attenuate(
+        &self,
+        delta: AttenuationDelta,
+        reason: impl Into<String>,
+        now: Timestamp,
+    ) -> Result<CapabilityLease, LeaseError> {
         let prev = self.active().clone();
         let mut next_bounds = prev.bounds.clone();
         let mut next_expires_at = prev.expires_at;
@@ -786,8 +803,7 @@ impl LeaseChain {
         next.lease_hash = next.compute_hash();
         let sig = self.signing_key.sign(next.lease_hash.as_bytes());
         next.signature_hex = hex::encode(sig.to_bytes());
-        self.hops.push(next);
-        Ok(self.active())
+        Ok(next)
     }
 
     /// Safely accepts an untrusted sub-lease proposal (e.g., from an LLM or planner):

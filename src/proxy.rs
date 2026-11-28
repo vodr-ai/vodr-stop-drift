@@ -10,7 +10,10 @@ use crate::prune::{
     is_luhn_credit_card_number, prune_mcp_resource_result_with_observed,
     prune_mcp_tool_result_with_observed, redact_pii_string, truncate_utf8_bytes,
 };
-use crate::state::{ComplianceReceipt, EventDecision, StateError, TrajectoryLedger, WireReplyMeta};
+use crate::state::{
+    ComplianceReceipt, EventDecision, PendingLedgerEvent, StateError, TrajectoryLedger,
+    WireReplyMeta,
+};
 use crate::transport::{JsonRpcTransport, StdioTransport};
 use ed25519_dalek::SigningKey;
 use jiff::Timestamp;
@@ -1340,6 +1343,208 @@ impl ProxySession {
         t
     }
 
+    fn clock_reader(&self) -> impl Fn() -> Timestamp + 'static {
+        let clock = self.clock.clone();
+        let fixed_clock = self.config.fixed_clock;
+        let reference_time = self.lease_chain.active().bounds.time.reference_time;
+        move || {
+            clock
+                .as_ref()
+                .map(|c| c())
+                .or(fixed_clock)
+                .or(reference_time)
+                .unwrap_or_else(Timestamp::now)
+        }
+    }
+
+    /// Atomically commit an approved reply (entities, taints, optional lease attenuation,
+    /// and audit event) strictly before the active lease expires.
+    /// Returns `Ok(Ok(commit_now))` when committed in time, or `Ok(Err(late_now))` when the
+    /// lease expired while waiting for SQLite (with ZERO SQLite rows or in-memory state mutated).
+    fn commit_allowed_reply_or_expiry(
+        &mut self,
+        attenuation: Option<(AttenuationDelta, String)>,
+        entities: &[(String, String)],
+        taints: &[(String, String)],
+        pending: PendingLedgerEvent,
+    ) -> Result<Result<Timestamp, Timestamp>, ProxyError> {
+        let min_ts = self.last_timestamp.max(self.lease_chain.active().issued_at);
+        let clock_fn = self.clock_reader();
+        match self.ledger.commit_reply_before_expiry(
+            &mut self.lease_chain,
+            attenuation,
+            min_ts,
+            clock_fn,
+            entities,
+            taints,
+            pending,
+        ) {
+            Ok(commit_now) => {
+                self.last_timestamp = self.last_timestamp.max(commit_now);
+                Ok(Ok(commit_now))
+            }
+            Err(StateError::LeaseExpiredBeforeCommit { now: late_now, .. }) => {
+                self.last_timestamp = self.last_timestamp.max(late_now);
+                Ok(Err(late_now))
+            }
+            Err(err) => Err(ProxyError::State(err)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn withhold_expired_tools_call<C: JsonRpcTransport>(
+        &mut self,
+        client: &mut C,
+        id_val: &Value,
+        tool_name: String,
+        args: Map<String, Value>,
+        args_hash: String,
+        pre_call_hop: u32,
+        pre_rem_bytes: Option<usize>,
+        late_now: Timestamp,
+    ) -> Result<(), ProxyError> {
+        let cur_state = self.ledger.current_fsm_state().to_string();
+        let late_ctx = EvaluationContext {
+            current_fsm_state: cur_state.clone(),
+            active_taints: self.ledger.active_taints().clone(),
+            observed_entities: self.ledger.observed_entities().clone(),
+            now: late_now,
+        };
+        let late_eval = evaluate_tool_call(self.lease_chain.active(), &tool_name, &args, &late_ctx);
+        let raw_rejection = json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "result": late_eval.to_mcp_rejection_result(self.config.include_narrowing_hints)
+        });
+        let std_rejection = self.fit_blocked_reply_to_limits(
+            id_val,
+            raw_rejection,
+            -32603,
+            "blocked_by_lease_policy: lease expired",
+        );
+        let expiry_reply =
+            if pre_rem_bytes.is_some_and(|rem| measure_wire_frame(&std_rejection).0 > rem) {
+                let compact = json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": {
+                        "code": -32603,
+                        "message": "blocked_by_lease_policy: lease expired"
+                    }
+                });
+                if pre_rem_bytes.is_some_and(|rem| measure_wire_frame(&compact).0 > rem) {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "error": {
+                            "code": -32603,
+                            "message": "Expired"
+                        }
+                    })
+                } else {
+                    compact
+                }
+            } else {
+                std_rejection
+            };
+        let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&expiry_reply);
+        self.ledger.append_event_with_wire(
+            late_now,
+            "tools/call",
+            Some(tool_name),
+            Some(args),
+            cur_state,
+            EventDecision::Blocked,
+            late_eval.drift_axes,
+            late_eval.violations,
+            Some(args_hash),
+            None,
+            if self.config.include_narrowing_hints {
+                late_eval.narrowing_hint
+            } else {
+                None
+            },
+            pre_call_hop,
+            pre_call_hop,
+            WireReplyMeta {
+                wire_bytes_sent,
+                wire_reply_blake3: Some(wire_reply_blake3),
+                upstream_error_redacted: false,
+                forwarded_args_hash: None,
+                upstream_tool_error: false,
+                manifest_tools_stripped: 0,
+                eval_timestamp: None,
+            },
+        )?;
+        client.write_message(&expiry_reply)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn withhold_expired_mcp_reply<C: JsonRpcTransport>(
+        &mut self,
+        client: &mut C,
+        id_val: &Value,
+        method: String,
+        tool_args: Option<Map<String, Value>>,
+        args_hash: Option<String>,
+        requested_val: Value,
+        pre_hop: u32,
+        late_now: Timestamp,
+    ) -> Result<(), ProxyError> {
+        let err_reply = self.fit_blocked_reply_to_limits(
+            id_val,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": {
+                    "code": -32603,
+                    "message": "blocked_by_lease_policy: lease expired before reply delivery"
+                }
+            }),
+            -32603,
+            "blocked_by_lease_policy: lease expired",
+        );
+        let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&err_reply);
+        let cur_state = self.ledger.current_fsm_state().to_string();
+        let mut axes = BTreeSet::new();
+        axes.insert(DriftAxis::Time);
+        let mut violations = vec![DriftViolation {
+            axis: DriftAxis::Time,
+            argument: None,
+            requested: Some(requested_val),
+            code: "lease_expired".into(),
+            detail: format!(
+                "capability lease expired at {} before '{method}' reply delivery",
+                self.lease_chain.active().expires_at
+            ),
+        }];
+        sanitize_violations(&mut violations);
+        self.ledger.append_event_with_wire(
+            late_now,
+            method,
+            None,
+            tool_args,
+            cur_state,
+            EventDecision::Blocked,
+            axes,
+            violations,
+            args_hash,
+            None,
+            None,
+            pre_hop,
+            pre_hop,
+            WireReplyMeta {
+                wire_bytes_sent,
+                wire_reply_blake3: Some(wire_reply_blake3),
+                upstream_error_redacted: false,
+                ..WireReplyMeta::default()
+            },
+        )?;
+        client.write_message(&err_reply)?;
+        Ok(())
+    }
+
     /// Run the MCP JSON-RPC 2.0 proxy loop across any client & upstream server transports.
     pub fn run_loop<C: JsonRpcTransport, S: JsonRpcTransport>(
         &mut self,
@@ -1519,25 +1724,59 @@ impl ProxySession {
                     )
                 }
             };
-            self.ledger.append_event_with_wire(
-                now,
-                "client/notification_forwarded",
-                Some(method),
+            let commit_res = self.commit_allowed_reply_or_expiry(
                 None,
-                cur_state,
-                EventDecision::Allowed,
-                BTreeSet::new(),
-                Vec::new(),
-                None,
-                None,
-                None,
-                hop,
-                hop,
-                WireReplyMeta {
-                    forwarded_args_hash,
-                    ..WireReplyMeta::default()
+                &[],
+                &[],
+                PendingLedgerEvent {
+                    event_type: "client/notification_forwarded".to_string(),
+                    tool_name: Some(method.clone()),
+                    tool_args: None,
+                    fsm_state_after: cur_state.clone(),
+                    decision: EventDecision::Allowed,
+                    drift_axes: BTreeSet::new(),
+                    violations: Vec::new(),
+                    args_hash: None,
+                    pruning: None,
+                    narrowing_hint: None,
+                    pre_call_lease_hop: hop,
+                    wire: WireReplyMeta {
+                        forwarded_args_hash,
+                        ..WireReplyMeta::default()
+                    },
                 },
             )?;
+            if let Err(late_now) = commit_res {
+                let mut axes = BTreeSet::new();
+                axes.insert(DriftAxis::Time);
+                let violations = vec![DriftViolation {
+                    axis: DriftAxis::Time,
+                    argument: None,
+                    requested: Some(json!(method)),
+                    code: "lease_expired".into(),
+                    detail: format!(
+                        "client notification '{method}' blocked: capability lease expired at {}",
+                        self.lease_chain.active().expires_at
+                    ),
+                }];
+                self.ledger.append_event_with_wire(
+                    late_now,
+                    "client/notification_blocked",
+                    notif_tool_name,
+                    None,
+                    cur_state,
+                    EventDecision::Blocked,
+                    axes,
+                    violations,
+                    None,
+                    None,
+                    None,
+                    hop,
+                    hop,
+                    WireReplyMeta::default(),
+                )?;
+                return Ok(false);
+            }
             server.write_message(&rebuilt_notif)?;
             Ok(true)
         } else {
@@ -1915,76 +2154,16 @@ impl ProxySession {
                 let pre_rem_bytes = self.lease_chain.active().bounds.remaining_cumulative_bytes;
 
                 if delivery_now > self.lease_chain.active().expires_at {
-                    let cur_state = self.ledger.current_fsm_state().to_string();
-                    let late_ctx = EvaluationContext {
-                        current_fsm_state: cur_state.clone(),
-                        active_taints: self.ledger.active_taints().clone(),
-                        observed_entities: self.ledger.observed_entities().clone(),
-                        now: delivery_now,
-                    };
-                    let late_eval =
-                        evaluate_tool_call(self.lease_chain.active(), &tool_name, &args, &late_ctx);
-                    let std_rejection = json!({
-                        "jsonrpc": "2.0",
-                        "id": id_val,
-                        "result": late_eval.to_mcp_rejection_result(self.config.include_narrowing_hints)
-                    });
-                    let expiry_reply = if pre_rem_bytes
-                        .is_some_and(|rem| measure_wire_frame(&std_rejection).0 > rem)
-                    {
-                        let compact = json!({
-                            "jsonrpc": "2.0",
-                            "id": id_val,
-                            "error": {
-                                "code": -32603,
-                                "message": "blocked_by_lease_policy: lease expired"
-                            }
-                        });
-                        if pre_rem_bytes.is_some_and(|rem| measure_wire_frame(&compact).0 > rem) {
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": id_val,
-                                "error": {
-                                    "code": -32603,
-                                    "message": "Expired"
-                                }
-                            })
-                        } else {
-                            compact
-                        }
-                    } else {
-                        std_rejection
-                    };
-                    let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&expiry_reply);
-                    self.ledger.append_event_with_wire(
+                    self.withhold_expired_tools_call(
+                        client,
+                        &id_val,
+                        tool_name,
+                        args,
+                        args_hash,
+                        pre_call_hop,
+                        pre_rem_bytes,
                         delivery_now,
-                        "tools/call",
-                        Some(tool_name),
-                        Some(args),
-                        cur_state,
-                        EventDecision::Blocked,
-                        late_eval.drift_axes,
-                        late_eval.violations,
-                        Some(args_hash),
-                        None,
-                        if self.config.include_narrowing_hints {
-                            late_eval.narrowing_hint
-                        } else {
-                            None
-                        },
-                        pre_call_hop,
-                        pre_call_hop,
-                        WireReplyMeta {
-                            wire_bytes_sent,
-                            wire_reply_blake3: Some(wire_reply_blake3),
-                            upstream_error_redacted: false,
-                            forwarded_args_hash: None,
-                            upstream_tool_error: false,
-                            manifest_tools_stripped: 0,
-                            eval_timestamp: None,
-                        },
                     )?;
-                    client.write_message(&expiry_reply)?;
                     continue;
                 }
 
@@ -2067,14 +2246,15 @@ impl ProxySession {
 
                 let upstream_failed = upstream_error_redacted || upstream_tool_error;
 
-                // Record authorized entities ONLY when upstream succeeded (not on error)
+                // Stage observed entities ONLY when upstream succeeded (committed atomically with event)
+                let mut staged_entities: Vec<(String, String)> = Vec::new();
                 if !upstream_failed {
                     if let Some(ent) = &eval.referenced_entity {
-                        self.ledger.record_entity(ent, "request")?;
+                        staged_entities.push((ent.clone(), "request".to_string()));
                     }
                     if let Some(pr) = &pruning_report {
                         for ent in &pr.observed_entities_post_prune {
-                            self.ledger.record_entity(ent, "response_post_prune")?;
+                            staged_entities.push((ent.clone(), "response_post_prune".to_string()));
                         }
                     }
                 }
@@ -2136,6 +2316,7 @@ impl ProxySession {
                 }
 
                 // Entity lock, post_call revocations/taints, and FSM advancement apply ONLY on success
+                let mut staged_taints: Vec<(String, String)> = Vec::new();
                 let fsm_state_after = if upstream_failed {
                     self.ledger.current_fsm_state().to_string()
                 } else {
@@ -2175,7 +2356,7 @@ impl ProxySession {
 
                     if let Some(post) = post_call_opt {
                         for label in &post.add_taint_labels {
-                            self.ledger.add_taint(label, &tool_name)?;
+                            staged_taints.push((label.clone(), tool_name.clone()));
                         }
                         if !post.revoke_tools.is_empty() {
                             delta.revoke_tools = post.revoke_tools;
@@ -2193,39 +2374,52 @@ impl ProxySession {
                     eval.next_fsm_state
                 };
 
-                if should_attenuate {
-                    self.lease_chain.attenuate(
-                        delta,
-                        format!("post_call_attenuation:{tool_name}"),
-                        delivery_now,
-                    )?;
-                }
+                let attenuation = if should_attenuate {
+                    Some((delta, format!("post_call_attenuation:{tool_name}")))
+                } else {
+                    None
+                };
 
-                let post_call_hop = self.lease_chain.active().hop_index;
-                self.ledger.append_event_with_wire(
-                    delivery_now,
-                    "tools/call",
-                    Some(tool_name),
-                    Some(args),
-                    fsm_state_after,
-                    EventDecision::Allowed,
-                    BTreeSet::new(),
-                    Vec::new(),
-                    Some(args_hash),
-                    pruning_report,
-                    None,
-                    pre_call_hop,
-                    post_call_hop,
-                    WireReplyMeta {
-                        wire_bytes_sent,
-                        wire_reply_blake3: Some(wire_reply_blake3),
-                        upstream_error_redacted,
-                        forwarded_args_hash: Some(forwarded_args_hash),
-                        upstream_tool_error,
-                        manifest_tools_stripped: 0,
-                        eval_timestamp: Some(eval_now),
+                let commit_res = self.commit_allowed_reply_or_expiry(
+                    attenuation,
+                    &staged_entities,
+                    &staged_taints,
+                    PendingLedgerEvent {
+                        event_type: "tools/call".to_string(),
+                        tool_name: Some(tool_name.clone()),
+                        tool_args: Some(args.clone()),
+                        fsm_state_after,
+                        decision: EventDecision::Allowed,
+                        drift_axes: BTreeSet::new(),
+                        violations: Vec::new(),
+                        args_hash: Some(args_hash.clone()),
+                        pruning: pruning_report,
+                        narrowing_hint: None,
+                        pre_call_lease_hop: pre_call_hop,
+                        wire: WireReplyMeta {
+                            wire_bytes_sent,
+                            wire_reply_blake3: Some(wire_reply_blake3),
+                            upstream_error_redacted,
+                            forwarded_args_hash: Some(forwarded_args_hash),
+                            upstream_tool_error,
+                            manifest_tools_stripped: 0,
+                            eval_timestamp: Some(eval_now),
+                        },
                     },
                 )?;
+                if let Err(late_now) = commit_res {
+                    self.withhold_expired_tools_call(
+                        client,
+                        &id_val,
+                        tool_name,
+                        args,
+                        args_hash,
+                        pre_call_hop,
+                        pre_rem_bytes,
+                        late_now,
+                    )?;
+                    continue;
+                }
 
                 client.write_message(&rebuilt_reply)?;
                 continue;
@@ -2469,45 +2663,54 @@ impl ProxySession {
                     };
 
                 let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&rebuilt_reply);
-                if pre_rem_bytes.is_some() && wire_bytes_sent > 0 {
-                    let delta = AttenuationDelta {
-                        debit_bytes: wire_bytes_sent,
-                        ..Default::default()
-                    };
-                    self.lease_chain.attenuate(
-                        delta,
+                let attenuation = if pre_rem_bytes.is_some() && wire_bytes_sent > 0 {
+                    Some((
+                        AttenuationDelta {
+                            debit_bytes: wire_bytes_sent,
+                            ..Default::default()
+                        },
                         format!("post_mcp_method_debit:{method}"),
-                        delivery_now,
-                    )?;
-                }
-                let post_hop = self.lease_chain.active().hop_index;
+                    ))
+                } else {
+                    None
+                };
                 let cur_state = self.ledger.current_fsm_state().to_string();
                 let decision = if stripped > 0 {
                     EventDecision::FilteredManifest
                 } else {
                     EventDecision::Allowed
                 };
-                self.ledger.append_event_with_wire(
-                    delivery_now,
-                    method,
-                    None,
-                    None,
-                    cur_state,
-                    decision,
-                    BTreeSet::new(),
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    pre_hop,
-                    post_hop,
-                    WireReplyMeta {
-                        wire_bytes_sent,
-                        wire_reply_blake3: Some(wire_reply_blake3),
-                        upstream_error_redacted,
-                        ..WireReplyMeta::default()
+                let commit_res = self.commit_allowed_reply_or_expiry(
+                    attenuation,
+                    &[],
+                    &[],
+                    PendingLedgerEvent {
+                        event_type: method.clone(),
+                        tool_name: None,
+                        tool_args: None,
+                        fsm_state_after: cur_state,
+                        decision,
+                        drift_axes: BTreeSet::new(),
+                        violations: Vec::new(),
+                        args_hash: None,
+                        pruning: None,
+                        narrowing_hint: None,
+                        pre_call_lease_hop: pre_hop,
+                        wire: WireReplyMeta {
+                            wire_bytes_sent,
+                            wire_reply_blake3: Some(wire_reply_blake3),
+                            upstream_error_redacted,
+                            ..WireReplyMeta::default()
+                        },
                     },
                 )?;
+                if let Err(late_now) = commit_res {
+                    let req_val = json!(method);
+                    self.withhold_expired_mcp_reply(
+                        client, &id_val, method, None, None, req_val, pre_hop, late_now,
+                    )?;
+                    continue;
+                }
 
                 client.write_message(&rebuilt_reply)?;
                 continue;
@@ -2851,10 +3054,11 @@ impl ProxySession {
                 let mut delta = AttenuationDelta::default();
                 let mut should_attenuate = false;
 
+                let mut staged_entities: Vec<(String, String)> = Vec::new();
                 if let Some(pr) = &pruning_report {
                     if !upstream_error_redacted {
                         for ent in &pr.observed_entities_post_prune {
-                            self.ledger.record_entity(ent, "resource_post_prune")?;
+                            staged_entities.push((ent.clone(), "resource_post_prune".to_string()));
                         }
                     }
                 }
@@ -2893,40 +3097,53 @@ impl ProxySession {
                     }
                 }
 
-                if should_attenuate {
-                    self.lease_chain.attenuate(
-                        delta,
-                        format!("post_resource_read_debit:{canonical_uri}"),
-                        delivery_now,
-                    )?;
-                }
+                let attenuation = if should_attenuate {
+                    Some((delta, format!("post_resource_read_debit:{canonical_uri}")))
+                } else {
+                    None
+                };
 
-                let post_hop = self.lease_chain.active().hop_index;
                 let cur_state = self.ledger.current_fsm_state().to_string();
-                self.ledger.append_event_with_wire(
-                    delivery_now,
-                    "resources/read",
-                    None,
-                    Some(params_map),
-                    cur_state,
-                    EventDecision::Allowed,
-                    BTreeSet::new(),
-                    Vec::new(),
-                    Some(args_hash),
-                    pruning_report,
-                    None,
-                    pre_hop,
-                    post_hop,
-                    WireReplyMeta {
-                        wire_bytes_sent,
-                        wire_reply_blake3: Some(wire_reply_blake3),
-                        upstream_error_redacted,
-                        forwarded_args_hash: Some(forwarded_args_hash),
-                        upstream_tool_error: false,
-                        manifest_tools_stripped: 0,
-                        eval_timestamp: None,
+                let commit_res = self.commit_allowed_reply_or_expiry(
+                    attenuation,
+                    &staged_entities,
+                    &[],
+                    PendingLedgerEvent {
+                        event_type: "resources/read".to_string(),
+                        tool_name: None,
+                        tool_args: Some(params_map.clone()),
+                        fsm_state_after: cur_state,
+                        decision: EventDecision::Allowed,
+                        drift_axes: BTreeSet::new(),
+                        violations: Vec::new(),
+                        args_hash: Some(args_hash.clone()),
+                        pruning: pruning_report,
+                        narrowing_hint: None,
+                        pre_call_lease_hop: pre_hop,
+                        wire: WireReplyMeta {
+                            wire_bytes_sent,
+                            wire_reply_blake3: Some(wire_reply_blake3),
+                            upstream_error_redacted,
+                            forwarded_args_hash: Some(forwarded_args_hash),
+                            upstream_tool_error: false,
+                            manifest_tools_stripped: 0,
+                            eval_timestamp: None,
+                        },
                     },
                 )?;
+                if let Err(late_now) = commit_res {
+                    self.withhold_expired_mcp_reply(
+                        client,
+                        &id_val,
+                        "resources/read".to_string(),
+                        Some(params_map),
+                        Some(args_hash),
+                        json!(uri),
+                        pre_hop,
+                        late_now,
+                    )?;
+                    continue;
+                }
 
                 client.write_message(&rebuilt_reply)?;
                 continue;
@@ -3203,7 +3420,6 @@ impl ProxySession {
                     let raw_result = upstream_resp.get("result").unwrap();
                     match method.as_str() {
                         "initialize" => {
-                            self.initialized = true;
                             let clean_init = sanitize_initialize_result(raw_result, &pii_blocked);
                             let rebuilt =
                                 fit_initialize_reply_to_budget(&id_val, clean_init, pre_rem_bytes);
@@ -3256,43 +3472,55 @@ impl ProxySession {
                 };
 
             let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&rebuilt_reply);
-            if pre_rem_bytes.is_some() && wire_bytes_sent > 0 {
-                let delta = AttenuationDelta {
-                    debit_bytes: wire_bytes_sent,
-                    ..Default::default()
-                };
-                self.lease_chain.attenuate(
-                    delta,
+            let attenuation = if pre_rem_bytes.is_some() && wire_bytes_sent > 0 {
+                Some((
+                    AttenuationDelta {
+                        debit_bytes: wire_bytes_sent,
+                        ..Default::default()
+                    },
                     format!("post_mcp_method_debit:{method}"),
-                    delivery_now,
-                )?;
-            }
-            let post_hop = self.lease_chain.active().hop_index;
+                ))
+            } else {
+                None
+            };
             let cur_state = self.ledger.current_fsm_state().to_string();
-            self.ledger.append_event_with_wire(
-                delivery_now,
-                method,
-                None,
-                None,
-                cur_state,
-                decision,
-                BTreeSet::new(),
-                Vec::new(),
-                None,
-                None,
-                None,
-                pre_hop,
-                post_hop,
-                WireReplyMeta {
-                    wire_bytes_sent,
-                    wire_reply_blake3: Some(wire_reply_blake3),
-                    upstream_error_redacted,
-                    forwarded_args_hash: None,
-                    upstream_tool_error: false,
-                    manifest_tools_stripped,
-                    eval_timestamp: None,
+            let commit_res = self.commit_allowed_reply_or_expiry(
+                attenuation,
+                &[],
+                &[],
+                PendingLedgerEvent {
+                    event_type: method.clone(),
+                    tool_name: None,
+                    tool_args: None,
+                    fsm_state_after: cur_state,
+                    decision,
+                    drift_axes: BTreeSet::new(),
+                    violations: Vec::new(),
+                    args_hash: None,
+                    pruning: None,
+                    narrowing_hint: None,
+                    pre_call_lease_hop: pre_hop,
+                    wire: WireReplyMeta {
+                        wire_bytes_sent,
+                        wire_reply_blake3: Some(wire_reply_blake3),
+                        upstream_error_redacted,
+                        forwarded_args_hash: None,
+                        upstream_tool_error: false,
+                        manifest_tools_stripped,
+                        eval_timestamp: None,
+                    },
                 },
             )?;
+            if let Err(late_now) = commit_res {
+                let req_val = json!(method);
+                self.withhold_expired_mcp_reply(
+                    client, &id_val, method, None, None, req_val, pre_hop, late_now,
+                )?;
+                continue;
+            }
+            if method == "initialize" && !upstream_error_redacted {
+                self.initialized = true;
+            }
 
             client.write_message(&rebuilt_reply)?;
         }
@@ -3699,38 +3927,82 @@ impl ProxySession {
                         }
                         continue;
                     }
-                    if pre_rem_bytes.is_some() && wire_bytes_sent > 0 {
-                        let delta = AttenuationDelta {
-                            debit_bytes: wire_bytes_sent,
-                            ..Default::default()
-                        };
-                        self.lease_chain.attenuate(
-                            delta,
+                    let attenuation = if pre_rem_bytes.is_some() && wire_bytes_sent > 0 {
+                        Some((
+                            AttenuationDelta {
+                                debit_bytes: wire_bytes_sent,
+                                ..Default::default()
+                            },
                             format!("post_server_notification_debit:{srv_method}"),
-                            now,
-                        )?;
-                    }
-                    let post_hop = self.lease_chain.active().hop_index;
-                    self.ledger.append_event_with_wire(
-                        now,
-                        "server/notification_forwarded",
-                        Some(srv_method.to_string()),
-                        None,
-                        cur_state,
-                        EventDecision::Allowed,
-                        BTreeSet::new(),
-                        Vec::new(),
-                        None,
-                        None,
-                        None,
-                        hop,
-                        post_hop,
-                        WireReplyMeta {
-                            wire_bytes_sent,
-                            wire_reply_blake3: Some(wire_reply_blake3),
-                            ..WireReplyMeta::default()
+                        ))
+                    } else {
+                        None
+                    };
+                    let commit_res = self.commit_allowed_reply_or_expiry(
+                        attenuation,
+                        &[],
+                        &[],
+                        PendingLedgerEvent {
+                            event_type: "server/notification_forwarded".to_string(),
+                            tool_name: Some(srv_method.to_string()),
+                            tool_args: None,
+                            fsm_state_after: cur_state.clone(),
+                            decision: EventDecision::Allowed,
+                            drift_axes: BTreeSet::new(),
+                            violations: Vec::new(),
+                            args_hash: None,
+                            pruning: None,
+                            narrowing_hint: None,
+                            pre_call_lease_hop: hop,
+                            wire: WireReplyMeta {
+                                wire_bytes_sent,
+                                wire_reply_blake3: Some(wire_reply_blake3),
+                                ..WireReplyMeta::default()
+                            },
                         },
                     )?;
+                    if let Err(late_now) = commit_res {
+                        let mut axes = BTreeSet::new();
+                        axes.insert(DriftAxis::Time);
+                        let violations = vec![DriftViolation {
+                            axis: DriftAxis::Time,
+                            argument: None,
+                            requested: Some(json!(srv_method)),
+                            code: "lease_expired".into(),
+                            detail: format!(
+                                "server notification '{srv_method}' dropped: capability lease expired before delivery"
+                            ),
+                        }];
+                        self.ledger.append_event_with_wire(
+                            late_now,
+                            "server/notification_dropped",
+                            Some(srv_method.to_string()),
+                            None,
+                            cur_state,
+                            EventDecision::Blocked,
+                            axes,
+                            violations,
+                            None,
+                            None,
+                            None,
+                            hop,
+                            hop,
+                            WireReplyMeta::default(),
+                        )?;
+                        non_matching_frames += 1;
+                        total_interleaved_frames += 1;
+                        if non_matching_frames >= MAX_NON_MATCHING_SERVER_FRAMES {
+                            self.abort_server_flood(
+                                DriftAxis::Time,
+                                "lease_expired",
+                                format!(
+                                    "upstream wait aborted after {MAX_NON_MATCHING_SERVER_FRAMES} non-matching server frames"
+                                ),
+                            )?;
+                            return Ok(None);
+                        }
+                        continue;
+                    }
                     client.write_message(&stripped_notif)?;
                     total_interleaved_frames += 1;
                     if total_interleaved_frames >= MAX_TOTAL_INTERLEAVED_SERVER_FRAMES {
@@ -3968,38 +4240,77 @@ impl ProxySession {
                 }
                 let cur_state = self.ledger.current_fsm_state().to_string();
                 let pre_hop = self.lease_chain.active().hop_index;
-                if pre_rem_bytes.is_some() && wire_bytes_sent > 0 {
-                    let delta = AttenuationDelta {
-                        debit_bytes: wire_bytes_sent,
-                        ..Default::default()
-                    };
-                    self.lease_chain.attenuate(
-                        delta,
+                let attenuation = if pre_rem_bytes.is_some() && wire_bytes_sent > 0 {
+                    Some((
+                        AttenuationDelta {
+                            debit_bytes: wire_bytes_sent,
+                            ..Default::default()
+                        },
                         format!("post_server_request_debit:{srv_method}"),
-                        now,
-                    )?;
-                }
-                let post_hop = self.lease_chain.active().hop_index;
-                self.ledger.append_event_with_wire(
-                    now,
-                    srv_method.to_string(),
-                    None,
-                    None,
-                    cur_state,
-                    EventDecision::Allowed,
-                    BTreeSet::new(),
-                    Vec::new(),
-                    None,
-                    None,
-                    None,
-                    pre_hop,
-                    post_hop,
-                    WireReplyMeta {
-                        wire_bytes_sent,
-                        wire_reply_blake3: Some(wire_reply_blake3),
-                        ..WireReplyMeta::default()
+                    ))
+                } else {
+                    None
+                };
+                let commit_res = self.commit_allowed_reply_or_expiry(
+                    attenuation,
+                    &[],
+                    &[],
+                    PendingLedgerEvent {
+                        event_type: srv_method.to_string(),
+                        tool_name: None,
+                        tool_args: None,
+                        fsm_state_after: cur_state,
+                        decision: EventDecision::Allowed,
+                        drift_axes: BTreeSet::new(),
+                        violations: Vec::new(),
+                        args_hash: None,
+                        pruning: None,
+                        narrowing_hint: None,
+                        pre_call_lease_hop: pre_hop,
+                        wire: WireReplyMeta {
+                            wire_bytes_sent,
+                            wire_reply_blake3: Some(wire_reply_blake3),
+                            ..WireReplyMeta::default()
+                        },
                     },
                 )?;
+                if commit_res.is_err() {
+                    self.record_blocked_mcp_method(
+                        "server/request_blocked",
+                        Some(srv_method.to_string()),
+                        None,
+                        None,
+                        DriftAxis::Time,
+                        "lease_expired",
+                        format!(
+                            "server-initiated request '{srv_method}' blocked: capability lease expired before delivery"
+                        ),
+                    )?;
+                    if let Some(id_val) = srv_id.filter(|v| is_valid_jsonrpc_id(v) || v.is_null()) {
+                        let err_to_server = json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "error": {
+                                "code": -32603,
+                                "message": "server-initiated request blocked: lease expired"
+                            }
+                        });
+                        server.write_message(&err_to_server)?;
+                    }
+                    non_matching_frames += 1;
+                    total_interleaved_frames += 1;
+                    if non_matching_frames >= MAX_NON_MATCHING_SERVER_FRAMES {
+                        self.abort_server_flood(
+                            DriftAxis::Time,
+                            "lease_expired",
+                            format!(
+                                "upstream wait aborted after {MAX_NON_MATCHING_SERVER_FRAMES} non-matching server frames"
+                            ),
+                        )?;
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 client.write_message(&rebuilt_frame)?;
 
                 // Wait for the client's JSON-RPC response matching this server-initiated
@@ -4109,26 +4420,53 @@ impl ProxySession {
                         let resp_hash = blake3::hash(&resp_bytes).to_hex().to_string();
                         let cur_state = self.ledger.current_fsm_state().to_string();
                         let hop = self.lease_chain.active().hop_index;
-                        self.ledger.append_event_with_wire(
-                            msg_now,
-                            "client/sampling_response",
-                            Some("sampling/createMessage".to_string()),
+                        let commit_res = self.commit_allowed_reply_or_expiry(
                             None,
-                            cur_state,
-                            EventDecision::Allowed,
-                            BTreeSet::new(),
-                            Vec::new(),
-                            None,
-                            None,
-                            None,
-                            hop,
-                            hop,
-                            WireReplyMeta {
-                                wire_bytes_sent: 0,
-                                forwarded_args_hash: Some(resp_hash),
-                                ..WireReplyMeta::default()
+                            &[],
+                            &[],
+                            PendingLedgerEvent {
+                                event_type: "client/sampling_response".to_string(),
+                                tool_name: Some("sampling/createMessage".to_string()),
+                                tool_args: None,
+                                fsm_state_after: cur_state,
+                                decision: EventDecision::Allowed,
+                                drift_axes: BTreeSet::new(),
+                                violations: Vec::new(),
+                                args_hash: None,
+                                pruning: None,
+                                narrowing_hint: None,
+                                pre_call_lease_hop: hop,
+                                wire: WireReplyMeta {
+                                    wire_bytes_sent: 0,
+                                    forwarded_args_hash: Some(resp_hash),
+                                    ..WireReplyMeta::default()
+                                },
                             },
                         )?;
+                        if commit_res.is_err() {
+                            self.record_blocked_mcp_method(
+                                "client/sampling_aborted",
+                                Some("sampling/createMessage".to_string()),
+                                None,
+                                None,
+                                DriftAxis::Time,
+                                "lease_expired",
+                                format!(
+                                    "client sampling response aborted: capability lease expired at {}",
+                                    self.lease_chain.active().expires_at
+                                ),
+                            )?;
+                            let abort_err = json!({
+                                "jsonrpc": "2.0",
+                                "id": pending_srv_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "Client sampling request aborted: lease expired"
+                                }
+                            });
+                            server.write_message(&abort_err)?;
+                            break;
+                        }
                         server.write_message(&clean_sampling_resp)?;
                         break;
                     }
@@ -6393,5 +6731,332 @@ mod tests {
         assert!(!srv_wire.contains("/etc/passwd"));
         assert!(!srv_wire.contains("CLIENT_LEAK_PASSWD"));
         verify_receipt_detailed(&receipt).expect("A8-H4 sampling receipt must verify");
+    }
+
+    struct LockingServerTransport {
+        incoming: VecDeque<Value>,
+        written: Vec<Value>,
+        db_path: PathBuf,
+        lock_hold: Duration,
+        on_lock_acquired: Option<Box<dyn FnOnce() + Send>>,
+        lock_thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl LockingServerTransport {
+        fn new(
+            msgs: Vec<Value>,
+            db_path: PathBuf,
+            lock_hold: Duration,
+            on_lock_acquired: Option<Box<dyn FnOnce() + Send>>,
+        ) -> Self {
+            Self {
+                incoming: msgs.into_iter().collect(),
+                written: Vec::new(),
+                db_path,
+                lock_hold,
+                on_lock_acquired,
+                lock_thread: None,
+            }
+        }
+
+        fn join_lock_thread(&mut self) {
+            if let Some(h) = self.lock_thread.take() {
+                h.join().expect("SQLite lock-holder thread panicked");
+            }
+        }
+    }
+
+    impl JsonRpcTransport for LockingServerTransport {
+        fn read_message(&mut self) -> io::Result<Option<Value>> {
+            let msg = self.incoming.pop_front();
+            if msg.is_some() && self.lock_thread.is_none() {
+                let db_path = self.db_path.clone();
+                let hold = self.lock_hold;
+                let hook = self.on_lock_acquired.take();
+                let (ready_tx, ready_rx) = mpsc::channel();
+                self.lock_thread = Some(thread::spawn(move || {
+                    let conn = rusqlite::Connection::open(&db_path).unwrap();
+                    conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+                    let _ = ready_tx.send(());
+                    if let Some(cb) = hook {
+                        cb();
+                    }
+                    thread::sleep(hold);
+                    let _ = conn.execute_batch("COMMIT");
+                }));
+                ready_rx
+                    .recv()
+                    .expect("lock-holder failed to acquire BEGIN EXCLUSIVE");
+            }
+            Ok(msg)
+        }
+
+        fn write_message(&mut self, msg: &Value) -> io::Result<()> {
+            self.written.push(msg.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn p1_reply_withheld_without_logging_allowed_when_sqlite_lock_outlasts_lease_expiry() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+        let mut policy = PolicySpec::from_path(&policy_path).unwrap();
+        policy.time.reference_time = None;
+        policy.time.lease_ttl_secs = 1;
+        policy.scope.lock_entity_on_first_read = true;
+        if let Some(rule) = policy.tools.tool_rules.get_mut("get_account") {
+            let post = rule.post_call.get_or_insert_with(Default::default);
+            post.add_taint_labels.insert("acct_read_taint".to_string());
+        }
+
+        // Subtest A: Real wall-clock expiry (1s TTL, default 5s SQLite lock budget) while an
+        // external connection holds BEGIN EXCLUSIVE for 1.35s across the expiry boundary.
+        let db_a = dir.path().join("expiry_real_clock.sqlite");
+        let cfg_a = ProxyConfig {
+            db_path: Some(db_a.clone()),
+            ..ProxyConfig::default()
+        };
+        let mut session_a = ProxySession::new(&policy, cfg_a).unwrap();
+        let mut client_a = ScriptedTransport::new(vec![json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_account",
+                "arguments": { "account_id": "acct_acme" }
+            }
+        })]);
+        let mut server_a = LockingServerTransport::new(
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "structuredContent": {
+                        "account_id": "acct_acme",
+                        "plan": "SECRET_POST_EXPIRY_PAYLOAD_9999"
+                    }
+                }
+            })],
+            db_a.clone(),
+            Duration::from_millis(1350),
+            None,
+        );
+        let receipt_a = session_a.run_loop(&mut client_a, &mut server_a).unwrap();
+        server_a.join_lock_thread();
+
+        assert_eq!(client_a.written.len(), 1);
+        let wire_a = serde_json::to_string(&client_a.written[0]).unwrap();
+        assert!(
+            !wire_a.contains("SECRET_POST_EXPIRY_PAYLOAD_9999"),
+            "approved payload MUST NEVER reach client after lease expiry: {wire_a}"
+        );
+        assert!(
+            wire_a.contains("lease_expired"),
+            "withheld reply must report lease_expired: {wire_a}"
+        );
+        assert_eq!(receipt_a.events.len(), 1);
+        assert_eq!(receipt_a.events[0].decision, EventDecision::Blocked);
+        assert!(receipt_a.events[0].drift_axes.contains(&DriftAxis::Time));
+        assert!(
+            receipt_a.events[0].timestamp > receipt_a.lease_chain[0].expires_at,
+            "withheld expiry event must record post-expiry timestamp"
+        );
+        assert_eq!(
+            receipt_a.lease_chain.len(),
+            1,
+            "expired reply must not mutate lease_chain"
+        );
+        assert!(
+            receipt_a.summary.active_taints.is_empty(),
+            "expired reply must not leak post-call taints"
+        );
+        let conn_a = rusqlite::Connection::open(&db_a).unwrap();
+        let ent_cnt_a: i64 = conn_a
+            .query_row("SELECT COUNT(*) FROM observed_entities", [], |r| r.get(0))
+            .unwrap();
+        let taint_cnt_a: i64 = conn_a
+            .query_row("SELECT COUNT(*) FROM taint_ledger", [], |r| r.get(0))
+            .unwrap();
+        let allowed_cnt_a: i64 = conn_a
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE decision LIKE '%Allowed%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ent_cnt_a, 0,
+            "expired reply must persist 0 observed_entities"
+        );
+        assert_eq!(
+            taint_cnt_a, 0,
+            "expired reply must persist 0 taint_ledger rows"
+        );
+        assert_eq!(
+            allowed_cnt_a, 0,
+            "expired reply must persist 0 Allowed events"
+        );
+        verify_receipt_detailed(&receipt_a)
+            .expect("real-clock withheld expiry receipt must verify");
+
+        // Subtest B: Synthetic clock advances past expiry while SQLite lock is held, proving
+        // commit_reply_before_expiry stops retrying IMMEDIATELY at expiry (never burning 5s).
+        let db_b = dir.path().join("expiry_synth_clock.sqlite");
+        let t0: Timestamp = "2026-11-27T12:00:00Z".parse().unwrap();
+        let mut policy_b = policy.clone();
+        policy_b.time.lease_ttl_secs = 60;
+        let shared_clock = Arc::new(Mutex::new(t0));
+        let clock_reader = {
+            let c = Arc::clone(&shared_clock);
+            move || *c.lock().unwrap()
+        };
+        let cfg_b = ProxyConfig {
+            db_path: Some(db_b.clone()),
+            ..ProxyConfig::default()
+        };
+        let mut session_b = ProxySession::with_clock(&policy_b, cfg_b, clock_reader).unwrap();
+        let mut client_b = ScriptedTransport::new(vec![json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "get_account",
+                "arguments": { "account_id": "acct_acme" }
+            }
+        })]);
+        let clock_advancer = Arc::clone(&shared_clock);
+        let mut server_b = LockingServerTransport::new(
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "structuredContent": {
+                        "account_id": "acct_acme",
+                        "plan": "SECRET_SYNTH_EXPIRY_PAYLOAD_8888"
+                    }
+                }
+            })],
+            db_b.clone(),
+            Duration::from_millis(260),
+            Some(Box::new(move || {
+                thread::sleep(Duration::from_millis(120));
+                *clock_advancer.lock().unwrap() = t0 + jiff::SignedDuration::from_secs(61);
+            })),
+        );
+        let t_start = Instant::now();
+        let receipt_b = session_b.run_loop(&mut client_b, &mut server_b).unwrap();
+        let elapsed_b = t_start.elapsed();
+        server_b.join_lock_thread();
+
+        assert!(
+            elapsed_b < Duration::from_millis(1500),
+            "retry loop must stop immediately on lease expiry, not wait for 5s lock budget (took {elapsed_b:?})"
+        );
+        assert_eq!(client_b.written.len(), 1);
+        let wire_b = serde_json::to_string(&client_b.written[0]).unwrap();
+        assert!(!wire_b.contains("SECRET_SYNTH_EXPIRY_PAYLOAD_8888"));
+        assert!(wire_b.contains("lease_expired"));
+        assert_eq!(receipt_b.events.len(), 1);
+        assert_eq!(receipt_b.events[0].decision, EventDecision::Blocked);
+        assert_eq!(receipt_b.lease_chain.len(), 1);
+        assert!(receipt_b.summary.active_taints.is_empty());
+        verify_receipt_detailed(&receipt_b)
+            .expect("synthetic-clock withheld expiry receipt must verify");
+    }
+
+    #[test]
+    fn p1_wedged_sqlite_never_delivers_or_logs_approved_reply_past_expiry() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wedged_expiry.sqlite");
+        let policy_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+        let mut policy = PolicySpec::from_path(&policy_path).unwrap();
+        policy.time.reference_time = None;
+        policy.time.lease_ttl_secs = 60;
+
+        let t0: Timestamp = "2026-11-27T12:00:00Z".parse().unwrap();
+        let shared_clock = Arc::new(Mutex::new(t0));
+        let clock_reader = {
+            let c = Arc::clone(&shared_clock);
+            move || *c.lock().unwrap()
+        };
+        let cfg = ProxyConfig {
+            db_path: Some(db_path.clone()),
+            ..ProxyConfig::default()
+        };
+        let mut session = ProxySession::with_clock(&policy, cfg, clock_reader).unwrap();
+        session.ledger.set_lock_budget(Duration::from_millis(250));
+
+        let mut client = ScriptedTransport::new(vec![json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_account",
+                "arguments": { "account_id": "acct_acme" }
+            }
+        })]);
+        // Advance clock past expiry at 80ms while keeping BEGIN EXCLUSIVE held across both
+        // commit_reply_before_expiry AND the 250ms withhold/finalize lock budgets.
+        let clock_advancer = Arc::clone(&shared_clock);
+        let mut server = LockingServerTransport::new(
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "structuredContent": {
+                        "account_id": "acct_acme",
+                        "plan": "SECRET_WEDGED_PAYLOAD_7777"
+                    }
+                }
+            })],
+            db_path.clone(),
+            Duration::from_millis(900),
+            Some(Box::new(move || {
+                thread::sleep(Duration::from_millis(80));
+                *clock_advancer.lock().unwrap() = t0 + jiff::SignedDuration::from_secs(61);
+            })),
+        );
+
+        let t_start = Instant::now();
+        let err = session.run_loop(&mut client, &mut server).expect_err(
+            "permanently wedged SQLite must fail cleanly instead of delivering past expiry",
+        );
+        let elapsed = t_start.elapsed();
+        server.join_lock_thread();
+
+        assert!(
+            matches!(err, ProxyError::State(StateError::Sqlite(_))),
+            "expected SQLite busy error, got: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "wedged SQLite must fail within bounded lock budget (took {elapsed:?})"
+        );
+        assert!(
+            client.written.is_empty(),
+            "approved reply MUST NEVER reach client when SQLite lock outlasts expiry & budget"
+        );
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let ev_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let ent_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM observed_entities", [], |r| r.get(0))
+            .unwrap();
+        let taint_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM taint_ledger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ev_cnt, 0, "undelivered reply must never be logged as sent");
+        assert_eq!(ent_cnt, 0);
+        assert_eq!(taint_cnt, 0);
     }
 }
