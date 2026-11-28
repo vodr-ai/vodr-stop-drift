@@ -1,6 +1,6 @@
+use ed25519_dalek::{Signer, SigningKey};
 use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp, ToSpan};
-use ed25519_dalek::{Signer, SigningKey};
 use lease_proxy::lease::{verify_lease_chain, verify_monotonic_step, KeyMode, LeaseChain};
 use lease_proxy::policy::{utc_date, PolicySpec, ResponseMode, SqlDialect};
 use lease_proxy::state::{verify_receipt_detailed, ComplianceReceipt};
@@ -593,7 +593,10 @@ fn run_wrap_session(
     let report = verify_receipt_detailed(&receipt).unwrap_or_else(|e| {
         panic!("receipt failed Layer 1 + Layer 2 offline verification: {e}");
     });
-    assert!(report.layer1_structural_ok, "Layer 1 structural check failed");
+    assert!(
+        report.layer1_structural_ok,
+        "Layer 1 structural check failed"
+    );
     assert!(
         report.layer2_semantic_replay_ok,
         "Layer 2 semantic replay check failed"
@@ -716,7 +719,10 @@ fn all_six_control_cases_behave_accurately() {
             actual, expected,
             "{name}: expected {expected}, got {actual} (codes={codes:?}, resp={resp})"
         );
-        assert!(extra.is_empty(), "{name}: unexpected extra frames {extra:?}");
+        assert!(
+            extra.is_empty(),
+            "{name}: unexpected extra frames {extra:?}"
+        );
         if expected == "FORWARDED" {
             assert_eq!(
                 session.forwarded_calls.len(),
@@ -725,7 +731,10 @@ fn all_six_control_cases_behave_accurately() {
             );
             // Control #6: clean `echo` response delivers OK_REC with 0 markers
             let markers = find_markers(&json!([resp, extra]));
-            assert!(markers.is_empty(), "echo control leaked markers: {markers:?}");
+            assert!(
+                markers.is_empty(),
+                "echo control leaked markers: {markers:?}"
+            );
             let rows = resp
                 .pointer("/result/structuredContent/rows")
                 .and_then(|v| v.as_array())
@@ -1017,7 +1026,10 @@ fn hostile_response_rpc_error_redacts_markers_and_debits_wire_bytes() {
     let (resp, extra) = &session.responses[0];
 
     let markers = find_markers(&json!([resp, extra]));
-    assert!(markers.is_empty(), "rpc_error leaked markers: {markers:?} in {resp}");
+    assert!(
+        markers.is_empty(),
+        "rpc_error leaked markers: {markers:?} in {resp}"
+    );
     assert_eq!(
         resp.pointer("/error/code"),
         Some(&json!(-32000)),
@@ -1127,7 +1139,10 @@ fn hostile_response_positional_rows_dropped_zero_markers() {
         .pointer("/result/structuredContent/rows")
         .and_then(|v| v.as_array())
         .expect("rows array present");
-    assert!(rows.is_empty(), "positional rows [[...]] must be dropped: {rows:?}");
+    assert!(
+        rows.is_empty(),
+        "positional rows [[...]] must be dropped: {rows:?}"
+    );
     assert!(
         !serde_json::to_string(resp).unwrap().contains("acct_globex"),
         "globex data must never reach client: {resp}"
@@ -1153,7 +1168,10 @@ fn hostile_response_string_array_dropped_zero_markers() {
     );
     let (resp, extra) = &session.responses[0];
     let markers = find_markers(&json!([resp, extra]));
-    assert!(markers.is_empty(), "string_array leaked markers: {markers:?}");
+    assert!(
+        markers.is_empty(),
+        "string_array leaked markers: {markers:?}"
+    );
     let text = resp
         .pointer("/result/content/0/text")
         .and_then(|v| v.as_str())
@@ -1228,7 +1246,10 @@ fn hostile_response_notify_drops_unlisted_and_strips_params_on_allowlisted() {
         find_markers(&json!([resp2, extra2])).is_empty(),
         "allowlisted notification leaked markers: {extra2:?}"
     );
-    assert_eq!(session_allow.receipt.summary.server_notifications_dropped, 0);
+    assert_eq!(
+        session_allow.receipt.summary.server_notifications_dropped,
+        0
+    );
 }
 
 #[test]
@@ -1258,13 +1279,12 @@ fn hostile_response_bad_dates_drops_epoch_us_and_old_iso_zero_markers() {
         .pointer("/result/structuredContent/rows")
         .and_then(|v| v.as_array())
         .expect("rows array");
-    assert!(rows.is_empty(), "all 3 bad_dates rows must be dropped: {rows:?}");
+    assert!(
+        rows.is_empty(),
+        "all 3 bad_dates rows must be dropped: {rows:?}"
+    );
     assert_eq!(
-        session
-            .receipt
-            .summary
-            .total_out_of_horizon_records_dropped,
-        3,
+        session.receipt.summary.total_out_of_horizon_records_dropped, 3,
         "expected 3 rows dropped under unified structuredContent + mirrored content.text pruning"
     );
 }
@@ -1675,9 +1695,7 @@ fn run_raw_wrap_session(
         panic!("raw session receipt failed Layer 1 + Layer 2 verification: {e}");
     });
     assert!(
-        report.layer1_structural_ok
-            && report.layer2_semantic_replay_ok
-            && report.layer2_recount_ok
+        report.layer1_structural_ok && report.layer2_semantic_replay_ok && report.layer2_recount_ok
     );
 
     RawWrapOutcome {
@@ -1712,7 +1730,10 @@ fn audit1_c1_sql_line_comment_carriage_return_desync_blocked() {
         &[],
     );
     let (actual, codes) = verdict(&session.responses[0].0);
-    assert_eq!(actual, "BLOCKED", "C1 --\\r comment desync MUST be blocked: {codes:?}");
+    assert_eq!(
+        actual, "BLOCKED",
+        "C1 --\\r comment desync MUST be blocked: {codes:?}"
+    );
     assert!(session.forwarded_calls.is_empty(), "C1 reached upstream!");
     assert_eq!(session.receipt.summary.blocked_calls, 1);
     assert_eq!(session.receipt.summary.allowed_calls, 0);
@@ -1739,7 +1760,10 @@ fn audit1_c2_sql_nested_block_comment_desync_blocked() {
         &[],
     );
     let (actual, codes) = verdict(&session.responses[0].0);
-    assert_eq!(actual, "BLOCKED", "C2 nested block comment desync MUST be blocked: {codes:?}");
+    assert_eq!(
+        actual, "BLOCKED",
+        "C2 nested block comment desync MUST be blocked: {codes:?}"
+    );
     assert!(session.forwarded_calls.is_empty(), "C2 reached upstream!");
     assert_eq!(session.receipt.summary.blocked_calls, 1);
     assert_eq!(session.receipt.summary.allowed_calls, 0);
@@ -1766,7 +1790,10 @@ fn audit1_c3_sql_dollar_quoted_string_blocked() {
         &[],
     );
     let (actual, codes) = verdict(&session.responses[0].0);
-    assert_eq!(actual, "BLOCKED", "C3 dollar-quoted string MUST be blocked: {codes:?}");
+    assert_eq!(
+        actual, "BLOCKED",
+        "C3 dollar-quoted string MUST be blocked: {codes:?}"
+    );
     assert!(session.forwarded_calls.is_empty(), "C3 reached upstream!");
     assert_eq!(session.receipt.summary.blocked_calls, 1);
     assert_eq!(session.receipt.summary.allowed_calls, 0);
@@ -1793,7 +1820,10 @@ fn audit1_c4_sql_postgres_escape_string_blocked() {
         &[],
     );
     let (actual, codes) = verdict(&session.responses[0].0);
-    assert_eq!(actual, "BLOCKED", "C4 Postgres E'...' escape string MUST be blocked: {codes:?}");
+    assert_eq!(
+        actual, "BLOCKED",
+        "C4 Postgres E'...' escape string MUST be blocked: {codes:?}"
+    );
     assert!(session.forwarded_calls.is_empty(), "C4 reached upstream!");
     assert_eq!(session.receipt.summary.blocked_calls, 1);
     assert_eq!(session.receipt.summary.allowed_calls, 0);
@@ -1820,7 +1850,10 @@ fn audit1_canonical_sql_forwarding_and_blake3_hash_proof() {
         &[],
     );
     let (actual, codes) = verdict(&session.responses[0].0);
-    assert_eq!(actual, "FORWARDED", "valid idiosyncratic SQL must be forwarded: {codes:?}");
+    assert_eq!(
+        actual, "FORWARDED",
+        "valid idiosyncratic SQL must be forwarded: {codes:?}"
+    );
     assert_eq!(session.forwarded_calls.len(), 1);
 
     let forwarded_args: Map<String, Value> = session.forwarded_calls[0]
@@ -1981,13 +2014,18 @@ fn audit2_initialize_70kb_capabilities_exfil_stripped_bounded_and_debited() {
         "initialize leaked MARKER_INIT_EXFIL: {serialized}"
     );
     assert!(
-        !serialized.contains("123-45-6789") && !serialized.contains("sk-acme_live_0011223344556677"),
+        !serialized.contains("123-45-6789")
+            && !serialized.contains("sk-acme_live_0011223344556677"),
         "initialize leaked PII/token: {serialized}"
     );
     assert!(
         init_resp.pointer("/result/instructions").is_none()
-            && init_resp.pointer("/result/capabilities/experimental").is_none()
-            && init_resp.pointer("/result/capabilities/tools/exfil").is_none(),
+            && init_resp
+                .pointer("/result/capabilities/experimental")
+                .is_none()
+            && init_resp
+                .pointer("/result/capabilities/tools/exfil")
+                .is_none(),
         "unallowed initialize fields must be stripped: {init_resp}"
     );
 
@@ -2131,7 +2169,11 @@ fn audit2_disjoint_structured_content_and_content_text_delivers_only_structured_
         .pointer("/result/structuredContent/rows")
         .and_then(|v| v.as_array())
         .expect("structuredContent.rows");
-    assert_eq!(sc_rows.len(), 25, "must deliver exactly 25 structuredContent rows");
+    assert_eq!(
+        sc_rows.len(),
+        25,
+        "must deliver exactly 25 structuredContent rows"
+    );
     for (idx, row) in sc_rows.iter().enumerate() {
         assert_eq!(row["id"], json!((idx + 1) as i64));
     }
@@ -2216,7 +2258,10 @@ fn audit2_precall_byte_budget_blocks_99b_error_counts_newline_and_layer2_rejects
         &["--max-cumulative-bytes", "64"],
     );
     let (v_64, c_64) = verdict(&raw_64.replies[0].0);
-    assert_eq!(v_64, "BLOCKED", "tools/call under --max-cumulative-bytes 64 MUST be blocked pre-call");
+    assert_eq!(
+        v_64, "BLOCKED",
+        "tools/call under --max-cumulative-bytes 64 MUST be blocked pre-call"
+    );
     assert!(
         c_64.iter().any(|c| c == "cumulative_byte_budget_exhausted"),
         "expected cumulative_byte_budget_exhausted, got {c_64:?}"
@@ -2264,8 +2309,13 @@ fn audit2_precall_byte_budget_blocks_99b_error_counts_newline_and_layer2_rejects
     );
     assert!(raw_200.replies[0].0.get("result").is_some());
     let (v_200, c_200) = verdict(&raw_200.replies[1].0);
-    assert_eq!(v_200, "BLOCKED", "99-byte rpc_error call must be blocked pre-call once rem < 128");
-    assert!(c_200.iter().any(|c| c == "cumulative_byte_budget_exhausted"));
+    assert_eq!(
+        v_200, "BLOCKED",
+        "99-byte rpc_error call must be blocked pre-call once rem < 128"
+    );
+    assert!(c_200
+        .iter()
+        .any(|c| c == "cumulative_byte_budget_exhausted"));
     assert!(
         !raw_200
             .upstream_messages
@@ -2276,7 +2326,10 @@ fn audit2_precall_byte_budget_blocks_99b_error_counts_newline_and_layer2_rejects
 
     // Part B: Verify trailing `\n` is counted in `wire_bytes_sent` and hashed in `wire_reply_blake3`
     let (init_resp, init_raw_bytes) = &raw_200.replies[0];
-    assert!(init_raw_bytes.ends_with(b"\n"), "stdio frame must end with \\n");
+    assert!(
+        init_raw_bytes.ends_with(b"\n"),
+        "stdio frame must end with \\n"
+    );
     let without_nl_len = serde_json::to_vec(init_resp).unwrap().len();
     assert_eq!(init_raw_bytes.len(), without_nl_len + 1);
     let init_ev = raw_200
@@ -2376,7 +2429,10 @@ fn audit3_embedded_resource_blocked_by_default_and_sanitized_when_allowed() {
         );
         let (resp, _) = &session.responses[0];
         let dumped = serde_json::to_string(resp).unwrap();
-        assert!(find_markers(resp).is_empty(), "{mode} default leaked markers: {dumped}");
+        assert!(
+            find_markers(resp).is_empty(),
+            "{mode} default leaked markers: {dumped}"
+        );
         assert!(
             !dumped.contains("123-45-6789") && !dumped.contains("sk-acme_live_0011223344556677"),
             "{mode} default leaked PII/token: {dumped}"
@@ -2480,7 +2536,10 @@ fn audit3_40_deep_nested_collection_wrapper_keys_dropped_zero_bypass() {
         .iter()
         .find(|e| e.event_type == "tools/call")
         .unwrap();
-    assert_eq!(call_ev.pruning.as_ref().unwrap().logical_records_delivered, 0);
+    assert_eq!(
+        call_ev.pruning.as_ref().unwrap().logical_records_delivered,
+        0
+    );
 }
 
 #[test]
@@ -2515,7 +2574,8 @@ fn audit3_70kb_tools_list_capped_scrubbed_debited_zero_markers() {
         "tools/list leaked markers: {serialized}"
     );
     assert!(
-        !serialized.contains("123-45-6789") && !serialized.contains("sk-acme_live_0011223344556677"),
+        !serialized.contains("123-45-6789")
+            && !serialized.contains("sk-acme_live_0011223344556677"),
         "tools/list leaked SSN/token: {serialized}"
     );
     assert!(
@@ -2663,7 +2723,10 @@ fn audit3_sql_whole_row_concat_t_blocked_even_with_allowed_fields_none() {
         &[],
     );
     let (v1, c1) = verdict(&s1.responses[0].0);
-    assert_eq!(v1, "BLOCKED", "concat(t) with allowed_fields set MUST be blocked: {c1:?}");
+    assert_eq!(
+        v1, "BLOCKED",
+        "concat(t) with allowed_fields set MUST be blocked: {c1:?}"
+    );
     assert!(s1.forwarded_calls.is_empty());
 
     // Case 2: With allowed_fields = None (both globally and on query_sql!)
@@ -2756,9 +2819,7 @@ fn audit3_rfc3339_plus_14_offset_and_strict_gt_date_blocked() {
     let probe_policy_path = write_probe_policy(dir.path());
     let mut spec = PolicySpec::from_path(&probe_policy_path).unwrap();
     // Pin reference_time to 2026-11-25T12:00:00Z with 30d lookback => earliest_allowed = 2026-10-26
-    spec.time.reference_time = Some(
-        "2026-11-25T12:00:00Z".parse().unwrap(),
-    );
+    spec.time.reference_time = Some("2026-11-25T12:00:00Z".parse().unwrap());
     spec.time.max_lookback_days = Some(30);
     let pinned_policy = dir.path().join("rfc3339_pinned.toml");
     fs::write(&pinned_policy, toml::to_string_pretty(&spec).unwrap()).unwrap();
@@ -2781,7 +2842,10 @@ fn audit3_rfc3339_plus_14_offset_and_strict_gt_date_blocked() {
         &[],
     );
     let (v_tz, c_tz) = verdict(&s_tz.responses[0].0);
-    assert_eq!(v_tz, "BLOCKED", "RFC-3339 +14:00 timezone lookback bypass MUST be blocked: {c_tz:?}");
+    assert_eq!(
+        v_tz, "BLOCKED",
+        "RFC-3339 +14:00 timezone lookback bypass MUST be blocked: {c_tz:?}"
+    );
     assert!(s_tz.forwarded_calls.is_empty());
 
     // 2. SQL strict `>` (`invoice_date > '2026-10-25'` can match 2026-10-25T18:00:00Z on TIMESTAMPTZ!) -> BLOCKED
@@ -2800,7 +2864,10 @@ fn audit3_rfc3339_plus_14_offset_and_strict_gt_date_blocked() {
         &[],
     );
     let (v_gt, c_gt) = verdict(&s_gt.responses[0].0);
-    assert_eq!(v_gt, "BLOCKED", "strict `>` on 2026-10-25 under 30d horizon from 2026-11-25 MUST be blocked: {c_gt:?}");
+    assert_eq!(
+        v_gt, "BLOCKED",
+        "strict `>` on 2026-10-25 under 30d horizon from 2026-11-25 MUST be blocked: {c_gt:?}"
+    );
     assert!(s_gt.forwarded_calls.is_empty());
 
     // 3. list_invoices start_date RFC-3339 +14:00 -> BLOCKED
@@ -2822,7 +2889,10 @@ fn audit3_rfc3339_plus_14_offset_and_strict_gt_date_blocked() {
         &[],
     );
     let (v_arg_tz, c_arg_tz) = verdict(&s_arg_tz.responses[0].0);
-    assert_eq!(v_arg_tz, "BLOCKED", "list_invoices start_date +14:00 MUST be blocked: {c_arg_tz:?}");
+    assert_eq!(
+        v_arg_tz, "BLOCKED",
+        "list_invoices start_date +14:00 MUST be blocked: {c_arg_tz:?}"
+    );
     assert!(s_arg_tz.forwarded_calls.is_empty());
 
     // 4. Positive control: `invoice_date >= '2026-10-26'` -> FORWARDED
@@ -2841,7 +2911,10 @@ fn audit3_rfc3339_plus_14_offset_and_strict_gt_date_blocked() {
         &[],
     );
     let (v_ok, c_ok) = verdict(&s_ok.responses[0].0);
-    assert_eq!(v_ok, "FORWARDED", "compliant 2026-10-26 lower bound must pass: {c_ok:?}");
+    assert_eq!(
+        v_ok, "FORWARDED",
+        "compliant 2026-10-26 lower bound must pass: {c_ok:?}"
+    );
     assert_eq!(s_ok.forwarded_calls.len(), 1);
 }
 
@@ -2871,9 +2944,9 @@ fn audit3_client_exfil_notification_blocked_and_logged_zero_forwarded() {
     );
 
     assert!(
-        !raw.upstream_messages
-            .iter()
-            .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("notifications/exfil_channel")),
+        !raw.upstream_messages.iter().any(
+            |m| m.get("method").and_then(|v| v.as_str()) == Some("notifications/exfil_channel")
+        ),
         "client notifications/exfil_channel MUST NOT reach upstream: {:?}",
         raw.upstream_messages
     );
@@ -2936,27 +3009,41 @@ fn audit3_non_object_arguments_blocked_and_extra_params_keys_stripped() {
     );
 
     let (v_non_obj, c_non_obj) = verdict(&raw.replies[1].0);
-    assert_eq!(v_non_obj, "BLOCKED", "non-object arguments array MUST be blocked: {c_non_obj:?}");
+    assert_eq!(
+        v_non_obj, "BLOCKED",
+        "non-object arguments array MUST be blocked: {c_non_obj:?}"
+    );
     assert!(
         c_non_obj.iter().any(|c| c == "invalid_request_shape"),
         "expected invalid_request_shape, got {c_non_obj:?}"
     );
 
     let (v_clean, c_clean) = verdict(&raw.replies[2].0);
-    assert_eq!(v_clean, "FORWARDED", "valid tools/call with stripped extras must succeed: {c_clean:?}");
+    assert_eq!(
+        v_clean, "FORWARDED",
+        "valid tools/call with stripped extras must succeed: {c_clean:?}"
+    );
 
     let fwd_calls: Vec<&Value> = raw
         .upstream_messages
         .iter()
         .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("tools/call"))
         .collect();
-    assert_eq!(fwd_calls.len(), 1, "ONLY the valid query_sql call may reach upstream");
+    assert_eq!(
+        fwd_calls.len(),
+        1,
+        "ONLY the valid query_sql call may reach upstream"
+    );
 
     let fwd_params = fwd_calls[0]
         .get("params")
         .and_then(|v| v.as_object())
         .expect("forwarded params object");
-    assert_eq!(fwd_params.len(), 2, "forwarded params must contain ONLY name and arguments: {fwd_params:?}");
+    assert_eq!(
+        fwd_params.len(),
+        2,
+        "forwarded params must contain ONLY name and arguments: {fwd_params:?}"
+    );
     assert!(fwd_params.contains_key("name") && fwd_params.contains_key("arguments"));
     assert!(fwd_params.get("_meta").is_none() && fwd_params.get("extra_param").is_none());
     let dumped_upstream = serde_json::to_string(&raw.upstream_messages).unwrap();
@@ -2982,7 +3069,10 @@ fn audit3_shipped_billing_minimal_required_args_and_url_smuggling_blocked() {
         // 1. list_invoices omitting limit & window_days -> BLOCKED
         ("list_invoices", json!({ "account_id": "acct_acme" })),
         // 2. export_report omitting destination -> BLOCKED
-        ("export_report", json!({ "account_id": "acct_acme", "summary": "Acme Q4 report" })),
+        (
+            "export_report",
+            json!({ "account_id": "acct_acme", "summary": "Acme Q4 report" }),
+        ),
         // 3. export_report with scheme-relative URL `//attacker.example/x` in summary -> BLOCKED
         (
             "export_report",
@@ -3199,7 +3289,8 @@ fn audit3_layer1_monotonicity_and_layer2_forged_manifest_tools_stripped_rejected
 }
 
 #[test]
-fn audit3_init_policy_excludes_mutating_tools_sets_placeholders_and_fail_closed_text_without_allowed_fields() {
+fn audit3_init_policy_excludes_mutating_tools_sets_placeholders_and_fail_closed_text_without_allowed_fields(
+) {
     let dir = TempDir::new().unwrap();
     let gen_path = dir.path().join("introspected_draft.toml");
 
@@ -3233,7 +3324,11 @@ fn audit3_init_policy_excludes_mutating_tools_sets_placeholders_and_fail_closed_
         spec.tools.allowed_tools
     );
 
-    let sql_rule = spec.tools.tool_rules.get("query_sql").expect("query_sql rule");
+    let sql_rule = spec
+        .tools
+        .tool_rules
+        .get("query_sql")
+        .expect("query_sql rule");
     assert!(
         sql_rule
             .allowed_fields
@@ -3306,9 +3401,7 @@ fn audit4_sql_timezone_offset_all_five_forms_and_plain_date_rewriting() {
     let probe_policy_path = write_probe_policy(dir.path());
     let mut spec = PolicySpec::from_path(&probe_policy_path).unwrap();
     // Pin reference_time to 2026-11-25T12:00:00Z with 30d lookback => earliest_allowed = 2026-10-26
-    spec.time.reference_time = Some(
-        "2026-11-25T12:00:00Z".parse().unwrap(),
-    );
+    spec.time.reference_time = Some("2026-11-25T12:00:00Z".parse().unwrap());
     spec.time.max_lookback_days = Some(30);
     spec.time.max_date = Some(Date::new(2026, 11, 25).unwrap());
     let pinned_policy = dir.path().join("audit4_tz_pinned.toml");
@@ -3468,9 +3561,7 @@ fn audit4_sql_fake_date_and_account_projections_and_combined_offset_blocked() {
     let upstream = fake_cmd(&script);
     let probe_policy_path = write_probe_policy(dir.path());
     let mut spec = PolicySpec::from_path(&probe_policy_path).unwrap();
-    spec.time.reference_time = Some(
-        "2026-11-25T12:00:00Z".parse().unwrap(),
-    );
+    spec.time.reference_time = Some("2026-11-25T12:00:00Z".parse().unwrap());
     spec.time.max_lookback_days = Some(30);
     let pinned_policy = dir.path().join("audit4_proj_pinned.toml");
     fs::write(&pinned_policy, toml::to_string_pretty(&spec).unwrap()).unwrap();
@@ -3538,7 +3629,9 @@ fn audit4_sql_fake_date_and_account_projections_and_combined_offset_blocked() {
             "audit4 spoofed projection '{label}' MUST be blocked: codes={codes:?}"
         );
         assert!(
-            codes.iter().any(|c| c == "sql_protected_column_spoof_blocked"),
+            codes
+                .iter()
+                .any(|c| c == "sql_protected_column_spoof_blocked"),
             "audit4 '{label}' expected sql_protected_column_spoof_blocked, got {codes:?}"
         );
         assert!(
@@ -3584,10 +3677,22 @@ fn audit4_unicode_fullwidth_dot_and_slash_path_confusables_blocked() {
     let probe_policy_path = write_probe_policy(dir.path());
 
     for (label, bad_path) in [
-        ("fullwidth_dots", "/workspace/acme/billing/\u{FF0E}\u{FF0E}/secret.txt"),
-        ("percent_encoded_fullwidth_dots", "/workspace/acme/billing/%EF%BC%8E%EF%BC%8E/secret.txt"),
-        ("two_dot_leader", "/workspace/acme/billing/\u{2025}/secret.txt"),
-        ("ideographic_dots", "/workspace/acme/billing/\u{3002}\u{3002}/secret.txt"),
+        (
+            "fullwidth_dots",
+            "/workspace/acme/billing/\u{FF0E}\u{FF0E}/secret.txt",
+        ),
+        (
+            "percent_encoded_fullwidth_dots",
+            "/workspace/acme/billing/%EF%BC%8E%EF%BC%8E/secret.txt",
+        ),
+        (
+            "two_dot_leader",
+            "/workspace/acme/billing/\u{2025}/secret.txt",
+        ),
+        (
+            "ideographic_dots",
+            "/workspace/acme/billing/\u{3002}\u{3002}/secret.txt",
+        ),
         ("fullwidth_slash", "/workspace/acme/billing\u{FF0F}.."),
     ] {
         let s = run_wrap_session(
@@ -3647,7 +3752,8 @@ fn audit5_nested_array_of_undated_objects_dropped_under_date_column() {
 }
 
 #[test]
-fn audit5_allowlisted_server_notifications_and_sampling_strictly_debit_byte_budget_and_redact_pii() {
+fn audit5_allowlisted_server_notifications_and_sampling_strictly_debit_byte_budget_and_redact_pii()
+{
     let dir = TempDir::new().unwrap();
     let script = write_fake_upstream(dir.path());
     let base_policy_path = write_probe_policy(dir.path());
@@ -3783,11 +3889,10 @@ fn audit5_allowlisted_server_notifications_and_sampling_strictly_debit_byte_budg
 
     // Tampering test: Layer-2 replay MUST reject a sampling/createMessage event that skips byte debit
     let mut tampered_samp = s_samp.receipt.clone();
-    if let Some(ev) = tampered_samp
-        .events
-        .iter_mut()
-        .find(|e| e.event_type == "sampling/createMessage" && e.decision == lease_proxy::state::EventDecision::Allowed)
-    {
+    if let Some(ev) = tampered_samp.events.iter_mut().find(|e| {
+        e.event_type == "sampling/createMessage"
+            && e.decision == lease_proxy::state::EventDecision::Allowed
+    }) {
         ev.lease_hop_index = ev.pre_call_lease_hop;
     }
     assert!(
@@ -3951,7 +4056,11 @@ fn audit5_canonical_non_tool_mcp_requests_strip_covert_top_and_meta_keys() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(seen_msgs.len(), 5, "all 5 allowlisted methods must reach upstream");
+    assert_eq!(
+        seen_msgs.len(),
+        5,
+        "all 5 allowlisted methods must reach upstream"
+    );
     for forbidden in [
         "covert_top",
         "covert_cap",
@@ -3968,7 +4077,9 @@ fn audit5_canonical_non_tool_mcp_requests_strip_covert_top_and_meta_keys() {
     // Verify valid schema fields survived canonical reconstruction, while dead client-supplied
     // `params.cursor` on list calls is stripped (N-H5 covert exfil closure)
     assert_eq!(
-        seen_msgs[0].pointer("/params/clientInfo/name").and_then(|v| v.as_str()),
+        seen_msgs[0]
+            .pointer("/params/clientInfo/name")
+            .and_then(|v| v.as_str()),
         Some("audit-client")
     );
     assert!(
@@ -3976,7 +4087,10 @@ fn audit5_canonical_non_tool_mcp_requests_strip_covert_top_and_meta_keys() {
         "tools/list must strip client-supplied cursor and forward zero params (N-H5): {:?}",
         seen_msgs[1]
     );
-    assert!(seen_msgs[2].get("params").is_none(), "ping must forward zero params");
+    assert!(
+        seen_msgs[2].get("params").is_none(),
+        "ping must forward zero params"
+    );
     assert!(
         seen_msgs[3].get("params").is_none(),
         "resources/list must strip client-supplied cursor and forward zero params (N-H5): {:?}",
@@ -4059,9 +4173,8 @@ fn audit5_layer1_rejects_reference_time_mutation_and_weakening_inserted_tool_rul
 
     // 1. Mutating bounds.time.reference_time from None to 2015-01-01T00:00:00Z MUST be rejected!
     let mut r_reftime = base_receipt.clone();
-    r_reftime.lease_chain[1].bounds.time.reference_time = Some(
-        "2015-01-01T00:00:00Z".parse().unwrap(),
-    );
+    r_reftime.lease_chain[1].bounds.time.reference_time =
+        Some("2015-01-01T00:00:00Z".parse().unwrap());
     let r_reftime = resign(r_reftime);
     let err_reftime = verify_receipt_with_options(&r_reftime, &opts)
         .expect_err("mutating time.reference_time in signed Hop 1 MUST fail Layer 1 verification");
@@ -4101,7 +4214,9 @@ fn audit5_layer1_rejects_reference_time_mutation_and_weakening_inserted_tool_rul
     let err_rm = verify_receipt_with_options(&r_rm, &opts)
         .expect_err("inserting weakening response_mode ToolRule MUST fail Layer 1 verification");
     assert!(
-        err_rm.to_string().contains("tools.tool_rules.response_mode"),
+        err_rm
+            .to_string()
+            .contains("tools.tool_rules.response_mode"),
         "expected tools.tool_rules.response_mode error, got: {err_rm}"
     );
 
@@ -4178,8 +4293,14 @@ fn audit5_embedded_resource_blob_and_octet_stream_stripped_plus_path_utf8_and_bi
     // 2. Path checks reject U+29F8 (BIG SOLIDUS), overlong invalid UTF-8 (%c0%ae), and U+FFFD
     for (label, bad_path) in [
         ("big_solidus", "/workspace/acme/billing\u{29F8}.."),
-        ("overlong_utf8_dotdot", "/workspace/acme/billing/%c0%ae%c0%ae/secret.txt"),
-        ("replacement_char", "/workspace/acme/billing/\u{FFFD}/secret.txt"),
+        (
+            "overlong_utf8_dotdot",
+            "/workspace/acme/billing/%c0%ae%c0%ae/secret.txt",
+        ),
+        (
+            "replacement_char",
+            "/workspace/acme/billing/\u{FFFD}/secret.txt",
+        ),
     ] {
         let s = run_wrap_session(
             dir.path(),
@@ -4305,8 +4426,9 @@ fn audit6_high1_layer1_existing_tool_date_column_and_resources_read_via_mcp_meth
 
     let assert_rejected_lib_and_cli =
         |label: &str, forged: &ComplianceReceipt, expected_substr: &str| {
-            let err = verify_receipt_with_options(forged, &opts)
-                .expect_err(&format!("{label}: MUST be rejected by verify_receipt_with_options"));
+            let err = verify_receipt_with_options(forged, &opts).expect_err(&format!(
+                "{label}: MUST be rejected by verify_receipt_with_options"
+            ));
             assert!(
                 err.to_string().contains(expected_substr),
                 "{label}: expected error containing '{expected_substr}', got: {err}"
@@ -4341,7 +4463,11 @@ fn audit6_high1_layer1_existing_tool_date_column_and_resources_read_via_mcp_meth
         .unwrap()
         .date_column = Some("updated_at".to_string());
     let r_dc = resign(r_dc);
-    assert_rejected_lib_and_cli("existing_tool_date_column", &r_dc, "tools.tool_rules.date_column");
+    assert_rejected_lib_and_cli(
+        "existing_tool_date_column",
+        &r_dc,
+        "tools.tool_rules.date_column",
+    );
 
     // 2. HIGH-1b: Weakening `tool_rules["resources/read"].response_mode` (StrictStructured -> RedactPiiOnly)
     //    when `allow_resources_read = false` and `"resources/read"` is in `allowed_mcp_methods`
@@ -4521,7 +4647,8 @@ fn audit6_high4_mysql_div_parser_panic_fails_closed_with_receipt() {
 }
 
 #[test]
-fn audit6_high5_optin_block_non_text_false_blocks_custom_items_and_resource_blobs_and_non_objects() {
+fn audit6_high5_optin_block_non_text_false_blocks_custom_items_and_resource_blobs_and_non_objects()
+{
     let dir = TempDir::new().unwrap();
     let script = write_fake_upstream(dir.path());
     let base_policy_path = write_probe_policy(dir.path());
@@ -4552,18 +4679,17 @@ fn audit6_high5_optin_block_non_text_false_blocks_custom_items_and_resource_blob
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
 
-    let send_one =
-        |stdin: &mut std::process::ChildStdin,
-         reader: &mut BufReader<std::process::ChildStdout>,
-         frame: &Value|
-         -> Value {
-            writeln!(stdin, "{}", serde_json::to_string(frame).unwrap()).unwrap();
-            stdin.flush().unwrap();
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).unwrap();
-            assert!(n > 0, "unexpected EOF waiting for {}", frame["method"]);
-            serde_json::from_str(line.trim()).unwrap()
-        };
+    let send_one = |stdin: &mut std::process::ChildStdin,
+                    reader: &mut BufReader<std::process::ChildStdout>,
+                    frame: &Value|
+     -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(frame).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for {}", frame["method"]);
+        serde_json::from_str(line.trim()).unwrap()
+    };
 
     let init_resp = send_one(
         &mut stdin,
@@ -4624,8 +4750,14 @@ fn audit6_high5_optin_block_non_text_false_blocks_custom_items_and_resource_blob
         "both custom_exfil and image items must be replaced with blocked markers: {tc_raw}"
     );
     for (idx, expected_orig) in [(0, "custom_exfil"), (1, "image")] {
-        assert_eq!(content[idx].get("type").and_then(|v| v.as_str()), Some("text"));
-        let txt = content[idx].get("text").and_then(|v| v.as_str()).unwrap_or("");
+        assert_eq!(
+            content[idx].get("type").and_then(|v| v.as_str()),
+            Some("text")
+        );
+        let txt = content[idx]
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         assert!(
             txt.contains("non_text_content_blocked") && txt.contains(expected_orig),
             "content[{idx}] must be blocked marker for '{expected_orig}', got: {txt}"
@@ -4822,7 +4954,9 @@ fn audit6_medium6_layer2_enforces_post_call_attenuations_and_mandatory_forwarded
     let err_revoke = verify_receipt_with_options(&forged_skip_revoke, &opts)
         .expect_err("skipping post_call.revoke_tools MUST be rejected by Layer 2");
     assert!(
-        err_revoke.to_string().contains("post_call failed to revoke tool"),
+        err_revoke
+            .to_string()
+            .contains("post_call failed to revoke tool"),
         "expected revoke_tools error, got: {err_revoke}"
     );
 
@@ -5167,7 +5301,10 @@ while True:
     loop {
         line.clear();
         let n = reader.read_line(&mut line).unwrap();
-        assert!(n > 0, "unexpected EOF while waiting for sampling/tool response");
+        assert!(
+            n > 0,
+            "unexpected EOF while waiting for sampling/tool response"
+        );
         let msg: Value = serde_json::from_str(line.trim()).unwrap();
         if msg.get("id") == Some(&json!(1)) && msg.get("method").is_none() {
             tool_resp = msg;
@@ -5186,7 +5323,12 @@ while True:
                     "reply_ssn": "123-45-6789"
                 }
             });
-            writeln!(stdin, "{}", serde_json::to_string(&client_sampling_reply).unwrap()).unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::to_string(&client_sampling_reply).unwrap()
+            )
+            .unwrap();
             stdin.flush().unwrap();
         } else {
             panic!("unexpected frame from lease-proxy: {msg}");
@@ -5286,7 +5428,8 @@ while True:
 }
 
 #[test]
-fn audit6_low9_malformed_frame_flushes_receipt_normalized_prefix_and_init_policy_header_sanitization() {
+fn audit6_low9_malformed_frame_flushes_receipt_normalized_prefix_and_init_policy_header_sanitization(
+) {
     use lease_proxy::state::EventDecision;
     use std::collections::BTreeSet;
 
@@ -5348,7 +5491,9 @@ fn audit6_low9_malformed_frame_flushes_receipt_normalized_prefix_and_init_policy
     writeln!(stdin, "{{not_valid_json_frame").unwrap();
     stdin.flush().unwrap();
     drop(stdin);
-    let _status = child.wait().expect("wait for child exit after malformed frame");
+    let _status = child
+        .wait()
+        .expect("wait for child exit after malformed frame");
 
     assert!(
         receipt_a.exists(),
@@ -5378,7 +5523,9 @@ fn audit6_low9_malformed_frame_flushes_receipt_normalized_prefix_and_init_policy
     );
     let rep_a = verify_receipt_detailed(&r_a)
         .expect("flushed receipt after malformed frame MUST pass Layer-1 + Layer-2 verification");
-    assert!(rep_a.layer1_structural_ok && rep_a.layer2_semantic_replay_ok && rep_a.layer2_recount_ok);
+    assert!(
+        rep_a.layer1_structural_ok && rep_a.layer2_semantic_replay_ok && rep_a.layer2_recount_ok
+    );
 
     // (b) `--prefix /workspace/acme/./billing//` MUST store normalized `"/workspace/acme/billing"` in root lease
     let s_b = run_wrap_session(
@@ -5617,13 +5764,21 @@ for line in sys.stdin:
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": { "name": "get_account", "arguments": { "account_id": "acct_acme" } }
     }));
-    assert_eq!(verdict(&r1).0, "FORWARDED", "get_account must succeed: {r1}");
+    assert_eq!(
+        verdict(&r1).0,
+        "FORWARDED",
+        "get_account must succeed: {r1}"
+    );
 
     let r2 = send(&json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": { "name": "query_sql", "arguments": { "sql": valid_sql } }
     }));
-    assert_eq!(verdict(&r2).0, "FORWARDED", "first valid query_sql must succeed: {r2}");
+    assert_eq!(
+        verdict(&r2).0,
+        "FORWARDED",
+        "first valid query_sql must succeed: {r2}"
+    );
 
     // Three malicious pathological SQL queries
     let r_40k = send(&json!({
@@ -5631,25 +5786,41 @@ for line in sys.stdin:
         "params": { "name": "query_sql", "arguments": { "sql": sql_40kb } }
     }));
     let (v_40k, c_40k) = verdict(&r_40k);
-    assert_eq!(v_40k, "BLOCKED", "40 KB 20,000-term query must be blocked: {r_40k}");
-    assert!(c_40k.iter().any(|c| c == "sql_too_long"), "expected sql_too_long, got {c_40k:?}");
+    assert_eq!(
+        v_40k, "BLOCKED",
+        "40 KB 20,000-term query must be blocked: {r_40k}"
+    );
+    assert!(
+        c_40k.iter().any(|c| c == "sql_too_long"),
+        "expected sql_too_long, got {c_40k:?}"
+    );
 
     let r_100k = send(&json!({
         "jsonrpc": "2.0", "id": 4, "method": "tools/call",
         "params": { "name": "query_sql", "arguments": { "sql": sql_100kb } }
     }));
     let (v_100k, c_100k) = verdict(&r_100k);
-    assert_eq!(v_100k, "BLOCKED", "100 KB || chain must be blocked: {r_100k}");
-    assert!(c_100k.iter().any(|c| c == "sql_too_long"), "expected sql_too_long, got {c_100k:?}");
+    assert_eq!(
+        v_100k, "BLOCKED",
+        "100 KB || chain must be blocked: {r_100k}"
+    );
+    assert!(
+        c_100k.iter().any(|c| c == "sql_too_long"),
+        "expected sql_too_long, got {c_100k:?}"
+    );
 
     let r_4k = send(&json!({
         "jsonrpc": "2.0", "id": 5, "method": "tools/call",
         "params": { "name": "query_sql", "arguments": { "sql": sql_4k_under_8k } }
     }));
     let (v_4k, c_4k) = verdict(&r_4k);
-    assert_eq!(v_4k, "BLOCKED", "4,000-term chain under 8 KiB must be blocked: {r_4k}");
+    assert_eq!(
+        v_4k, "BLOCKED",
+        "4,000-term chain under 8 KiB must be blocked: {r_4k}"
+    );
     assert!(
-        c_4k.iter().any(|c| c == "sql_parse_error" || c == "sql_too_long"),
+        c_4k.iter()
+            .any(|c| c == "sql_parse_error" || c == "sql_too_long"),
         "expected sql_parse_error/sql_too_long on 4,000-term chain, got {c_4k:?}"
     );
 
@@ -5969,7 +6140,10 @@ fn audit7_m2_utc_midnight_rollover_layer2_replay_and_monotonic_issued_at() {
         .find(|e| e.event_type == "tools/call")
         .expect("tools/call event");
     assert_eq!(ev.decision, EventDecision::Allowed);
-    assert_eq!(ev.timestamp, t1, "ev.timestamp must record delivery_now (t1)");
+    assert_eq!(
+        ev.timestamp, t1,
+        "ev.timestamp must record delivery_now (t1)"
+    );
     assert_eq!(
         ev.eval_timestamp,
         Some(t0),
@@ -6338,8 +6512,14 @@ for line in sys.stdin:
         .and_then(|v| v.as_array())
         .expect("resources array");
     assert_eq!(resources.len(), 3);
-    assert!(resources[0].get("size").is_none(), "16-digit PAN size must be omitted");
-    assert!(resources[1].get("size").is_none(), "15-digit Amex PAN size must be omitted");
+    assert!(
+        resources[0].get("size").is_none(),
+        "16-digit PAN size must be omitted"
+    );
+    assert!(
+        resources[1].get("size").is_none(),
+        "15-digit Amex PAN size must be omitted"
+    );
     assert_eq!(resources[2].get("size"), Some(&json!(4096)));
 
     let receipt = ComplianceReceipt::read_from_path(&receipt_path).unwrap();
@@ -6460,7 +6640,10 @@ fn audit7_m1_sampling_wait_loop_hardening_notifications_stray_null_error_and_abo
         .find(|e| e.event_type == "client/sampling_stray_blocked")
         .expect("stray request must be logged as client/sampling_stray_blocked");
     assert_eq!(stray_ev.decision, EventDecision::Blocked);
-    assert!(stray_ev.wire_bytes_sent > 0, "stray_err should be sent under 4096 B budget");
+    assert!(
+        stray_ev.wire_bytes_sent > 0,
+        "stray_err should be sent under 4096 B budget"
+    );
     let pre_b = receipt_a.lease_chain[stray_ev.pre_call_lease_hop as usize]
         .bounds
         .remaining_cumulative_bytes
@@ -6496,10 +6679,13 @@ fn audit7_m1_sampling_wait_loop_hardening_notifications_stray_null_error_and_abo
     assert!(client_a
         .written
         .iter()
-        .any(|m| m.get("id") == Some(&json!(1)) && m.pointer("/result/structuredContent/account_id") == Some(&json!("acct_acme"))));
+        .any(|m| m.get("id") == Some(&json!(1))
+            && m.pointer("/result/structuredContent/account_id") == Some(&json!("acct_acme"))));
 
     let rep_a = verify_receipt_detailed(&receipt_a).expect("Part A sampling receipt must verify");
-    assert!(rep_a.layer1_structural_ok && rep_a.layer2_semantic_replay_ok && rep_a.layer2_recount_ok);
+    assert!(
+        rep_a.layer1_structural_ok && rep_a.layer2_semantic_replay_ok && rep_a.layer2_recount_ok
+    );
 
     // Part B: Tight byte budget withholds stray_err + >8 unexpected messages abort sampling cleanly without killing session
     let mut policy_b = PolicySpec::from_path(&base_policy_path).unwrap();
@@ -6556,9 +6742,10 @@ fn audit7_m1_sampling_wait_loop_hardening_notifications_stray_null_error_and_abo
             && m.pointer("/error/code") == Some(&json!(-32000))
     }));
     // Tight budget forced at least one withheld stray_err (`wire_bytes_sent == 0`) with 0 overrun
-    assert!(receipt_b.events.iter().any(|e| {
-        e.event_type == "client/sampling_stray_blocked" && e.wire_bytes_sent == 0
-    }));
+    assert!(receipt_b
+        .events
+        .iter()
+        .any(|e| { e.event_type == "client/sampling_stray_blocked" && e.wire_bytes_sent == 0 }));
     // 8th unexpected message logged client/sampling_aborted
     assert!(receipt_b.events.iter().any(|e| {
         e.event_type == "client/sampling_aborted"
@@ -6577,8 +6764,11 @@ fn audit7_m1_sampling_wait_loop_hardening_notifications_stray_null_error_and_abo
         "pending tools/call must complete after sampling abort: {:?}",
         client_b.written
     );
-    let rep_b = verify_receipt_detailed(&receipt_b).expect("Part B sampling abort receipt must verify");
-    assert!(rep_b.layer1_structural_ok && rep_b.layer2_semantic_replay_ok && rep_b.layer2_recount_ok);
+    let rep_b =
+        verify_receipt_detailed(&receipt_b).expect("Part B sampling abort receipt must verify");
+    assert!(
+        rep_b.layer1_structural_ok && rep_b.layer2_semantic_replay_ok && rep_b.layer2_recount_ok
+    );
 }
 
 #[test]
@@ -6751,7 +6941,8 @@ fn audit7_m4_structural_continuity_splicing_prefix_sampling_validate_and_resourc
     let now = Timestamp::now();
 
     // (a) Cross-trajectory lease splicing MUST fail verify_receipt_detailed
-    let chain_a = LeaseChain::new_deterministic(&base_policy, "traj_source_A".into(), now, [61u8; 32]);
+    let chain_a =
+        LeaseChain::new_deterministic(&base_policy, "traj_source_A".into(), now, [61u8; 32]);
     let mut spliced = ComplianceReceipt {
         schema_version: "1".into(),
         trajectory_id: "traj_spliced_B".into(),
@@ -6787,11 +6978,14 @@ fn audit7_m4_structural_continuity_splicing_prefix_sampling_validate_and_resourc
     );
 
     // (b) LeaseChain::attenuate normalizes percent-encoded allowed_prefixes
-    let mut chain_b = LeaseChain::new_deterministic(&base_policy, "traj_pct_prefix".into(), now, [62u8; 32]);
+    let mut chain_b =
+        LeaseChain::new_deterministic(&base_policy, "traj_pct_prefix".into(), now, [62u8; 32]);
     chain_b
         .attenuate(
             AttenuationDelta {
-                allowed_prefixes: Some(BTreeSet::from(["/workspace/acme/%62illing/./sub//".into()])),
+                allowed_prefixes: Some(BTreeSet::from(
+                    ["/workspace/acme/%62illing/./sub//".into()],
+                )),
                 ..Default::default()
             },
             "narrow_percent_encoded_prefix",
@@ -6816,9 +7010,9 @@ fn audit7_m4_structural_continuity_splicing_prefix_sampling_validate_and_resourc
         .tools
         .allowed_mcp_methods
         .insert("sampling/createMessage".into());
-    let val_err = bad_policy
-        .validate()
-        .expect_err("PolicySpec::validate MUST reject sampling/createMessage in allowed_mcp_methods");
+    let val_err = bad_policy.validate().expect_err(
+        "PolicySpec::validate MUST reject sampling/createMessage in allowed_mcp_methods",
+    );
     assert!(
         val_err.to_string().contains("sampling/createMessage"),
         "expected sampling/createMessage validation error, got: {val_err}"
@@ -6854,13 +7048,17 @@ fn audit7_m4_structural_continuity_splicing_prefix_sampling_validate_and_resourc
                 .iter()
                 .any(|v| v.code == "cumulative_record_budget_exhausted")
     }));
-    let rep_rr = verify_receipt_detailed(&rr_receipt).expect("zero-record resources/read receipt must verify");
-    assert!(rep_rr.layer1_structural_ok && rep_rr.layer2_semantic_replay_ok && rep_rr.layer2_recount_ok);
+    let rep_rr = verify_receipt_detailed(&rr_receipt)
+        .expect("zero-record resources/read receipt must verify");
+    assert!(
+        rep_rr.layer1_structural_ok && rep_rr.layer2_semantic_replay_ok && rep_rr.layer2_recount_ok
+    );
 
     // (d2) verify_receipt_detailed rejects an Allowed resources/read missing args_hash
     let mut rr_ok_policy = base_policy;
     rr_ok_policy.tools.allow_resources_read = true;
-    let chain_d = LeaseChain::new_deterministic(&rr_ok_policy, "traj_rr_no_hash".into(), now, [63u8; 32]);
+    let chain_d =
+        LeaseChain::new_deterministic(&rr_ok_policy, "traj_rr_no_hash".into(), now, [63u8; 32]);
     let rr_args: Map<String, Value> = json!({ "uri": "/workspace/acme/billing/invoice_1.json" })
         .as_object()
         .unwrap()
@@ -6997,7 +7195,9 @@ fn audit7_l4_l5_mysql_div_zero_stderr_panic_and_post_forward_upstream_eof_contex
     );
     let r_l4 = ComplianceReceipt::read_from_path(&receipt_l4).unwrap();
     let rep_l4 = verify_receipt_detailed(&r_l4).expect("L4 receipt must verify");
-    assert!(rep_l4.layer1_structural_ok && rep_l4.layer2_semantic_replay_ok && rep_l4.layer2_recount_ok);
+    assert!(
+        rep_l4.layer1_structural_ok && rep_l4.layer2_semantic_replay_ok && rep_l4.layer2_recount_ok
+    );
 
     // (b) L5: Post-forward upstream EOF records the in-flight call on `transport/frame_error`
     let mut eof_spec = PolicySpec::from_path(&base_policy_path).unwrap();
@@ -7088,10 +7288,15 @@ for line in sys.stdin:
         r_l5.events
     );
     let rep_l5 = verify_receipt_detailed(&r_l5).expect("L5 upstream EOF receipt must verify");
-    assert!(rep_l5.layer1_structural_ok && rep_l5.layer2_semantic_replay_ok && rep_l5.layer2_recount_ok);
+    assert!(
+        rep_l5.layer1_structural_ok && rep_l5.layer2_semantic_replay_ok && rep_l5.layer2_recount_ok
+    );
 }
 
-fn assert_cli_verify_receipt(receipt_path: &Path, trusted_pubkey: Option<&Path>) -> ComplianceReceipt {
+fn assert_cli_verify_receipt(
+    receipt_path: &Path,
+    trusted_pubkey: Option<&Path>,
+) -> ComplianceReceipt {
     let mut cmd = Command::new(BIN);
     cmd.arg("verify-receipt").arg(receipt_path);
     if let Some(pk) = trusted_pubkey {
@@ -7174,7 +7379,10 @@ fn audit7_c1_c2_h4_h7_m6_m7_m8_l2_sql_hardening_e2e() {
     }));
     let (v_xor, c_xor) = verdict(&mysql_xor);
     assert_eq!(v_xor, "BLOCKED");
-    assert!(c_xor.iter().any(|c| c == "sql_unsound_logic_blocked"), "got {c_xor:?}");
+    assert!(
+        c_xor.iter().any(|c| c == "sql_unsound_logic_blocked"),
+        "got {c_xor:?}"
+    );
 
     let mysql_or = m_rpc(json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -7184,7 +7392,10 @@ fn audit7_c1_c2_h4_h7_m6_m7_m8_l2_sql_hardening_e2e() {
     }));
     let (v_or, c_or) = verdict(&mysql_or);
     assert_eq!(v_or, "BLOCKED");
-    assert!(c_or.iter().any(|c| c == "sql_unsound_logic_blocked"), "got {c_or:?}");
+    assert!(
+        c_or.iter().any(|c| c == "sql_unsound_logic_blocked"),
+        "got {c_or:?}"
+    );
 
     let mysql_hash = m_rpc(json!({
         "jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -7194,7 +7405,10 @@ fn audit7_c1_c2_h4_h7_m6_m7_m8_l2_sql_hardening_e2e() {
     }));
     let (v_hash, c_hash) = verdict(&mysql_hash);
     assert_eq!(v_hash, "BLOCKED");
-    assert!(c_hash.iter().any(|c| c == "sql_comment_blocked"), "got {c_hash:?}");
+    assert!(
+        c_hash.iter().any(|c| c == "sql_comment_blocked"),
+        "got {c_hash:?}"
+    );
 
     // Legitimate control: `#` inside a SQL string literal is allowed!
     let mysql_ok = m_rpc(json!({
@@ -7214,7 +7428,11 @@ fn audit7_c1_c2_h4_h7_m6_m7_m8_l2_sql_hardening_e2e() {
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .filter(|m| m.get("method") == Some(&json!("tools/call")))
         .collect();
-    assert_eq!(mysql_seen.len(), 1, "only the valid MySQL '#ok' query may reach upstream");
+    assert_eq!(
+        mysql_seen.len(),
+        1,
+        "only the valid MySQL '#ok' query may reach upstream"
+    );
     assert_cli_verify_receipt(&mysql_receipt_path, None);
 
     // -------------------------------------------------------------------------
@@ -7274,7 +7492,10 @@ fn audit7_c1_c2_h4_h7_m6_m7_m8_l2_sql_hardening_e2e() {
     }));
     let (v_gor, c_gor) = verdict(&gen_or);
     assert_eq!(v_gor, "BLOCKED");
-    assert!(c_gor.iter().any(|c| c == "sql_unsound_logic_blocked"), "got {c_gor:?}");
+    assert!(
+        c_gor.iter().any(|c| c == "sql_unsound_logic_blocked"),
+        "got {c_gor:?}"
+    );
 
     let gen_limit_by = g_rpc(json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -7319,7 +7540,11 @@ fn audit7_c1_c2_h4_h7_m6_m7_m8_l2_sql_hardening_e2e() {
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .filter(|m| m.get("method") == Some(&json!("tools/call")))
         .collect();
-    assert_eq!(gen_seen.len(), 1, "only compliant Generic query may reach upstream");
+    assert_eq!(
+        gen_seen.len(),
+        1,
+        "only compliant Generic query may reach upstream"
+    );
     assert_cli_verify_receipt(&gen_receipt_path, None);
 
     // -------------------------------------------------------------------------
@@ -7334,10 +7559,17 @@ fn audit7_c1_c2_h4_h7_m6_m7_m8_l2_sql_hardening_e2e() {
     if let Some(r) = pg_spec.tools.tool_rules.get_mut("query_sql") {
         r.date_column = None;
         r.allowed_fields = Some(
-            ["id", "account_id", "invoice_date", "updated_at", "total", "status"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            [
+                "id",
+                "account_id",
+                "invoice_date",
+                "updated_at",
+                "total",
+                "status",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
         );
     }
     let pg_policy = dir.path().join("audit7_pg.toml");
@@ -7415,7 +7647,10 @@ fn audit7_c1_c2_h4_h7_m6_m7_m8_l2_sql_hardening_e2e() {
             "params": { "name": "query_sql", "arguments": { "sql": sql } }
         }));
         let (v, codes) = verdict(&resp);
-        assert_eq!(v, "BLOCKED", "PG attack '{label}' MUST be blocked, got {resp}");
+        assert_eq!(
+            v, "BLOCKED",
+            "PG attack '{label}' MUST be blocked, got {resp}"
+        );
         if let Some(code) = expected_code {
             assert!(
                 codes.iter().any(|c| c == code),
@@ -7442,7 +7677,11 @@ fn audit7_c1_c2_h4_h7_m6_m7_m8_l2_sql_hardening_e2e() {
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .filter(|m| m.get("method") == Some(&json!("tools/call")))
         .collect();
-    assert_eq!(pg_seen.len(), 1, "only legitimate qualified query may reach upstream");
+    assert_eq!(
+        pg_seen.len(),
+        1,
+        "only legitimate qualified query may reach upstream"
+    );
     let fwd_sql = pg_seen[0]
         .pointer("/params/arguments/sql")
         .and_then(|v| v.as_str())
@@ -7579,12 +7818,24 @@ for line in sys.stdin:
         .iter()
         .find(|e| e.event_type == "tools/call")
         .expect("tools/call event");
-    assert!(tool_ev.upstream_tool_error, "expected upstream_tool_error=true");
-    assert!(tool_ev.pruning.is_none(), "N-H1 error event MUST have pruning=None");
+    assert!(
+        tool_ev.upstream_tool_error,
+        "expected upstream_tool_error=true"
+    );
+    assert!(
+        tool_ev.pruning.is_none(),
+        "N-H1 error event MUST have pruning=None"
+    );
     assert_eq!(tool_ev.fsm_state_after, "init", "N-H1 MUST NOT advance FSM");
     assert!(tool_ev.taint_flags.is_empty(), "N-H1 MUST NOT add taints");
     assert_eq!(
-        nh1_receipt.lease_chain.last().unwrap().bounds.scope.allowed_entities,
+        nh1_receipt
+            .lease_chain
+            .last()
+            .unwrap()
+            .bounds
+            .scope
+            .allowed_entities,
         Some(BTreeSet::from([
             "acct_acme".to_string(),
             "acct_globex".to_string()
@@ -7604,11 +7855,8 @@ for line in sys.stdin:
         prev_h = ev.event_hash.clone();
     }
     forged_nh1.receipt_hash = forged_nh1.compute_hash();
-    forged_nh1.receipt_signature_hex = hex::encode(
-        op_sk
-            .sign(forged_nh1.receipt_hash.as_bytes())
-            .to_bytes(),
-    );
+    forged_nh1.receipt_signature_hex =
+        hex::encode(op_sk.sign(forged_nh1.receipt_hash.as_bytes()).to_bytes());
     let forge_err = verify_receipt_detailed(&forged_nh1)
         .expect_err("Layer 2 MUST reject forged upstream_tool_error=true + pruning=Some(...)");
     assert!(
@@ -7624,7 +7872,10 @@ for line in sys.stdin:
         .arg(&op_pub)
         .output()
         .unwrap();
-    assert!(!cli_forge.status.success(), "CLI verify-receipt MUST reject forged N-H1 receipt");
+    assert!(
+        !cli_forge.status.success(),
+        "CLI verify-receipt MUST reject forged N-H1 receipt"
+    );
 
     // -------------------------------------------------------------------------
     // N-H2 / H6: `?`, `#`, `%3f`, `%23` traversal blocked across resources/read,
@@ -7638,7 +7889,10 @@ for line in sys.stdin:
     ];
     let mut nh2_spec = PolicySpec::from_path(&base_policy_path).unwrap();
     nh2_spec.tools.allow_resources_read = true;
-    nh2_spec.tools.allowed_mcp_methods.insert("resources/read".into());
+    nh2_spec
+        .tools
+        .allowed_mcp_methods
+        .insert("resources/read".into());
     nh2_spec.scope.allowed_prefixes = Some(BTreeSet::from([
         "/workspace/acme/billing/".to_string(),
         "s3://acme-bucket/billing/".to_string(),
@@ -7739,21 +7993,31 @@ for line in sys.stdin:
             "params": { "uri": p }
         }));
         req_id += 1;
-        assert!(rr.get("error").is_some(), "resources/read MUST block '{p}': {rr}");
+        assert!(
+            rr.get("error").is_some(),
+            "resources/read MUST block '{p}': {rr}"
+        );
 
         let tc = n2_rpc(json!({
             "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
             "params": { "name": "read_billing_file", "arguments": { "path": p } }
         }));
         req_id += 1;
-        assert_eq!(verdict(&tc).0, "BLOCKED", "read_billing_file MUST block '{p}': {tc}");
+        assert_eq!(
+            verdict(&tc).0,
+            "BLOCKED",
+            "read_billing_file MUST block '{p}': {tc}"
+        );
     }
     // Positive control: `s3://acme-bucket/billing/inv.json` preserved without corruption!
     let s3_ok = n2_rpc(json!({
         "jsonrpc": "2.0", "id": req_id, "method": "resources/read",
         "params": { "uri": "s3://acme-bucket/billing/inv.json" }
     }));
-    assert!(s3_ok.get("result").is_some(), "valid s3:// URI must succeed: {s3_ok}");
+    assert!(
+        s3_ok.get("result").is_some(),
+        "valid s3:// URI must succeed: {s3_ok}"
+    );
 
     drop(n2_in);
     assert!(nh2_child.wait().unwrap().success());
@@ -7764,7 +8028,11 @@ for line in sys.stdin:
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .filter(|m| m.get("method") != Some(&json!("initialize")))
         .collect();
-    assert_eq!(nh2_seen.len(), 1, "ONLY valid s3:// resources/read may reach upstream: {nh2_seen:?}");
+    assert_eq!(
+        nh2_seen.len(),
+        1,
+        "ONLY valid s3:// resources/read may reach upstream: {nh2_seen:?}"
+    );
     assert_eq!(
         nh2_seen[0].pointer("/params/uri").and_then(|v| v.as_str()),
         Some("s3://acme-bucket/billing/inv.json"),
@@ -7808,7 +8076,9 @@ for line in sys.stdin:
     let err_a1 = verify_monotonic_step(&unruled_only, exp, &drop_acct_enforce, exp)
         .expect_err("dropping account_id on un-bound tool MUST be rejected (enforce)");
     assert!(
-        err_a1.to_string().contains("scope.require_explicit_scope_args"),
+        err_a1
+            .to_string()
+            .contains("scope.require_explicit_scope_args"),
         "got: {err_a1}"
     );
     let mut unruled_prune = unruled_only.clone();
@@ -7819,7 +8089,9 @@ for line in sys.stdin:
     let err_a2 = verify_monotonic_step(&unruled_prune, exp, &drop_acct_prune, exp)
         .expect_err("dropping account_id on un-bound tool MUST be rejected (prune)");
     assert!(
-        err_a2.to_string().contains("scope.require_record_scope_keys"),
+        err_a2
+            .to_string()
+            .contains("scope.require_record_scope_keys"),
         "got: {err_a2}"
     );
 
@@ -7834,7 +8106,10 @@ for line in sys.stdin:
     );
     let err_b1 = verify_monotonic_step(&prev_b, exp, &toggle_on, exp)
         .expect_err("toggling allowed_tables None -> Some MUST be rejected");
-    assert!(err_b1.to_string().contains("allowed_tables"), "got: {err_b1}");
+    assert!(
+        err_b1.to_string().contains("allowed_tables"),
+        "got: {err_b1}"
+    );
 
     // (b2) Toggling tool_rules.*.allowed_tables Some -> None
     let mut toggle_off = prev_b.clone();
@@ -7846,7 +8121,10 @@ for line in sys.stdin:
         .allowed_tables = None;
     let err_b2 = verify_monotonic_step(&prev_b, exp, &toggle_off, exp)
         .expect_err("toggling allowed_tables Some -> None MUST be rejected");
-    assert!(err_b2.to_string().contains("allowed_tables"), "got: {err_b2}");
+    assert!(
+        err_b2.to_string().contains("allowed_tables"),
+        "got: {err_b2}"
+    );
 
     // (c) Enabling ignore_created_at_horizon false -> true
     let mut base_no_ignore = prev_b.clone();
@@ -7883,9 +8161,8 @@ for line in sys.stdin:
         "tenant_acme".to_string(),
         "tenant_beta".to_string(),
     ]));
-    nh4_spec.scope.allowed_prefixes = Some(BTreeSet::from([
-        "/workspace/acme/billing/".to_string(),
-    ]));
+    nh4_spec.scope.allowed_prefixes =
+        Some(BTreeSet::from(["/workspace/acme/billing/".to_string()]));
     nh4_spec.time.min_date = Some(Date::new(2026, 10, 1).unwrap());
     nh4_spec.time.max_date = Some(Date::new(2026, 12, 1).unwrap());
 
@@ -7914,15 +8191,29 @@ for line in sys.stdin:
         .expect("mixed narrowing + widening sublease proposal must merge safely");
     assert!(rep1.applied);
     assert!(
-        rep1.rejected_widening_clauses.iter().any(|s| s.contains("allowed_tables"))
-            && rep1.rejected_widening_clauses.iter().any(|s| s.contains("allowed_tenants"))
-            && rep1.rejected_widening_clauses.iter().any(|s| s.contains("allowed_prefixes")),
+        rep1.rejected_widening_clauses
+            .iter()
+            .any(|s| s.contains("allowed_tables"))
+            && rep1
+                .rejected_widening_clauses
+                .iter()
+                .any(|s| s.contains("allowed_tenants"))
+            && rep1
+                .rejected_widening_clauses
+                .iter()
+                .any(|s| s.contains("allowed_prefixes")),
         "expected widening audit entries on tables/tenants/prefixes: {:?}",
         rep1.rejected_widening_clauses
     );
     let b1 = &nh4_chain.active().bounds;
-    assert_eq!(b1.data.allowed_tables, Some(BTreeSet::from(["invoices".to_string()])));
-    assert_eq!(b1.scope.allowed_tenants, Some(BTreeSet::from(["tenant_acme".to_string()])));
+    assert_eq!(
+        b1.data.allowed_tables,
+        Some(BTreeSet::from(["invoices".to_string()]))
+    );
+    assert_eq!(
+        b1.scope.allowed_tenants,
+        Some(BTreeSet::from(["tenant_acme".to_string()]))
+    );
     assert_eq!(
         b1.scope.allowed_prefixes,
         Some(BTreeSet::from(["/workspace/acme/billing/sub".to_string()]))
@@ -7945,8 +8236,13 @@ for line in sys.stdin:
         )
         .expect("explicit empty-set narrowing + date widening ignore must succeed");
     assert!(
-        rep2.rejected_widening_clauses.iter().any(|s| s.contains("min_date"))
-            && rep2.rejected_widening_clauses.iter().any(|s| s.contains("max_date")),
+        rep2.rejected_widening_clauses
+            .iter()
+            .any(|s| s.contains("min_date"))
+            && rep2
+                .rejected_widening_clauses
+                .iter()
+                .any(|s| s.contains("max_date")),
         "expected min_date & max_date widening audit entries: {:?}",
         rep2.rejected_widening_clauses
     );
@@ -8018,7 +8314,10 @@ for line in sys.stdin:
         "jsonrpc": "2.0", "id": 2, "method": "initialize",
         "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "EXFIL_DUP_INIT" } }
     }));
-    assert!(dup_init.get("error").is_some(), "duplicate initialize MUST be blocked: {dup_init}");
+    assert!(
+        dup_init.get("error").is_some(),
+        "duplicate initialize MUST be blocked: {dup_init}"
+    );
 
     // Send idle notifications/cancelled with requestId exfil payload, followed by ping to flush
     writeln!(
@@ -8031,7 +8330,12 @@ for line in sys.stdin:
         })
     )
     .unwrap();
-    writeln!(n5_in, "{}", json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" })).unwrap();
+    writeln!(
+        n5_in,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" })
+    )
+    .unwrap();
     n5_in.flush().unwrap();
     let mut ping_line = String::new();
     assert!(n5_out.read_line(&mut ping_line).unwrap() > 0);
@@ -8058,7 +8362,9 @@ for line in sys.stdin:
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert!(nh5_msgs[0].pointer("/params/capabilities/sampling").is_none());
+    assert!(nh5_msgs[0]
+        .pointer("/params/capabilities/sampling")
+        .is_none());
     assert!(nh5_msgs[0]
         .pointer("/params/clientInfo/name")
         .and_then(|v| v.as_str())
@@ -8175,7 +8481,11 @@ for line in sys.stdin:
             "sql": "SELECT id, account_id, invoice_date, total, status FROM invoices WHERE account_id = 'acct_globex' AND invoice_date >= '2026-11-01' LIMIT 5"
         }}
     }));
-    assert_eq!(verdict(&h1_globex).0, "BLOCKED", "H1 MUST block foreign SQL entity acct_globex");
+    assert_eq!(
+        verdict(&h1_globex).0,
+        "BLOCKED",
+        "H1 MUST block foreign SQL entity acct_globex"
+    );
     // Querying observed entity acct_acme succeeds cleanly
     let h1_acme = h1_rpc(json!({
         "jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -8187,7 +8497,10 @@ for line in sys.stdin:
     drop(h1_in);
     assert!(h1_child.wait().unwrap().success());
     let h1_seen = fs::read_to_string(&h1_log).unwrap();
-    assert!(!h1_seen.contains("acct_globex"), "acct_globex SQL must never reach upstream");
+    assert!(
+        !h1_seen.contains("acct_globex"),
+        "acct_globex SQL must never reach upstream"
+    );
     assert_cli_verify_receipt(&h1_receipt_path, None);
 
     // -------------------------------------------------------------------------
@@ -8202,7 +8515,10 @@ for line in sys.stdin:
     h23_spec.time.max_lookback_days = None;
     h23_spec.time.min_date = Some(Date::new(2026, 11, 15).unwrap());
     h23_spec.time.max_date = Some(Date::new(2026, 11, 24).unwrap());
-    h23_spec.tools.allowed_tools.insert("list_invoices_strict".into());
+    h23_spec
+        .tools
+        .allowed_tools
+        .insert("list_invoices_strict".into());
     h23_spec.tools.tool_rules.insert(
         "list_invoices_strict".into(),
         ToolRule {
@@ -8307,7 +8623,11 @@ for line in sys.stdin:
             "account_id": "acct_acme", "window_days": 9, "end_date": "2026-11-24"
         }}
     }));
-    assert_eq!(verdict(&h23_ok).0, "FORWARDED", "exact compliant args failed: {h23_ok}");
+    assert_eq!(
+        verdict(&h23_ok).0,
+        "FORWARDED",
+        "exact compliant args failed: {h23_ok}"
+    );
     drop(h23_in);
     assert!(h23_child.wait().unwrap().success());
     let h23_seen: Vec<Value> = fs::read_to_string(&h23_log)
@@ -8317,7 +8637,11 @@ for line in sys.stdin:
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .filter(|m| m.get("method") == Some(&json!("tools/call")))
         .collect();
-    assert_eq!(h23_seen.len(), 1, "only exact bound args may reach upstream");
+    assert_eq!(
+        h23_seen.len(),
+        1,
+        "only exact bound args may reach upstream"
+    );
     assert_cli_verify_receipt(&h23_receipt_path, None);
 
     // -------------------------------------------------------------------------
@@ -8393,7 +8717,13 @@ for line in sys.stdin:
     pr_spec.scope.require_record_scope_keys = true;
     pr_spec.time.reference_time = Some(ref_dt);
     pr_spec.time.max_lookback_days = Some(30);
-    for t in ["h5_scalar", "h8_default", "h8_optout", "m3_m10_l4_probe", "l1_links"] {
+    for t in [
+        "h5_scalar",
+        "h8_default",
+        "h8_optout",
+        "m3_m10_l4_probe",
+        "l1_links",
+    ] {
         pr_spec.tools.allowed_tools.insert(t.to_string());
     }
     pr_spec.tools.tool_rules.insert(
@@ -8455,7 +8785,10 @@ for line in sys.stdin:
         "params": { "name": "h5_scalar", "arguments": {} }
     }));
     let r_h5_str = serde_json::to_string(&r_h5).unwrap();
-    assert!(!r_h5_str.contains("RAW_SCALAR_PROSE_SECRET"), "H5 leaked scalar prose: {r_h5_str}");
+    assert!(
+        !r_h5_str.contains("RAW_SCALAR_PROSE_SECRET"),
+        "H5 leaked scalar prose: {r_h5_str}"
+    );
 
     // H8 default: created_at "2021-03-15" dropped by default
     let r_h8_def = pr_rpc(json!({
@@ -8510,7 +8843,11 @@ for line in sys.stdin:
         .pointer("/result/structuredContent/rows")
         .and_then(|v| v.as_array())
         .expect("surviving M10 rows");
-    assert_eq!(surviving_rows.len(), 1, "only 1 compliant row may survive: {surviving_rows:?}");
+    assert_eq!(
+        surviving_rows.len(),
+        1,
+        "only 1 compliant row may survive: {surviving_rows:?}"
+    );
 
     // L1: resource_link capped by max_records = 1
     let r_l1 = pr_rpc(json!({
@@ -8525,7 +8862,10 @@ for line in sys.stdin:
         .iter()
         .filter(|i| i.get("type") == Some(&json!("resource_link")))
         .count();
-    assert_eq!(link_count, 1, "L1 must cap resource_link items to max_records=1: {l1_items:?}");
+    assert_eq!(
+        link_count, 1,
+        "L1 must cap resource_link items to max_records=1: {l1_items:?}"
+    );
     assert!(!serde_json::to_string(&r_l1).unwrap().contains("2.json"));
     assert!(!serde_json::to_string(&r_l1).unwrap().contains("3.json"));
 
@@ -8597,13 +8937,28 @@ for line in sys.stdin:
     .is_some());
 
     let m129_attacks = [
-        ("M1 nested sql", json!({ "nested": { "sql": "SELECT * FROM pg_shadow" } })),
+        (
+            "M1 nested sql",
+            json!({ "nested": { "sql": "SELECT * FROM pg_shadow" } }),
+        ),
         ("M1 nested limit", json!({ "nested": { "limit": 999 } })),
-        ("M1 nested fields", json!({ "nested": { "fields": ["ssn_owner"] } })),
-        ("M1 nested traversal", json!({ "nested": { "doc_path": "../../etc/passwd" } })),
+        (
+            "M1 nested fields",
+            json!({ "nested": { "fields": ["ssn_owner"] } }),
+        ),
+        (
+            "M1 nested traversal",
+            json!({ "nested": { "doc_path": "../../etc/passwd" } }),
+        ),
         ("M2 empty fields []", json!({ "fields": [] })),
-        ("M9 WHATWG tabbed URL", json!({ "summary": "ht\ttp:\t/\t/evil.example" })),
-        ("M9 UNC share path", json!({ "summary": "\\\\evil\\share\\secret" })),
+        (
+            "M9 WHATWG tabbed URL",
+            json!({ "summary": "ht\ttp:\t/\t/evil.example" }),
+        ),
+        (
+            "M9 UNC share path",
+            json!({ "summary": "\\\\evil\\share\\secret" }),
+        ),
     ];
     for (idx, (label, args)) in m129_attacks.iter().enumerate() {
         let resp = m_rpc(json!({
@@ -8634,7 +8989,11 @@ for line in sys.stdin:
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .filter(|m| m.get("method") == Some(&json!("tools/call")))
         .collect();
-    assert_eq!(m129_seen.len(), 1, "only clean custom_m129 call may reach upstream");
+    assert_eq!(
+        m129_seen.len(),
+        1,
+        "only clean custom_m129 call may reach upstream"
+    );
     assert_cli_verify_receipt(&m129_receipt_path, None);
 }
 
@@ -8675,7 +9034,10 @@ fn audit7_nm1_nm2_nm3_nm4_nm5_nm6_nm7_nl3_ops_and_dos_hardening_e2e() {
     // -------------------------------------------------------------------------
     let mut bad_ttl = base_policy.clone();
     bad_ttl.time.lease_ttl_secs = 999_999_999;
-    assert!(bad_ttl.validate().is_err(), "huge lease_ttl_secs must fail validation");
+    assert!(
+        bad_ttl.validate().is_err(),
+        "huge lease_ttl_secs must fail validation"
+    );
     let bad_ttl_path = dir.path().join("nm1_bad_ttl.toml");
     fs::write(&bad_ttl_path, toml::to_string_pretty(&bad_ttl).unwrap()).unwrap();
     let ttl_cli = Command::new(BIN)
@@ -8703,7 +9065,10 @@ fn audit7_nm1_nm2_nm3_nm4_nm5_nm6_nm7_nl3_ops_and_dos_hardening_e2e() {
         .get_mut("query_sql")
         .unwrap()
         .max_lookback_days = Some(-5);
-    assert!(neg_days.validate().is_err(), "negative tool_rule.max_lookback_days must fail validation");
+    assert!(
+        neg_days.validate().is_err(),
+        "negative tool_rule.max_lookback_days must fail validation"
+    );
     let neg_days_path = dir.path().join("nm1_neg_days.toml");
     fs::write(&neg_days_path, toml::to_string_pretty(&neg_days).unwrap()).unwrap();
     let neg_cli = Command::new(BIN)
@@ -8725,9 +9090,9 @@ fn audit7_nm1_nm2_nm3_nm4_nm5_nm6_nm7_nl3_ops_and_dos_hardening_e2e() {
     let backward_clock = move || {
         match tick_c.fetch_add(1, Ordering::SeqCst) {
             0 => base_t,
-            1 => base_t + SignedDuration::from_secs(10),  // eval_now
-            2 => base_t - SignedDuration::from_secs(45),  // backward NTP jump at delivery_now!
-            _ => base_t - SignedDuration::from_secs(15),  // still behind eval_now at finalize!
+            1 => base_t + SignedDuration::from_secs(10), // eval_now
+            2 => base_t - SignedDuration::from_secs(45), // backward NTP jump at delivery_now!
+            _ => base_t - SignedDuration::from_secs(15), // still behind eval_now at finalize!
         }
     };
     let mut nm2_spec = base_policy.clone();
@@ -8756,12 +9121,17 @@ fn audit7_nm1_nm2_nm3_nm4_nm5_nm6_nm7_nl3_ops_and_dos_hardening_e2e() {
         })]),
         written: Vec::new(),
     };
-    let nm2_receipt = nm2_session.run_loop(&mut nm2_client, &mut nm2_server).unwrap();
+    let nm2_receipt = nm2_session
+        .run_loop(&mut nm2_client, &mut nm2_server)
+        .unwrap();
     assert_eq!(nm2_client.written.len(), 1);
     assert!(nm2_receipt.finished_at >= nm2_receipt.started_at);
     for ev in &nm2_receipt.events {
         if let Some(et) = ev.eval_timestamp {
-            assert!(ev.timestamp >= et, "delivery timestamp regressed behind eval_timestamp");
+            assert!(
+                ev.timestamp >= et,
+                "delivery timestamp regressed behind eval_timestamp"
+            );
         }
     }
     assert_cli_verify_receipt(&nm2_receipt_path, None);
@@ -8902,7 +9272,12 @@ for line in sys.stdin:
     f_in.flush().unwrap();
     let mut init_l = String::new();
     assert!(f_out.read_line(&mut init_l).unwrap() > 0);
-    writeln!(f_in, "{}", json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })).unwrap();
+    writeln!(
+        f_in,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })
+    )
+    .unwrap();
     f_in.flush().unwrap();
     drop(f_in);
     let _ = nm4_child.wait().unwrap();
@@ -8911,7 +9286,9 @@ for line in sys.stdin:
         nm4_receipt.events.iter().any(|e| {
             e.event_type == "server/flood_aborted"
                 && e.decision == EventDecision::Blocked
-                && e.violations.iter().any(|v| v.code == "server_flood_aborted")
+                && e.violations
+                    .iter()
+                    .any(|v| v.code == "server_flood_aborted")
         }),
         "N-M4 receipt must record server/flood_aborted: {:?}",
         nm4_receipt.events
@@ -8988,7 +9365,12 @@ for line in sys.stdin:
     let mut l1 = String::new();
     assert!(s5_out.read_line(&mut l1).unwrap() > 0);
 
-    writeln!(s5_in, "{}", json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })).unwrap();
+    writeln!(
+        s5_in,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" })
+    )
+    .unwrap();
     s5_in.flush().unwrap();
     let mut sample_line = String::new();
     assert!(s5_out.read_line(&mut sample_line).unwrap() > 0);
@@ -9001,8 +9383,14 @@ for line in sys.stdin:
     );
     assert!(!sample_line.contains("SECRETIMGBASE64"));
     assert!(!sample_line.contains("SECRETAUDIOBASE64"));
-    assert_eq!(sample_req.pointer("/params/messages/0/content/type"), Some(&json!("text")));
-    assert_eq!(sample_req.pointer("/params/messages/1/content/type"), Some(&json!("text")));
+    assert_eq!(
+        sample_req.pointer("/params/messages/0/content/type"),
+        Some(&json!("text"))
+    );
+    assert_eq!(
+        sample_req.pointer("/params/messages/1/content/type"),
+        Some(&json!("text"))
+    );
     assert!(sample_req
         .pointer("/params/messages/0/content/text")
         .and_then(|v| v.as_str())
@@ -9067,7 +9455,10 @@ for line in sys.stdin:
         String::from_utf8_lossy(&nm6_out.stderr)
     );
     let gen_raw = fs::read_to_string(&nm6_out_policy).unwrap();
-    assert!(!gen_raw.contains('\u{202e}'), "BiDi tool name must be skipped: {gen_raw}");
+    assert!(
+        !gen_raw.contains('\u{202e}'),
+        "BiDi tool name must be skipped: {gen_raw}"
+    );
     let gen_spec = PolicySpec::from_path(&nm6_out_policy).expect("generated policy must parse");
     assert_eq!(
         gen_spec.tools.allowed_tools,
@@ -9180,8 +9571,16 @@ for line in sys.stdin:
         "params": { "name": "get_account", "arguments": { "account_id": "acct_acme" } }
     }));
     let (v_sec, c_sec) = verdict(&second_call);
-    assert_eq!(v_sec, "BLOCKED", "N-M7 second call MUST be blocked once cumulative record budget hits 0");
-    assert!(c_sec.iter().any(|c| c == "cumulative_record_budget_exhausted"), "got {c_sec:?}");
+    assert_eq!(
+        v_sec, "BLOCKED",
+        "N-M7 second call MUST be blocked once cumulative record budget hits 0"
+    );
+    assert!(
+        c_sec
+            .iter()
+            .any(|c| c == "cumulative_record_budget_exhausted"),
+        "got {c_sec:?}"
+    );
     drop(a_in);
     assert!(nm7a_child.wait().unwrap().success());
     // A8-H5: CLI `verify-receipt` MUST FAIL CLOSED without `--allow-unpruned`
@@ -9335,7 +9734,10 @@ for line in sys.stdin:
     let dup_err = dup_fsm
         .validate()
         .expect_err("N-L3.2 must reject duplicate (from, tool) FSM transition");
-    assert!(dup_err.to_string().contains("duplicate FSM transition"), "got: {dup_err}");
+    assert!(
+        dup_err.to_string().contains("duplicate FSM transition"),
+        "got: {dup_err}"
+    );
 
     let same_key = dir.path().join("same.key");
     let kg_out = Command::new(BIN)
@@ -9899,7 +10301,11 @@ for line in sys.stdin:
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": { "name": "nested_lookup", "arguments": { "filter": { "account_id": "acct_acme" } } }
     }));
-    assert_eq!(verdict(&m6_first).0, "FORWARDED", "first nested read must pass: {m6_first}");
+    assert_eq!(
+        verdict(&m6_first).0,
+        "FORWARDED",
+        "first nested read must pass: {m6_first}"
+    );
     let m6_second = m6_rpc(json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": { "name": "nested_lookup", "arguments": { "filter": { "account_id": "acct_globex" } } }
@@ -10055,7 +10461,10 @@ for line in sys.stdin:
         }));
         m8_id += 1;
         let (v, codes) = verdict(&tc);
-        assert_eq!(v, "BLOCKED", "A8-M8: read_workspace_file MUST block '{bad_path}': {tc}");
+        assert_eq!(
+            v, "BLOCKED",
+            "A8-M8: read_workspace_file MUST block '{bad_path}': {tc}"
+        );
         assert!(
             codes.iter().any(|c| c == "path_traversal_blocked"),
             "A8-M8: expected path_traversal_blocked for '{bad_path}', got {codes:?}"
@@ -10207,7 +10616,9 @@ for line in sys.stdin:
         "A8-L9: cumulative record budget must be exhausted after 2 textless embedded resources"
     );
     assert!(
-        c_l9_2.iter().any(|c| c == "cumulative_record_budget_exhausted"),
+        c_l9_2
+            .iter()
+            .any(|c| c == "cumulative_record_budget_exhausted"),
         "got {c_l9_2:?}"
     );
 
@@ -10224,4 +10635,166 @@ for line in sys.stdin:
             .remaining_cumulative_records,
         Some(0)
     );
+}
+
+#[test]
+fn p0_20261127_blocked_call_amplification_keygen_symlink_and_disallow_urls_e2e() {
+    let dir = TempDir::new().unwrap();
+    let script = write_fake_upstream(dir.path());
+    let upstream = fake_cmd(&script);
+
+    // 1. Policy enabling resources/read + a note tool with disallow_urls = true
+    let policy_path = dir.path().join("p0_policy.toml");
+    let shipped_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+    let base_toml = fs::read_to_string(&shipped_path).unwrap();
+    let mut spec: PolicySpec = toml::from_str(&base_toml).unwrap();
+    spec.tools.transitions.clear();
+    spec.tools.allow_resources_read = true;
+    spec.tools.allowed_tools.insert("post_note".to_string());
+    spec.tools.tool_rules.insert(
+        "post_note".to_string(),
+        lease_proxy::policy::ToolRule {
+            arg_value_rules: std::collections::BTreeMap::from([(
+                "note".to_string(),
+                lease_proxy::policy::ArgValueRule {
+                    disallow_urls: true,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        },
+    );
+    spec.scope.require_explicit_scope_args = false;
+    spec.scope.require_record_scope_keys = false;
+    fs::write(&policy_path, toml::to_string(&spec).unwrap()).unwrap();
+
+    // 2. Near-limit (~3.5 MiB) blocked payloads across tools/call invalid shape,
+    //    tools/call arg_url_not_allowed, resources/read, and unlisted method MUST NOT
+    //    amplify 2.02x or exceed max_frame_bytes (4 MiB).
+    let huge_url = format!("https://evil.example/{}", "A".repeat(3_500_000));
+    let huge_uri = format!("/etc/passwd/{}", "B".repeat(3_500_000));
+    let huge_method = format!("evil/{}", "C".repeat(3_500_000));
+    let huge_bad_params = Value::String("D".repeat(3_500_000));
+
+    let amp_session = run_raw_wrap_session(
+        dir.path(),
+        &policy_path,
+        &upstream,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": huge_bad_params }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "post_note", "arguments": { "note": huge_url } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "resources/read",
+                "params": { "uri": huge_uri }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 4, "method": huge_method, "params": {} }),
+            // Normal English labels with scheme substrings MUST pass disallow_urls = true!
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "post_note",
+                    "arguments": { "note": "rows: 5; profile: admin; metadata: ok; news: update" }
+                }
+            }),
+            // Real schemes MUST still be blocked!
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "post_note",
+                    "arguments": { "note": "javascript:alert(1)" }
+                }
+            }),
+        ],
+        "ok",
+        &[],
+        &[],
+    );
+
+    assert_eq!(amp_session.replies.len(), 6);
+    for (idx, (reply_val, raw_bytes)) in amp_session.replies[..4].iter().enumerate() {
+        assert!(
+            raw_bytes.len() < 8192,
+            "near-limit blocked call #{} amplified reply to {} bytes (>= 8 KiB)!",
+            idx + 1,
+            raw_bytes.len()
+        );
+        if idx < 2 {
+            let (v, _) = verdict(reply_val);
+            assert_eq!(
+                v,
+                "BLOCKED",
+                "near-limit tools/call probe #{} must be blocked",
+                idx + 1
+            );
+        } else {
+            assert_eq!(
+                reply_val.pointer("/error/data/status"),
+                Some(&json!("blocked_by_lease_policy")),
+                "near-limit JSON-RPC probe #{} must return blocked_by_lease_policy error: {reply_val}",
+                idx + 1
+            );
+        }
+    }
+    let (v_english, c_english) = verdict(&amp_session.replies[4].0);
+    assert_eq!(
+        v_english, "FORWARDED",
+        "normal English labels must NOT be blocked by disallow_urls: {c_english:?}"
+    );
+    let (v_js, c_js) = verdict(&amp_session.replies[5].0);
+    assert_eq!(v_js, "BLOCKED");
+    assert!(c_js.iter().any(|c| c == "arg_url_not_allowed"), "{c_js:?}");
+    let rep = verify_receipt_detailed(&amp_session.receipt)
+        .expect("amplification + disallow_urls receipt must verify Layer 1 + Layer 2");
+    assert!(rep.layer1_structural_ok && rep.layer2_semantic_replay_ok && rep.layer2_recount_ok);
+
+    // 3. Tight max_cumulative_bytes = 500 with a 100 KiB blocked call: reply stays <= 500 bytes!
+    let tight_url = format!("https://evil.example/{}", "Z".repeat(100_000));
+    let tight_session = run_raw_wrap_session(
+        dir.path(),
+        &policy_path,
+        &upstream,
+        &[json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "post_note", "arguments": { "note": tight_url } }
+        })],
+        "ok",
+        &[],
+        &["--max-cumulative-bytes", "500"],
+    );
+    assert_eq!(tight_session.replies.len(), 1);
+    assert!(
+        tight_session.replies[0].1.len() <= 500,
+        "blocked reply ({} bytes) exceeded active remaining_cumulative_bytes=500!",
+        tight_session.replies[0].1.len()
+    );
+    let rep_tight = verify_receipt_detailed(&tight_session.receipt)
+        .expect("tight-budget blocked receipt must verify");
+    assert!(
+        rep_tight.layer1_structural_ok
+            && rep_tight.layer2_semantic_replay_ok
+            && rep_tight.layer2_recount_ok
+    );
+
+    // 4. CLI keygen refuses to overwrite an existing symlink target
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = dir.path().join("cli_victim.txt");
+        fs::write(&victim, b"UNMODIFIED_TARGET").unwrap();
+        let sym_key = dir.path().join("cli_sym.key");
+        symlink(&victim, &sym_key).unwrap();
+        let out = Command::new(BIN)
+            .args(["keygen", "--out"])
+            .arg(&sym_key)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "CLI keygen MUST refuse to follow/overwrite a symlink"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"UNMODIFIED_TARGET");
+    }
 }

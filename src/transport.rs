@@ -76,6 +76,16 @@ impl<R: BufRead, W: Write> JsonRpcTransport for StdioTransport<R, W> {
     fn write_message(&mut self, msg: &Value) -> io::Result<()> {
         let line = serde_json::to_string(msg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let wire_len = line.len().saturating_add(1);
+        if wire_len > self.max_frame_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "outbound MCP JSON-RPC frame ({wire_len} bytes) exceeds max_frame_bytes ({})",
+                    self.max_frame_bytes
+                ),
+            ));
+        }
         self.writer.write_all(line.as_bytes())?;
         self.writer.write_all(b"\n")?;
         self.writer.flush()

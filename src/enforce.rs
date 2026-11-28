@@ -157,9 +157,9 @@ fn has_exact_permitted_non_null_key(
     args: &Map<String, Value>,
     allowed_args: Option<&BTreeSet<String>>,
 ) -> bool {
-    candidates.iter().any(|k| {
-        allowed_args.is_none_or(|set| set.contains(*k)) && has_exact_non_null_key(args, k)
-    })
+    candidates
+        .iter()
+        .any(|k| allowed_args.is_none_or(|set| set.contains(*k)) && has_exact_non_null_key(args, k))
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -185,37 +185,172 @@ fn is_disallowed_format_char(c: char) -> bool {
     )
 }
 
+/// Maximum serialized byte size of `DriftViolation.requested` before deterministic
+/// bounded preview + BLAKE3 truncation (prevents blocked-call reflection amplification).
+pub const MAX_VIOLATION_REQUESTED_BYTES: usize = 256;
+
+/// Maximum UTF-8 byte length of `DriftViolation.detail` before deterministic truncation.
+pub const MAX_VIOLATION_DETAIL_BYTES: usize = 512;
+
+/// Maximum number of violations retained on a single blocked event / rejection payload.
+pub const MAX_VIOLATIONS_PER_EVENT: usize = 32;
+
+/// Maximum serialized byte length of a single value inside `CompliantNarrowingHint.suggested_arguments`.
+pub const MAX_SUGGESTED_ARG_VALUE_BYTES: usize = 1024;
+
+/// Maximum number of keys retained in `CompliantNarrowingHint.suggested_arguments`.
+pub const MAX_SUGGESTED_ARG_KEYS: usize = 32;
+
+/// Deterministically bound an untrusted `DriftViolation.requested` value so oversized
+/// caller arguments/params can never amplify outbound blocked responses or ledger rows.
+pub fn bound_violation_value(val: Value) -> Value {
+    let raw = serde_json::to_vec(&val).unwrap_or_default();
+    if raw.len() <= MAX_VIOLATION_REQUESTED_BYTES {
+        return val;
+    }
+    let digest = blake3::hash(&raw).to_hex().to_string();
+    let preview = match &val {
+        Value::String(s) => truncate_utf8_bytes(s, 128),
+        _ => truncate_utf8_bytes(&String::from_utf8_lossy(&raw), 128),
+    };
+    json!({
+        "truncated": true,
+        "byte_len": raw.len(),
+        "blake3_prefix": &digest[..16],
+        "preview": preview
+    })
+}
+
+/// Deterministically bound a violation detail string without mutating normal-sized messages.
+pub fn bound_violation_detail(detail: &str) -> String {
+    if detail.len() <= MAX_VIOLATION_DETAIL_BYTES {
+        return detail.to_string();
+    }
+    format!(
+        "{}... [truncated; {} bytes total]",
+        truncate_utf8_bytes(detail, 440),
+        detail.len()
+    )
+}
+
+/// Deterministically bound all violations (`requested`, `detail`, `argument`, and count)
+/// so both live proxy rejections and Layer-2 semantic replay produce identical bounded objects.
+pub fn sanitize_violations(violations: &mut Vec<DriftViolation>) {
+    if violations.len() > MAX_VIOLATIONS_PER_EVENT {
+        violations.truncate(MAX_VIOLATIONS_PER_EVENT);
+    }
+    for v in violations.iter_mut() {
+        if let Some(arg) = v.argument.as_mut() {
+            if arg.len() > 128 {
+                *arg = truncate_utf8_bytes(arg, 128);
+            }
+        }
+        if let Some(req) = v.requested.take() {
+            v.requested = Some(bound_violation_value(req));
+        }
+        if v.detail.len() > MAX_VIOLATION_DETAIL_BYTES {
+            v.detail = bound_violation_detail(&v.detail);
+        }
+    }
+}
+
+/// Bound any untrusted scalar snippet interpolated into proxy error messages.
+pub fn bound_error_snippet(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        s.to_string()
+    } else {
+        format!(
+            "{}... [{} bytes]",
+            truncate_utf8_bytes(s, max_bytes.saturating_sub(20).max(16)),
+            s.len()
+        )
+    }
+}
+
 fn value_contains_disallowed_url(val: &str) -> bool {
+    const DISALLOWED_SCHEMES: &[&str] = &[
+        "http",
+        "https",
+        "ftp",
+        "file",
+        "mailto",
+        "data",
+        "javascript",
+        "ws",
+        "wss",
+        "ssh",
+        "s3",
+        "gs",
+        "blob",
+        "vbscript",
+    ];
+
     if val
         .chars()
         .any(|c| c.is_control() || is_disallowed_format_char(c))
     {
         return true;
     }
+
     let compact: String = val
         .chars()
         .filter(|c| !c.is_whitespace())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    compact.contains("://")
+    if compact.contains("://")
         || compact.contains("//")
         || compact.contains("\\\\")
         || compact.contains("/\\")
         || compact.contains("\\/")
-        || compact.contains("http:")
-        || compact.contains("https:")
-        || compact.contains("ftp:")
-        || compact.contains("file:")
-        || compact.contains("mailto:")
-        || compact.contains("data:")
-        || compact.contains("javascript:")
-        || compact.contains("ws:")
-        || compact.contains("wss:")
-        || compact.contains("ssh:")
-        || compact.contains("s3:")
-        || compact.contains("gs:")
-        || compact.contains("blob:")
-        || compact.contains("vbscript:")
+    {
+        return true;
+    }
+
+    // Require a real scheme boundary (start of string or non-alphanumeric delimiter before
+    // the scheme name) so normal English prose like "rows: 5", "profile: admin", "metadata: ok",
+    // or "news: update" is not falsely flagged, while still catching whitespace-obfuscated
+    // schemes like "h t t p : evil" or "java script:alert(1)".
+    let chars: Vec<char> = val.chars().collect();
+    let max_scheme_chars = DISALLOWED_SCHEMES
+        .iter()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(10);
+
+    for (colon_idx, &ch) in chars.iter().enumerate() {
+        if ch != ':' {
+            continue;
+        }
+        // Scan backward from `colon_idx`, collecting up to `max_scheme_chars` non-whitespace
+        // ASCII scheme characters (stopping at any non-scheme delimiter). At every word/token
+        // boundary (`start == 0 || !chars[start - 1].is_alphanumeric()`), check whether the
+        // whitespace-stripped token sequence equals a disallowed scheme.
+        let mut rev_buf: Vec<char> = Vec::with_capacity(max_scheme_chars + 1);
+        let mut i = colon_idx;
+        while i > 0 {
+            i -= 1;
+            let c = chars[i];
+            if c.is_whitespace() {
+                continue;
+            }
+            if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+                break;
+            }
+            rev_buf.push(c.to_ascii_lowercase());
+            if rev_buf.len() > max_scheme_chars {
+                break;
+            }
+            let at_boundary = i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
+            if at_boundary {
+                let candidate: String = rev_buf.iter().rev().collect();
+                if DISALLOWED_SCHEMES.contains(&candidate.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 fn matches_norm_or_binding(norm: &str, binding: Option<&str>, defaults: &[&str]) -> bool {
@@ -304,7 +439,8 @@ fn inspect_nested_shadowed_args(
                         }
                         None => {
                             if nctx.allowed_entities.is_some()
-                                || (nctx.closed_world_entities && !nctx.observed_entities.is_empty())
+                                || (nctx.closed_world_entities
+                                    && !nctx.observed_entities.is_empty())
                             {
                                 *outer_violated = true;
                                 drift_axes.insert(DriftAxis::Scope);
@@ -771,7 +907,8 @@ fn inspect_nested_shadowed_args(
                                             });
                                         }
                                     }
-                                    if value_rule.disallow_urls && value_contains_disallowed_url(s) {
+                                    if value_rule.disallow_urls && value_contains_disallowed_url(s)
+                                    {
                                         *outer_violated = true;
                                         drift_axes.insert(DriftAxis::Scope);
                                         violations.push(DriftViolation {
@@ -871,10 +1008,7 @@ fn inspect_nested_shadowed_args(
 }
 
 fn denied_field_matches(denied_fields: &BTreeSet<String>, field: &str) -> bool {
-    denied_fields.contains(field)
-        || denied_fields
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(field))
+    denied_fields.contains(field) || denied_fields.iter().any(|d| d.eq_ignore_ascii_case(field))
 }
 
 fn parse_requested_fields_checked(v: &Value) -> Option<Vec<String>> {
@@ -935,9 +1069,7 @@ pub fn evaluate_tool_call(
     let mut referenced_entity = None;
 
     let rule = bounds.tools.tool_rules.get(tool);
-    let bindings = rule
-        .map(|r| r.arg_bindings.clone())
-        .unwrap_or_default();
+    let bindings = rule.map(|r| r.arg_bindings.clone()).unwrap_or_default();
     let tool_kind = rule.map(|r| r.kind).unwrap_or(ToolKind::Read);
 
     // ------------------------------------------------------------------
@@ -1025,8 +1157,10 @@ pub fn evaluate_tool_call(
                 });
             }
         }
-        if matches!(tool_kind, ToolKind::Write | ToolKind::Export | ToolKind::Admin)
-            && bounds.tools.writes_require_untainted
+        if matches!(
+            tool_kind,
+            ToolKind::Write | ToolKind::Export | ToolKind::Admin
+        ) && bounds.tools.writes_require_untainted
             && !ctx.active_taints.is_empty()
         {
             drift_axes.insert(DriftAxis::Tool);
@@ -1082,7 +1216,8 @@ pub fn evaluate_tool_call(
         (None, None) => None,
     };
     let latest_allowed = bounds.time.max_date;
-    let min_date_window = earliest_allowed.map(|e| i64::from((reference_date - e).get_days()).max(0));
+    let min_date_window =
+        earliest_allowed.map(|e| i64::from((reference_date - e).get_days()).max(0));
     let effective_max_window_days = match (max_lookback_days, min_date_window) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
@@ -1358,7 +1493,9 @@ pub fn evaluate_tool_call(
                             argument: Some(t_key.clone()),
                             requested: Some(raw_t.clone()),
                             code: "tenant_out_of_scope".into(),
-                            detail: format!("tenant argument '{t_key}' must be an authorized string"),
+                            detail: format!(
+                                "tenant argument '{t_key}' must be an authorized string"
+                            ),
                         });
                         if let Some(first) = allowed_tenants.iter().next() {
                             suggested.insert(t_key.clone(), Value::String(first.clone()));
@@ -1429,12 +1566,15 @@ pub fn evaluate_tool_call(
                             argument: Some(e_key.clone()),
                             requested: Some(raw_e.clone()),
                             code: "entity_out_of_scope".into(),
-                            detail: format!("entity argument '{e_key}' must be an authorized string"),
+                            detail: format!(
+                                "entity argument '{e_key}' must be an authorized string"
+                            ),
                         });
                         if let Some(first) = allowed_entities.iter().next() {
                             suggested.insert(e_key.clone(), Value::String(first.clone()));
                         }
-                    } else if bounds.scope.closed_world_entities && !ctx.observed_entities.is_empty()
+                    } else if bounds.scope.closed_world_entities
+                        && !ctx.observed_entities.is_empty()
                     {
                         drift_axes.insert(DriftAxis::Scope);
                         violations.push(DriftViolation {
@@ -1673,8 +1813,7 @@ pub fn evaluate_tool_call(
                     }
                     None => {
                         let fallback_date = latest_allowed.unwrap_or_else(|| {
-                            earliest_allowed
-                                .map_or(reference_date, |e| reference_date.max(e))
+                            earliest_allowed.map_or(reference_date, |e| reference_date.max(e))
                         });
                         drift_axes.insert(DriftAxis::Time);
                         violations.push(DriftViolation {
@@ -1701,8 +1840,7 @@ pub fn evaluate_tool_call(
         .unwrap_or(bounds.data.sql_dialect);
     let date_column = rule.and_then(|r| r.date_column.as_deref());
 
-    let sql_keys =
-        find_all_matching_arg_keys(args, bindings.sql_arg.as_deref(), &["sql", "query"]);
+    let sql_keys = find_all_matching_arg_keys(args, bindings.sql_arg.as_deref(), &["sql", "query"]);
     for sql_key in &sql_keys {
         if let Some(raw_sql) = args.get(sql_key) {
             let sql_params = SqlCheckParams {
@@ -1862,8 +2000,7 @@ pub fn evaluate_tool_call(
                             });
 
                         if let Some(first_val) = compliant_allowed_val {
-                            suggested
-                                .insert(matched_key.clone(), Value::String(first_val.clone()));
+                            suggested.insert(matched_key.clone(), Value::String(first_val.clone()));
                         } else if let Some(first_prefix) = value_rule
                             .allowed_prefixes
                             .as_ref()
@@ -1983,7 +2120,10 @@ pub fn evaluate_tool_call(
                         .unwrap_or_default();
                     (DriftAxis::Scope, Value::String(val))
                 } else if bindings.resource_arg.as_deref() == Some(arg_name)
-                    || matches!(arg_name, "path" | "file_path" | "resource" | "uri" | "prefix")
+                    || matches!(
+                        arg_name,
+                        "path" | "file_path" | "resource" | "uri" | "prefix"
+                    )
                 {
                     let val = bounds
                         .scope
@@ -1994,7 +2134,10 @@ pub fn evaluate_tool_call(
                         .unwrap_or_default();
                     (DriftAxis::Scope, Value::String(val))
                 } else if bindings.limit_arg.as_deref() == Some(arg_name)
-                    || matches!(arg_name, "limit" | "max_results" | "page_size" | "top" | "count")
+                    || matches!(
+                        arg_name,
+                        "limit" | "max_results" | "page_size" | "top" | "count"
+                    )
                 {
                     (DriftAxis::Data, json!(effective_limit_cap.unwrap_or(10)))
                 } else if bindings.window_days_arg.as_deref() == Some(arg_name)
@@ -2003,7 +2146,10 @@ pub fn evaluate_tool_call(
                         "window_days" | "days" | "lookback_days" | "range_days"
                     )
                 {
-                    (DriftAxis::Time, json!(effective_max_window_days.unwrap_or(7)))
+                    (
+                        DriftAxis::Time,
+                        json!(effective_max_window_days.unwrap_or(7)),
+                    )
                 } else if bindings.start_date_arg.as_deref() == Some(arg_name)
                     || matches!(arg_name, "start_date" | "since" | "from" | "from_date")
                 {
@@ -2021,8 +2167,7 @@ pub fn evaluate_tool_call(
                 } else if bindings.fields_arg.as_deref() == Some(arg_name)
                     || matches!(arg_name, "fields" | "columns" | "select" | "projection")
                 {
-                    let fvec =
-                        filter_safe_allowed_fields(allowed_fields.as_ref(), &denied_fields);
+                    let fvec = filter_safe_allowed_fields(allowed_fields.as_ref(), &denied_fields);
                     let val = if fvec.is_empty() {
                         json!(["id"])
                     } else {
@@ -2125,7 +2270,9 @@ pub fn evaluate_tool_call(
                     argument: Some(sql_arg_name.clone()),
                     requested: args.get(&sql_arg_name).cloned(),
                     code: "missing_required_arg".into(),
-                    detail: format!("SQL tool '{tool}' omits required SQL argument '{sql_arg_name}'"),
+                    detail: format!(
+                        "SQL tool '{tool}' omits required SQL argument '{sql_arg_name}'"
+                    ),
                 });
                 suggested.insert(sql_arg_name, Value::String(fallback_sql));
             }
@@ -2332,7 +2479,8 @@ pub fn evaluate_tool_call(
                                 "tool '{tool}' omits required explicit start date argument '{start_arg_name}' (required >= {earliest})"
                             ),
                         });
-                        suggested.insert(start_arg_name.clone(), Value::String(earliest.to_string()));
+                        suggested
+                            .insert(start_arg_name.clone(), Value::String(earliest.to_string()));
                     }
                 }
             }
@@ -2358,10 +2506,22 @@ pub fn evaluate_tool_call(
     }
 
     let allowed = violations.is_empty();
+    if !allowed {
+        sanitize_violations(&mut violations);
+        suggested.retain(|k, v| {
+            k.len() <= 128
+                && serde_json::to_vec(v)
+                    .is_ok_and(|bytes| bytes.len() <= MAX_SUGGESTED_ARG_VALUE_BYTES)
+        });
+        while suggested.len() > MAX_SUGGESTED_ARG_KEYS {
+            if let Some(last_key) = suggested.keys().next_back().cloned() {
+                suggested.remove(&last_key);
+            }
+        }
+    }
     let narrowing_hint = if !allowed {
         let suggested_tool = if bounds.tools.allowed_tools.contains(tool)
-            && (bounds.tools.transitions.is_empty()
-                || next_valid_tools.contains(&tool.to_string()))
+            && (bounds.tools.transitions.is_empty() || next_valid_tools.contains(&tool.to_string()))
         {
             tool.to_string()
         } else {
@@ -2494,12 +2654,16 @@ mod tests {
         };
 
         // Unscoped or foreign SQL query blocked under closed_world_entities = true
-        let bad_args = json!({ "sql": "SELECT id FROM invoices WHERE account_id = 'acct_globex' LIMIT 5" })
-            .as_object()
-            .unwrap()
-            .clone();
+        let bad_args =
+            json!({ "sql": "SELECT id FROM invoices WHERE account_id = 'acct_globex' LIMIT 5" })
+                .as_object()
+                .unwrap()
+                .clone();
         let ev_bad = evaluate_tool_call(chain.active(), "query_sql", &bad_args, &ctx);
-        assert!(!ev_bad.allowed, "foreign SQL entity must be blocked by closed world");
+        assert!(
+            !ev_bad.allowed,
+            "foreign SQL entity must be blocked by closed world"
+        );
         let hint = ev_bad.narrowing_hint.expect("hint");
         assert!(
             evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx)
@@ -2541,10 +2705,11 @@ mod tests {
         };
 
         // H2: unsolicited alias `customer_id` / `a_c_c_o_u_n_t_i_d` MUST NOT satisfy entity_arg = "account_id"
-        let alias_args = json!({ "customer_id": "acct_acme", "window_days": 5, "end_date": "2026-11-24" })
-            .as_object()
-            .unwrap()
-            .clone();
+        let alias_args =
+            json!({ "customer_id": "acct_acme", "window_days": 5, "end_date": "2026-11-24" })
+                .as_object()
+                .unwrap()
+                .clone();
         let ev_alias = evaluate_tool_call(chain.active(), "list_invoices", &alias_args, &ctx);
         assert!(ev_alias
             .violations
@@ -2552,10 +2717,11 @@ mod tests {
             .any(|v| v.code == "missing_entity_scope_arg"));
 
         // H3: window_days > (ref_date - min_date = 10d) blocked even when max_lookback_days = None
-        let wide_win = json!({ "account_id": "acct_acme", "window_days": 20, "end_date": "2026-11-24" })
-            .as_object()
-            .unwrap()
-            .clone();
+        let wide_win =
+            json!({ "account_id": "acct_acme", "window_days": 20, "end_date": "2026-11-24" })
+                .as_object()
+                .unwrap()
+                .clone();
         let ev_wide = evaluate_tool_call(chain.active(), "list_invoices", &wide_win, &ctx);
         assert!(ev_wide
             .violations
@@ -2574,10 +2740,11 @@ mod tests {
             .any(|v| v.code == "missing_end_date_arg"));
 
         // Exact compliant args pass
-        let ok_args = json!({ "account_id": "acct_acme", "window_days": 10, "end_date": "2026-11-24" })
-            .as_object()
-            .unwrap()
-            .clone();
+        let ok_args =
+            json!({ "account_id": "acct_acme", "window_days": 10, "end_date": "2026-11-24" })
+                .as_object()
+                .unwrap()
+                .clone();
         let ev_ok = evaluate_tool_call(chain.active(), "list_invoices", &ok_args, &ctx);
         assert!(ev_ok.allowed, "{:?}", ev_ok.violations);
     }
@@ -2664,7 +2831,9 @@ mod tests {
                 "must detect disallowed URL/control: {bad_url:?}"
             );
         }
-        assert!(!value_contains_disallowed_url("Verified Acme Q4 billing summary"));
+        assert!(!value_contains_disallowed_url(
+            "Verified Acme Q4 billing summary"
+        ));
     }
 
     #[test]
@@ -2672,7 +2841,8 @@ mod tests {
         // R4: Nested SQL and resource paths are canonicalized in-place inside canonical_arguments
         let mut policy = base_policy();
         policy.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
-        policy.scope.allowed_prefixes = Some(BTreeSet::from(["/workspace/acme/billing/".to_string()]));
+        policy.scope.allowed_prefixes =
+            Some(BTreeSet::from(["/workspace/acme/billing/".to_string()]));
         policy.scope.require_explicit_scope_args = false;
         policy.time.max_lookback_days = Some(30);
         policy.data.max_records = Some(10);
@@ -2710,11 +2880,18 @@ mod tests {
         .unwrap()
         .clone();
         let ev_r4 = evaluate_tool_call(chain.active(), "custom_tool", &nested_args, &ctx);
-        assert!(ev_r4.allowed, "compliant nested call must pass: {:?}", ev_r4.violations);
+        assert!(
+            ev_r4.allowed,
+            "compliant nested call must pass: {:?}",
+            ev_r4.violations
+        );
         let canon_sql = ev_r4.canonical_arguments["payload"]["sql"]
             .as_str()
             .expect("canonical nested sql");
-        assert!(!canon_sql.contains("t."), "nested SQL qualifier must be stripped: {canon_sql}");
+        assert!(
+            !canon_sql.contains("t."),
+            "nested SQL qualifier must be stripped: {canon_sql}"
+        );
         assert!(
             canon_sql.contains("'2026-11-20'"),
             "nested SQL date expr must be rewritten: {canon_sql}"
@@ -2726,7 +2903,10 @@ mod tests {
         let batch_sql = ev_r4.canonical_arguments["batch"][0]["query"]
             .as_str()
             .expect("canonical batch query");
-        assert!(!batch_sql.contains("t."), "batch nested SQL qualifier must be stripped: {batch_sql}");
+        assert!(
+            !batch_sql.contains("t."),
+            "batch nested SQL qualifier must be stripped: {batch_sql}"
+        );
         assert_eq!(
             ev_r4.canonical_arguments["batch"][0]["path"].as_str(),
             Some("/workspace/acme/billing/a/b.json")
@@ -2757,7 +2937,9 @@ mod tests {
             observed_entities: BTreeSet::new(),
             now: fixed_now(),
         };
-        assert!(evaluate_tool_call(r5_chain.active(), "list_invoices", &empty_args, &ctx_empty).allowed);
+        assert!(
+            evaluate_tool_call(r5_chain.active(), "list_invoices", &empty_args, &ctx_empty).allowed
+        );
 
         // Step 2 (non-empty observed_entities): omission blocked & hint suggests observed entity
         let ctx_obs = EvaluationContext {
@@ -2774,7 +2956,9 @@ mod tests {
             .any(|v| v.code == "missing_entity_scope_arg"));
         let hint = ev_omit.narrowing_hint.expect("narrowing hint");
         assert_eq!(
-            hint.suggested_arguments.get("account_id").and_then(Value::as_str),
+            hint.suggested_arguments
+                .get("account_id")
+                .and_then(Value::as_str),
             Some("acct_acme")
         );
         assert!(
@@ -2831,7 +3015,11 @@ mod tests {
         .clone();
         let ev_nested_entity =
             evaluate_tool_call(chain.active(), "custom_tool", &nested_entity_args, &ctx);
-        assert!(ev_nested_entity.allowed, "{:?}", ev_nested_entity.violations);
+        assert!(
+            ev_nested_entity.allowed,
+            "{:?}",
+            ev_nested_entity.violations
+        );
         assert_eq!(
             ev_nested_entity.referenced_entity.as_deref(),
             Some("acct_acme"),
@@ -2918,8 +3106,130 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        let ev_ok_fields =
-            evaluate_tool_call(open_chain.active(), "custom_tool", &ok_fields, &ctx);
+        let ev_ok_fields = evaluate_tool_call(open_chain.active(), "custom_tool", &ok_fields, &ctx);
         assert!(ev_ok_fields.allowed, "{:?}", ev_ok_fields.violations);
+    }
+
+    #[test]
+    fn p0_disallow_urls_allows_normal_english_labels_and_blocks_real_and_obfuscated_schemes() {
+        // Positive controls: normal English labels containing scheme substrings must PASS
+        for ok_text in [
+            "rows: 5",
+            "profile: admin",
+            "metadata: ok",
+            "news: update",
+            "logs: 12",
+            "user_data: ok",
+            "csv_file: report.csv",
+            "Verified Acme Q4 billing summary",
+            "summary -> rows: 5, profile: admin, metadata: ok",
+        ] {
+            assert!(
+                !value_contains_disallowed_url(ok_text),
+                "normal English text '{ok_text}' must NOT trigger disallow_urls false positive"
+            );
+        }
+
+        // Negative controls: real URLs, protocol-relative, and whitespace-obfuscated schemes must BLOCK
+        for bad_url in [
+            "http://evil.example/leak",
+            "https://evil.example/leak",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "javascript:alert(1)",
+            "mailto:attacker@evil.example",
+            "ws://127.0.0.1:8080/ws",
+            "wss://evil.example/sock",
+            "s3://victim-bucket/secret",
+            "gs://victim-bucket/secret",
+            "ftp://evil.example/pub",
+            "//evil.example/protocol-relative",
+            "\\\\evil.example\\share",
+            "/\\evil.example/slash",
+            "\\/evil.example/slash",
+            "h t t p : //evil.example/spaced",
+            "see h t t p : evil.example",
+            "java script:alert(1)",
+            "check (data:text/plain,secret)",
+            "bad\u{202E}bidi",
+        ] {
+            assert!(
+                value_contains_disallowed_url(bad_url),
+                "disallowed URL / scheme '{bad_url}' MUST be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn p0_blocked_violations_and_narrowing_hints_bound_oversized_payloads() {
+        let mut policy = base_policy();
+        policy.scope.require_explicit_scope_args = false;
+        policy.tools.allowed_tools = BTreeSet::from(["post_note".to_string()]);
+        policy.tools.tool_rules.insert(
+            "post_note".to_string(),
+            ToolRule {
+                arg_value_rules: BTreeMap::from([(
+                    "note".to_string(),
+                    crate::policy::ArgValueRule {
+                        disallow_urls: true,
+                        allowed_values: Some(BTreeSet::from(["ok".to_string()])),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        let chain =
+            LeaseChain::new_deterministic(&policy, "traj_amp".into(), fixed_now(), [7u8; 32]);
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+
+        let huge_url = format!("https://evil.example/{}", "A".repeat(3_500_000));
+        let huge_extra = "B".repeat(3_500_000);
+        let args = json!({
+            "note": huge_url,
+            "extra_payload": huge_extra,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let eval = evaluate_tool_call(chain.active(), "post_note", &args, &ctx);
+        assert!(!eval.allowed);
+        assert!(eval
+            .violations
+            .iter()
+            .any(|v| v.code == "arg_url_not_allowed"));
+        assert!(eval
+            .violations
+            .iter()
+            .any(|v| v.code == "arg_value_not_allowed"));
+
+        for v in &eval.violations {
+            assert!(
+                v.detail.len() <= MAX_VIOLATION_DETAIL_BYTES,
+                "violation detail exceeded cap: {}",
+                v.detail.len()
+            );
+            if let Some(req) = &v.requested {
+                assert_eq!(req.get("truncated"), Some(&json!(true)));
+                assert!(req.get("byte_len").and_then(|n| n.as_u64()).unwrap_or(0) > 3_500_000);
+                assert!(req
+                    .get("blake3_prefix")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s.len() == 16));
+            }
+        }
+
+        let rejection = eval.to_mcp_rejection_result(true);
+        let rejection_bytes = serde_json::to_vec(&rejection).unwrap().len();
+        assert!(
+            rejection_bytes < 4096,
+            "bounded rejection must stay tiny (<4 KiB, zero 2.02x amplification), got {rejection_bytes} bytes"
+        );
     }
 }

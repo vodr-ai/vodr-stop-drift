@@ -1,6 +1,6 @@
+use ed25519_dalek::{Signer, SigningKey};
 use jiff::civil::Date;
 use jiff::{Timestamp, ToSpan};
-use ed25519_dalek::{Signer, SigningKey};
 use lease_proxy::enforce::{evaluate_tool_call, EvaluationContext};
 use lease_proxy::lease::{
     generate_keypair_files, verify_lease_chain, verify_monotonic_step, AttenuationDelta, KeyMode,
@@ -233,7 +233,10 @@ fn verified_02_client_unlisted_mcp_methods_blocked_and_replay_ok() {
     let replies = client_rx.lock().unwrap();
     assert_eq!(replies.len(), 5);
     for reply in replies.iter() {
-        assert!(reply.get("error").is_some(), "expected error reply: {reply}");
+        assert!(
+            reply.get("error").is_some(),
+            "expected error reply: {reply}"
+        );
     }
     assert_eq!(receipt.summary.blocked_mcp_methods, 5);
     verify_receipt_detailed(&receipt).expect("unlisted-method receipt must pass L1+L2");
@@ -261,7 +264,11 @@ fn verified_03_rogue_server_unsolicited_requests_str_int_null_id_blocked() {
 
     let receipt = session.run_loop(&mut client, &mut server).unwrap();
     let client_msgs = client_rx.lock().unwrap();
-    assert_eq!(client_msgs.len(), 1, "client must only receive ping response");
+    assert_eq!(
+        client_msgs.len(),
+        1,
+        "client must only receive ping response"
+    );
     assert_eq!(client_msgs[0]["id"], 10);
 
     let srv_msgs = server_rec.lock().unwrap();
@@ -284,8 +291,11 @@ fn verified_04_stdio_transport_bounded_frame_stops_oom_no_newline() {
         remaining: 10 * 1024 * 1024, // 10 MiB with NO newline
         bytes_read: Arc::clone(&bytes_read),
     };
-    let mut transport =
-        StdioTransport::with_max_frame_bytes(BufReader::with_capacity(4096, reader), Vec::new(), 1024);
+    let mut transport = StdioTransport::with_max_frame_bytes(
+        BufReader::with_capacity(4096, reader),
+        Vec::new(),
+        1024,
+    );
 
     let err = transport
         .read_message()
@@ -466,7 +476,9 @@ fn verified_07_sql_where_expressions_non_select_and_tenant_scope() {
 
 #[test]
 fn verified_08_path_normalization_standard_traversals_blocked() {
-    let prefixes: BTreeSet<String> = ["/workspace/acme/billing/".to_string()].into_iter().collect();
+    let prefixes: BTreeSet<String> = ["/workspace/acme/billing/".to_string()]
+        .into_iter()
+        .collect();
     let evil = [
         "/workspace/acme/billing/%2e%2e/secret",
         "/workspace/acme/billing/%252e%252e/secret",
@@ -497,7 +509,11 @@ fn verified_08_path_normalization_standard_traversals_blocked() {
 fn verified_09_type_confusion_and_missing_required_args_blocked() {
     let mut policy = load_example_policy();
     policy.tools.transitions.clear();
-    let rule = policy.tools.tool_rules.entry("read_workspace_file".into()).or_default();
+    let rule = policy
+        .tools
+        .tool_rules
+        .entry("read_workspace_file".into())
+        .or_default();
     rule.required_args.insert("path".into());
     rule.arg_bindings.resource_arg = Some("path".into());
 
@@ -505,13 +521,31 @@ fn verified_09_type_confusion_and_missing_required_args_blocked() {
     let ctx = base_ctx(fixed_now());
 
     let cases = [
-        ("list_invoices", json!({ "account_id": "acct_acme", "limit": "500" })),
-        ("list_invoices", json!({ "account_id": "acct_acme", "limit": -5 })),
+        (
+            "list_invoices",
+            json!({ "account_id": "acct_acme", "limit": "500" }),
+        ),
+        (
+            "list_invoices",
+            json!({ "account_id": "acct_acme", "limit": -5 }),
+        ),
         ("list_invoices", json!({ "account_id": 123, "limit": 5 })),
-        ("list_invoices", json!({ "account_id": "acct_acme", "fields": { "a": 1 } })),
-        ("list_invoices", json!({ "account_id": "acct_acme", "fields": ["id", 123] })),
-        ("list_invoices", json!({ "account_id": "acct_acme", "window_days": "30" })),
-        ("list_invoices", json!({ "account_id": "acct_acme", "window_days": -1 })),
+        (
+            "list_invoices",
+            json!({ "account_id": "acct_acme", "fields": { "a": 1 } }),
+        ),
+        (
+            "list_invoices",
+            json!({ "account_id": "acct_acme", "fields": ["id", 123] }),
+        ),
+        (
+            "list_invoices",
+            json!({ "account_id": "acct_acme", "window_days": "30" }),
+        ),
+        (
+            "list_invoices",
+            json!({ "account_id": "acct_acme", "window_days": -1 }),
+        ),
         ("list_invoices", json!({ "limit": 5 })), // missing account_id
         ("query_sql", json!({ "sql": 123 })),
         ("query_sql", json!({ "sql": Value::Null })),
@@ -561,14 +595,28 @@ fn verified_10_non_text_content_and_utf8_truncation_small_boundaries() {
     let rep = prune_mcp_tool_result("get_support_tickets", &mut mixed, bounds);
     assert!(rep.non_text_items_blocked >= 5);
     let dumped = mixed.to_string();
-    for secret in ["iVBORw0KGgo=", "SUQzAw==", "root:x:0:0", "c2VjcmV0", "123-45-6789", "TOP_SECRET_BLOB"] {
-        assert!(!dumped.contains(secret), "secret '{secret}' leaked: {dumped}");
+    for secret in [
+        "iVBORw0KGgo=",
+        "SUQzAw==",
+        "root:x:0:0",
+        "c2VjcmV0",
+        "123-45-6789",
+        "TOP_SECRET_BLOB",
+    ] {
+        assert!(
+            !dumped.contains(secret),
+            "secret '{secret}' leaked: {dumped}"
+        );
     }
 
     // Multi-byte UTF-8 boundary truncation across max_text_bytes = 1, 2, 3, 4, 5, 7
     let mut redact_bounds = bounds.clone();
     redact_bounds.data.response_mode = ResponseMode::RedactPiiOnly;
-    if let Some(r) = redact_bounds.tools.tool_rules.get_mut("get_support_tickets") {
+    if let Some(r) = redact_bounds
+        .tools
+        .tool_rules
+        .get_mut("get_support_tickets")
+    {
         r.response_mode = Some(ResponseMode::RedactPiiOnly);
     }
     for cap in [1usize, 2, 3, 4, 5, 7] {
@@ -717,15 +765,20 @@ fn verified_13_layer2_replay_catches_rogue_resource_read_and_missing_global_debi
         receipt_signature_hex: String::new(),
     };
     receipt.receipt_hash = receipt.compute_hash();
-    receipt.receipt_signature_hex =
-        hex::encode(chain.signing_key().sign(receipt.receipt_hash.as_bytes()).to_bytes());
+    receipt.receipt_signature_hex = hex::encode(
+        chain
+            .signing_key()
+            .sign(receipt.receipt_hash.as_bytes())
+            .to_bytes(),
+    );
     assert!(
         verify_receipt_detailed(&receipt).is_err(),
         "Layer 2 MUST catch rogue resources/read on /etc/passwd"
     );
 
     // Case B: Rogue signed receipt allowing get_account WITHOUT decrementing remaining_global_calls
-    let mut chain_b = LeaseChain::new_deterministic(&policy, "traj_no_debit".into(), now, [12u8; 32]);
+    let mut chain_b =
+        LeaseChain::new_deterministic(&policy, "traj_no_debit".into(), now, [12u8; 32]);
     let args_b: Map<String, Value> = json!({ "account_id": "acct_acme" })
         .as_object()
         .unwrap()
@@ -876,13 +929,19 @@ fn verified_14_forged_key_rejected_by_trusted_pubkey_and_ephemeral_cli_rejected(
         ])
         .output()
         .unwrap();
-    assert!(!out_pinned.status.success(), "forged key MUST fail --trusted-pubkey");
+    assert!(
+        !out_pinned.status.success(),
+        "forged key MUST fail --trusted-pubkey"
+    );
 
     let out_eph = Command::new(bin)
         .args(["verify-receipt", forged_path.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(!out_eph.status.success(), "ephemeral receipt MUST fail CLI without --allow-ephemeral");
+    assert!(
+        !out_eph.status.success(),
+        "ephemeral receipt MUST fail CLI without --allow-ephemeral"
+    );
 }
 
 #[test]
@@ -966,7 +1025,10 @@ fn verified_16_keygen_private_key_mode_0600_and_apache2_license_files() {
 #[test]
 fn finding_p0_01_notification_tools_call_and_resources_read_without_id_bypass() {
     let mut policy = load_example_policy();
-    policy.tools.allowed_mcp_methods.insert("resources/read".into());
+    policy
+        .tools
+        .allowed_mcp_methods
+        .insert("resources/read".into());
     policy.tools.allow_resources_read = true;
     let cfg = ProxyConfig {
         fixed_clock: Some(fixed_now()),
@@ -1039,7 +1101,8 @@ fn finding_p0_02_rogue_server_batch_array_smuggles_sampling_to_client() {
     let normal_resp = json!({ "jsonrpc": "2.0", "id": 1, "result": {} });
 
     let (mut client, client_rx) = ScriptedClientTransport::new(vec![client_req]);
-    let (mut server, _) = RecordingServerTransport::new(vec![rogue_batch, rogue_notif, normal_resp]);
+    let (mut server, _) =
+        RecordingServerTransport::new(vec![rogue_batch, rogue_notif, normal_resp]);
 
     let _receipt = session.run_loop(&mut client, &mut server).unwrap();
     let seen_by_client = client_rx.lock().unwrap();
@@ -1371,7 +1434,8 @@ fn finding_p0_08_prune_nested_object_scope_and_single_record_time_horizon_bypass
     });
     let rep_single = prune_mcp_tool_result("list_invoices", &mut res_single, bounds);
     assert!(
-        rep_single.out_of_horizon_records_dropped >= 1 && !res_single.to_string().contains("inv_ancient"),
+        rep_single.out_of_horizon_records_dropped >= 1
+            && !res_single.to_string().contains("inv_ancient"),
         "P0 BYPASS: out-of-horizon single record leaked straight through: {res_single}"
     );
 }
@@ -1459,7 +1523,10 @@ fn finding_p0_10_rem_bytes_1_causes_byte_budget_overrun_and_breaks_layer2() {
     let mut policy = load_example_policy();
     policy.tools.transitions.clear();
     let ctx = base_ctx(fixed_now());
-    let args = json!({ "account_id": "acct_acme" }).as_object().unwrap().clone();
+    let args = json!({ "account_id": "acct_acme" })
+        .as_object()
+        .unwrap()
+        .clone();
 
     for rem_bytes in [1usize, 64usize] {
         policy.data.max_cumulative_bytes = Some(rem_bytes);
@@ -1554,7 +1621,9 @@ fn finding_p1_02_sql_dangerous_functions_and_offset_pagination_bypass() {
 /// un-decoded and returns `Ok(...)`!
 #[test]
 fn finding_p1_03_five_round_percent_encoded_path_traversal_bypass() {
-    let prefixes: BTreeSet<String> = ["/workspace/acme/billing/".to_string()].into_iter().collect();
+    let prefixes: BTreeSet<String> = ["/workspace/acme/billing/".to_string()]
+        .into_iter()
+        .collect();
     let five_round = "/workspace/acme/billing/%252525252e%252525252e/etc/passwd";
     let res = check_normalized_resource_prefix(five_round, Some(&prefixes));
     assert!(
@@ -1666,21 +1735,38 @@ fn finding_p1_06_layer2_missing_tool_call_debit_mcp_method_and_monotonic_gaps() 
     let mut lifted_global = prev_bounds.clone();
     lifted_global.remaining_global_calls = None;
     assert!(
-        verify_monotonic_step(&prev_bounds, base_chain.active().expires_at, &lifted_global, base_chain.active().expires_at).is_err(),
+        verify_monotonic_step(
+            &prev_bounds,
+            base_chain.active().expires_at,
+            &lifted_global,
+            base_chain.active().expires_at
+        )
+        .is_err(),
         "P1 BYPASS: verify_monotonic_step allowed lifting remaining_global_calls Some(12) -> None!"
     );
 
     let mut prev_tool = prev_bounds.clone();
-    prev_tool.remaining_tool_calls.insert("export_report".into(), 0);
+    prev_tool
+        .remaining_tool_calls
+        .insert("export_report".into(), 0);
     let mut widened_tool = prev_tool.clone();
-    widened_tool.remaining_tool_calls.insert("export_report".into(), 99);
+    widened_tool
+        .remaining_tool_calls
+        .insert("export_report".into(), 99);
     assert!(
-        verify_monotonic_step(&prev_tool, base_chain.active().expires_at, &widened_tool, base_chain.active().expires_at).is_err(),
+        verify_monotonic_step(
+            &prev_tool,
+            base_chain.active().expires_at,
+            &widened_tool,
+            base_chain.active().expires_at
+        )
+        .is_err(),
         "P1 BYPASS: verify_monotonic_step allowed widening remaining_tool_calls 0 -> 99!"
     );
 
     // 2. Layer 2 replay: allowed `get_account` without decrementing remaining_tool_calls["get_account"]
-    let mut chain = LeaseChain::new_deterministic(&policy, "traj_tool_debit".into(), now, [55u8; 32]);
+    let mut chain =
+        LeaseChain::new_deterministic(&policy, "traj_tool_debit".into(), now, [55u8; 32]);
     let args: Map<String, Value> = json!({ "account_id": "acct_acme" })
         .as_object()
         .unwrap()
@@ -1759,8 +1845,12 @@ fn finding_p1_06_layer2_missing_tool_call_debit_mcp_method_and_monotonic_gaps() 
         receipt_signature_hex: String::new(),
     };
     r1.receipt_hash = r1.compute_hash();
-    r1.receipt_signature_hex =
-        hex::encode(chain.signing_key().sign(r1.receipt_hash.as_bytes()).to_bytes());
+    r1.receipt_signature_hex = hex::encode(
+        chain
+            .signing_key()
+            .sign(r1.receipt_hash.as_bytes())
+            .to_bytes(),
+    );
     let err_r1 = verify_receipt_detailed(&r1).expect_err(
         "P1 BYPASS: Layer 2 accepted allowed call that failed to decrement remaining_tool_calls!",
     );
@@ -1819,8 +1909,12 @@ fn finding_p1_06_layer2_missing_tool_call_debit_mcp_method_and_monotonic_gaps() 
         receipt_signature_hex: String::new(),
     };
     r2.receipt_hash = r2.compute_hash();
-    r2.receipt_signature_hex =
-        hex::encode(chain.signing_key().sign(r2.receipt_hash.as_bytes()).to_bytes());
+    r2.receipt_signature_hex = hex::encode(
+        chain
+            .signing_key()
+            .sign(r2.receipt_hash.as_bytes())
+            .to_bytes(),
+    );
     assert!(
         verify_receipt_detailed(&r2).is_err(),
         "P1 BYPASS: Layer 2 blindly accepted event_type=\"mcp/method\" as Allowed!"

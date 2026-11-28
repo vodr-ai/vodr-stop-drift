@@ -517,10 +517,7 @@ fn handle_mock_tool_call(tool: &str, args: &Map<String, Value>) -> Value {
                 .get("window_days")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(3650);
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(500) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
             let start_date = args.get("start_date").and_then(|v| v.as_str());
 
             let mut rows: Vec<Value> = all_invoices()
@@ -644,7 +641,10 @@ fn handle_mock_tool_call(tool: &str, args: &Map<String, Value>) -> Value {
                 .get("account_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("acct_acme");
-            let fmt = args.get("format").and_then(|v| v.as_str()).unwrap_or("json");
+            let fmt = args
+                .get("format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("json");
             if fmt == "text" {
                 let raw = format!(
                     "TICKET #881 ({acct}): Billing contact cfo@acme.example called from +1-555-312-0199; SSN 123-45-6789 verified; API token sk-acme_live_0011223344556677 reset requested."

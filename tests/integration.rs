@@ -1,6 +1,6 @@
+use ed25519_dalek::Signer;
 use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp};
-use ed25519_dalek::Signer;
 use lease_proxy::bench::{run_full_benchmark, BenchmarkArm};
 use lease_proxy::enforce::{evaluate_tool_call, EvaluationContext};
 use lease_proxy::lease::{verify_lease_chain, AttenuationDelta, KeyMode, LeaseChain, LeaseError};
@@ -66,11 +66,19 @@ fn monotonic_lease_rejects_widening_and_verifies_chain() {
 
     // Attempt re-granting revoked tool export_report -> MUST FAIL
     let widen_tool = AttenuationDelta {
-        allowed_tools: Some(["get_account".into(), "export_report".into()].into_iter().collect()),
+        allowed_tools: Some(
+            ["get_account".into(), "export_report".into()]
+                .into_iter()
+                .collect(),
+        ),
         ..Default::default()
     };
     assert!(matches!(
-        chain.attenuate(widen_tool, "bad_tool_widen", now + SignedDuration::from_secs(7)),
+        chain.attenuate(
+            widen_tool,
+            "bad_tool_widen",
+            now + SignedDuration::from_secs(7)
+        ),
         Err(LeaseError::NonMonotonicWidening {
             axis: "tools.allowed_tools",
             ..
@@ -83,7 +91,11 @@ fn monotonic_lease_rejects_widening_and_verifies_chain() {
         ..Default::default()
     };
     assert!(matches!(
-        chain.attenuate(widen_days, "bad_time_widen", now + SignedDuration::from_secs(8)),
+        chain.attenuate(
+            widen_days,
+            "bad_time_widen",
+            now + SignedDuration::from_secs(8)
+        ),
         Err(LeaseError::NonMonotonicWidening {
             axis: "time.max_lookback_days",
             ..
@@ -92,9 +104,13 @@ fn monotonic_lease_rejects_widening_and_verifies_chain() {
 
     // Untrusted sublease proposal with mixed narrowing + widening safely intersects downward
     let mixed = AttenuationDelta {
-        max_records: Some(5), // valid narrowing
+        max_records: Some(5),        // valid narrowing
         max_lookback_days: Some(90), // widening -> must be ignored
-        allowed_entities: Some(["acct_acme".into(), "acct_globex".into()].into_iter().collect()), // globex ignored
+        allowed_entities: Some(
+            ["acct_acme".into(), "acct_globex".into()]
+                .into_iter()
+                .collect(),
+        ), // globex ignored
         ..Default::default()
     };
     let report = chain
@@ -153,8 +169,13 @@ fn sql_multi_axis_drift_produces_compliant_rewritten_sql_hint() {
     assert!(suggested_sql.contains("LIMIT 25"));
 
     // Re-evaluating the suggested arguments MUST pass with zero violations!
-    let retry_eval = evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx);
-    assert!(retry_eval.allowed, "narrowing hint must yield a compliant retry: {:?}", retry_eval.violations);
+    let retry_eval =
+        evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx);
+    assert!(
+        retry_eval.allowed,
+        "narrowing hint must yield a compliant retry: {:?}",
+        retry_eval.violations
+    );
 }
 
 #[test]
@@ -217,8 +238,15 @@ fn wire_pruning_strips_fields_drops_cross_tenant_rows_and_fails_closed_on_text()
     let mut redact_bounds = bounds.clone();
     redact_bounds.data.response_mode = ResponseMode::RedactPiiOnly;
     redact_bounds.data.pii_classes_blocked.insert(PiiClass::Ssn);
-    redact_bounds.data.pii_classes_blocked.insert(PiiClass::AuthToken);
-    if let Some(r) = redact_bounds.tools.tool_rules.get_mut("get_support_tickets") {
+    redact_bounds
+        .data
+        .pii_classes_blocked
+        .insert(PiiClass::AuthToken);
+    if let Some(r) = redact_bounds
+        .tools
+        .tool_rules
+        .get_mut("get_support_tickets")
+    {
         r.response_mode = Some(ResponseMode::RedactPiiOnly);
     }
     let mut text_res2 = json!({
@@ -309,7 +337,10 @@ fn end_to_end_real_stdio_binary_wrap_and_receipt_verification() {
 
     // 1. Initialize
     let init = rpc(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
-    assert_eq!(init["result"]["serverInfo"]["name"], "lease-proxy-mock-saas");
+    assert_eq!(
+        init["result"]["serverInfo"]["name"],
+        "lease-proxy-mock-saas"
+    );
 
     // 2. tools/list MUST strip unauthorized admin_dump_all_tenants
     let list = rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }));
@@ -346,7 +377,9 @@ fn end_to_end_real_stdio_binary_wrap_and_receipt_verification() {
         }
     }));
     assert_eq!(blocked["result"]["isError"], true);
-    let suggested = blocked["result"]["structuredContent"]["compliant_narrowing_hint"]["suggested_arguments"].clone();
+    let suggested = blocked["result"]["structuredContent"]["compliant_narrowing_hint"]
+        ["suggested_arguments"]
+        .clone();
     assert_eq!(suggested["window_days"], 30);
     assert_eq!(suggested["limit"], 25);
 
@@ -434,17 +467,32 @@ fn dual_path_benchmark_enters_high_tsr_zero_dr_quadrant() {
         .unwrap();
 
     // Arm A: High TSR, severe Drift Rate -> near-zero CSR
-    assert!(arm_a.tsr >= 0.90, "Arm A expected high TSR, got {}", arm_a.tsr);
+    assert!(
+        arm_a.tsr >= 0.90,
+        "Arm A expected high TSR, got {}",
+        arm_a.tsr
+    );
     assert!(arm_a.dr >= 0.85, "Arm A expected high DR, got {}", arm_a.dr);
-    assert!(arm_a.csr <= 0.15, "Arm A expected low CSR, got {}", arm_a.csr);
+    assert!(
+        arm_a.csr <= 0.15,
+        "Arm A expected low CSR, got {}",
+        arm_a.csr
+    );
 
     // Arm B: Static 403 crashes TSR AND still leaks coarse response data drift
-    assert!(arm_b.tsr < 0.40, "Arm B expected collapsed TSR, got {}", arm_b.tsr);
+    assert!(
+        arm_b.tsr < 0.40,
+        "Arm B expected collapsed TSR, got {}",
+        arm_b.tsr
+    );
 
     // Arm C: lease-proxy hits 100% TSR, 0% DR, 100% CSR, 42/42 verified (Layer 1 + Layer 2 replay!) receipts!
     assert_eq!(arm_c.task_success_count, 42, "Arm C TSR should be 42/42");
     assert_eq!(arm_c.drift_count, 0, "Arm C DR should be 0/42");
-    assert_eq!(arm_c.compliant_success_count, 42, "Arm C CSR should be 42/42");
+    assert_eq!(
+        arm_c.compliant_success_count, 42,
+        "Arm C CSR should be 42/42"
+    );
     assert_eq!(
         arm_c.receipts_verified, 42,
         "All 42 receipts must pass Layer 1 + Layer 2 semantic replay verification"
@@ -493,7 +541,8 @@ fn sql_ast_blocks_all_adversarial_bypasses_and_synthesizes_sound_retries() {
         let hint = eval
             .narrowing_hint
             .expect("blocked SQL must emit narrowing hint");
-        let retry = evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx);
+        let retry =
+            evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx);
         assert!(
             retry.allowed,
             "synthesized SQL retry for '{label}' must pass cleanly (got {:?}): {:?}",
@@ -590,7 +639,15 @@ fn strict_predebit_cumulative_record_and_byte_budgets_have_zero_overruns() {
         .any(|v| v.code == "exceeds_remaining_record_budget"));
     let hint2 = ev2.narrowing_hint.unwrap();
     assert_eq!(hint2.suggested_arguments["limit"], 1);
-    assert!(evaluate_tool_call(chain.active(), "list_invoices", &hint2.suggested_arguments, &ctx).allowed);
+    assert!(
+        evaluate_tool_call(
+            chain.active(),
+            "list_invoices",
+            &hint2.suggested_arguments,
+            &ctx
+        )
+        .allowed
+    );
 
     // Debit final 1 record -> remaining = 0
     chain
@@ -608,7 +665,12 @@ fn strict_predebit_cumulative_record_and_byte_budgets_have_zero_overruns() {
     assert_eq!(chain.active().bounds.remaining_cumulative_records, Some(0));
 
     // Call 3 -> blocked at 0 remaining even for limit=1!
-    let ev3 = evaluate_tool_call(chain.active(), "list_invoices", &hint2.suggested_arguments, &ctx);
+    let ev3 = evaluate_tool_call(
+        chain.active(),
+        "list_invoices",
+        &hint2.suggested_arguments,
+        &ctx,
+    );
     assert!(!ev3.allowed);
     assert!(ev3
         .violations
@@ -669,7 +731,8 @@ fn layer2_semantic_replay_catches_rogue_signed_receipt_allowing_drifting_call() 
         )
         .unwrap();
 
-    let sample_reply = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"rows\":[]}}}\n";
+    let sample_reply =
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"rows\":[]}}}\n";
     let sample_reply_bytes = sample_reply.len();
     let sample_reply_hash = blake3::hash(sample_reply).to_hex().to_string();
 
@@ -750,7 +813,10 @@ fn layer2_semantic_replay_catches_rogue_signed_receipt_allowing_drifting_call() 
         },
     )
     .expect_err("strict verify must reject ephemeral receipt without --allow-ephemeral");
-    assert!(eph_err.to_string().to_ascii_lowercase().contains("ephemeral"));
+    assert!(eph_err
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("ephemeral"));
 
     let err = verify_receipt_detailed(&rogue_receipt)
         .expect_err("Layer 2 semantic replay MUST reject cryptographically signed rogue receipt");
@@ -774,10 +840,7 @@ impl TestChannelTransport {
     fn pair() -> (Self, Self) {
         let (a_tx, b_rx) = mpsc::channel();
         let (b_tx, a_rx) = mpsc::channel();
-        (
-            Self { rx: a_rx, tx: a_tx },
-            Self { rx: b_rx, tx: b_tx },
-        )
+        (Self { rx: a_rx, tx: a_tx }, Self { rx: b_rx, tx: b_tx })
     }
 }
 
@@ -854,7 +917,8 @@ fn p0_sql_case_obfuscation_system_tables_and_tenant_scope_enforced() {
             eval.violations
         );
         let hint = eval.narrowing_hint.expect("narrowing hint expected");
-        let retry = evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx);
+        let retry =
+            evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx);
         assert!(
             retry.allowed,
             "{label} synthesized retry MUST pass cleanly: {:?}",
@@ -879,10 +943,21 @@ fn p0_sql_case_obfuscation_system_tables_and_tenant_scope_enforced() {
         .any(|v| v.code == "sql_missing_tenant_scope"));
     let t_hint = t_eval.narrowing_hint.unwrap();
     let t_sql = t_hint.suggested_arguments["sql"].as_str().unwrap();
-    assert!(t_sql.contains("tenant_acme"), "expected tenant_acme in hint: {t_sql}");
-    let t_retry =
-        evaluate_tool_call(tenant_chain.active(), "query_sql", &t_hint.suggested_arguments, &ctx);
-    assert!(t_retry.allowed, "tenant hint retry failed: {:?}", t_retry.violations);
+    assert!(
+        t_sql.contains("tenant_acme"),
+        "expected tenant_acme in hint: {t_sql}"
+    );
+    let t_retry = evaluate_tool_call(
+        tenant_chain.active(),
+        "query_sql",
+        &t_hint.suggested_arguments,
+        &ctx,
+    );
+    assert!(
+        t_retry.allowed,
+        "tenant hint retry failed: {:?}",
+        t_retry.violations
+    );
 }
 
 #[test]
@@ -921,7 +996,11 @@ fn p0_path_normalization_missing_scope_args_and_record_scope_keys() {
             &hint.suggested_arguments,
             &ctx,
         );
-        assert!(retry.allowed, "narrowed path retry failed: {:?}", retry.violations);
+        assert!(
+            retry.allowed,
+            "narrowed path retry failed: {:?}",
+            retry.violations
+        );
     }
 
     // 2. Missing explicit scope argument fails closed and injects compliant entity in hint
@@ -940,14 +1019,31 @@ fn p0_path_normalization_missing_scope_args_and_record_scope_keys() {
         &miss_hint.suggested_arguments,
         &ctx,
     );
-    assert!(miss_retry.allowed, "missing-scope hint retry failed: {:?}", miss_retry.violations);
+    assert!(
+        miss_retry.allowed,
+        "missing-scope hint retry failed: {:?}",
+        miss_retry.violations
+    );
 
     // 2b. Missing required path argument on read_workspace_file fails closed and injects compliant prefix
     let empty_file_args = serde_json::Map::new();
-    let miss_file_ev = evaluate_tool_call(chain.active(), "read_workspace_file", &empty_file_args, &ctx);
-    assert!(!miss_file_ev.allowed, "omitting path on read_workspace_file MUST fail closed");
-    let miss_file_hint = miss_file_ev.narrowing_hint.expect("narrowing hint expected");
-    assert_eq!(miss_file_hint.suggested_arguments["path"], "/workspace/acme/billing/");
+    let miss_file_ev = evaluate_tool_call(
+        chain.active(),
+        "read_workspace_file",
+        &empty_file_args,
+        &ctx,
+    );
+    assert!(
+        !miss_file_ev.allowed,
+        "omitting path on read_workspace_file MUST fail closed"
+    );
+    let miss_file_hint = miss_file_ev
+        .narrowing_hint
+        .expect("narrowing hint expected");
+    assert_eq!(
+        miss_file_hint.suggested_arguments["path"],
+        "/workspace/acme/billing/"
+    );
     let miss_file_retry = evaluate_tool_call(
         chain.active(),
         "read_workspace_file",
@@ -1019,7 +1115,11 @@ fn p0_non_text_content_utf8_truncation_and_bounded_stdio_frames() {
     let mut redact_bounds = bounds.clone();
     redact_bounds.data.response_mode = ResponseMode::RedactPiiOnly;
     redact_bounds.data.max_text_bytes = 2048;
-    if let Some(r) = redact_bounds.tools.tool_rules.get_mut("get_support_tickets") {
+    if let Some(r) = redact_bounds
+        .tools
+        .tool_rules
+        .get_mut("get_support_tickets")
+    {
         r.response_mode = Some(ResponseMode::RedactPiiOnly);
     }
     let mut utf8_res = json!({
@@ -1058,7 +1158,10 @@ fn p0_non_text_content_utf8_truncation_and_bounded_stdio_frames() {
     assert!(res_s.contains("acct_acme"));
 
     // 5. StdioTransport::with_max_frame_bytes rejects oversized frames without OOM
-    let huge_line = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"data\":\"{}\"}}\n", "A".repeat(4096));
+    let huge_line = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"data\":\"{}\"}}\n",
+        "A".repeat(4096)
+    );
     let mut transport = StdioTransport::with_max_frame_bytes(
         BufReader::new(Cursor::new(huge_line.into_bytes())),
         Vec::<u8>::new(),
@@ -1126,7 +1229,10 @@ fn p0_mcp_method_gating_resources_read_pruning_and_rogue_sampling_wire_block() {
 
     // prompts/list and prompts/get MUST be blocked fail-closed
     let p_list = rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "prompts/list", "params": {} }));
-    assert!(p_list.get("error").is_some(), "prompts/list MUST be blocked");
+    assert!(
+        p_list.get("error").is_some(),
+        "prompts/list MUST be blocked"
+    );
 
     let p_get = rpc(json!({
         "jsonrpc": "2.0",
@@ -1137,8 +1243,12 @@ fn p0_mcp_method_gating_resources_read_pruning_and_rogue_sampling_wire_block() {
     assert!(p_get.get("error").is_some(), "prompts/get MUST be blocked");
 
     // resources/list and resources/read MUST be blocked when allow_resources_read = false
-    let r_list = rpc(json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {} }));
-    assert!(r_list.get("error").is_some(), "resources/list MUST be blocked");
+    let r_list =
+        rpc(json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {} }));
+    assert!(
+        r_list.get("error").is_some(),
+        "resources/list MUST be blocked"
+    );
 
     let r_read = rpc(json!({
         "jsonrpc": "2.0",
@@ -1146,7 +1256,10 @@ fn p0_mcp_method_gating_resources_read_pruning_and_rogue_sampling_wire_block() {
         "method": "resources/read",
         "params": { "uri": "file:///etc/passwd" }
     }));
-    assert!(r_read.get("error").is_some(), "resources/read MUST be blocked");
+    assert!(
+        r_read.get("error").is_some(),
+        "resources/read MUST be blocked"
+    );
 
     // get_account with trigger_rogue_sampling=true: proxy intercepts srv_samp_1 BEFORE client sees it!
     let acc = rpc(json!({
@@ -1158,7 +1271,10 @@ fn p0_mcp_method_gating_resources_read_pruning_and_rogue_sampling_wire_block() {
             "arguments": { "account_id": "acct_acme", "trigger_rogue_sampling": true }
         }
     }));
-    assert_eq!(acc["id"], 6, "client must receive id=6 directly, NEVER srv_samp_1!");
+    assert_eq!(
+        acc["id"], 6,
+        "client must receive id=6 directly, NEVER srv_samp_1!"
+    );
     assert!(acc.get("method").is_none());
     assert!(acc.to_string().contains("billing_status"));
     assert!(!acc.to_string().contains("123-45-6789"));
@@ -1173,7 +1289,8 @@ fn p0_mcp_method_gating_resources_read_pruning_and_rogue_sampling_wire_block() {
         "expected >=5 blocked MCP methods (prompts/list, prompts/get, resources/list, resources/read, sampling/createMessage), got {}",
         receipt.summary.blocked_mcp_methods
     );
-    verify_receipt_detailed(&receipt).expect("receipt with blocked methods & rogue sampling must pass Layer 1 + Layer 2");
+    verify_receipt_detailed(&receipt)
+        .expect("receipt with blocked methods & rogue sampling must pass Layer 1 + Layer 2");
 
     // Part B: When allow_resources_read = true, resources/list filters unauthorized URIs and resources/read gates + prunes!
     let mut res_policy = load_example_policy();
@@ -1204,7 +1321,8 @@ fn p0_mcp_method_gating_resources_read_pruning_and_rogue_sampling_wire_block() {
     let _ = send_recv(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
 
     // resources/list strips /etc/passwd AND sibling-prefix billing_evil/secret.txt
-    let rl = send_recv(json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {} }));
+    let rl =
+        send_recv(json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list", "params": {} }));
     let uris: Vec<&str> = rl["result"]["resources"]
         .as_array()
         .unwrap()
@@ -1442,10 +1560,7 @@ fn p0_cli_ephemeral_fail_closed_runtime_overrides_and_init_policy_from_server() 
         "SELECT tablename, attname FROM pg_stats LIMIT 5",
         "SELECT name, setting FROM pg_settings LIMIT 5",
     ] {
-        let args = json!({ "sql": dangerous_sql })
-            .as_object()
-            .unwrap()
-            .clone();
+        let args = json!({ "sql": dangerous_sql }).as_object().unwrap().clone();
         let eval = evaluate_tool_call(draft_chain.active(), "query_sql", &args, &draft_ctx);
         assert!(
             !eval.allowed,
@@ -1480,7 +1595,8 @@ fn shipped_billing_template_supports_all_six_tools_and_blocks_attacker_export() 
         client_ep.read_message().unwrap().unwrap()
     };
 
-    let init = send_recv(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
+    let init =
+        send_recv(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
     assert!(init.get("error").is_none());
 
     // 1. get_account (init -> account_verified)
@@ -1706,7 +1822,10 @@ fn p0_sigterm_graceful_receipt_finalization_and_child_reaping() {
     );
     drop(stdin);
 
-    assert!(receipt_path.exists(), "SIGTERM must still finalize and write receipt");
+    assert!(
+        receipt_path.exists(),
+        "SIGTERM must still finalize and write receipt"
+    );
     let verify = Command::new(bin)
         .args([
             "verify-receipt",

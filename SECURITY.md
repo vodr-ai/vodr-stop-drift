@@ -4,21 +4,20 @@
 
 | Version | Supported Platforms | Security Updates |
 | :--- | :--- | :--- |
-| `0.2.x` | macOS (`arm64`), Linux (`x86_64`, `aarch64`) | Supported |
+| `0.2.x` | macOS (`arm64`), Linux (`x86_64`, `aarch64` cross-built) | Supported |
 | `< 0.2.0` | — | Unsupported |
 
 > **Note:** Windows is unsupported in `v0.2.0`. On macOS, building from source is recommended until Developer ID code signing is provisioned.
 
 ## Reporting a Vulnerability
 
-Please **do not** report security vulnerabilities through public GitHub issues, discussions, or pull requests.
+Please **do not** report security vulnerabilities through public issues, discussions, or pull requests.
 
-Use either of the following private channels:
+Report vulnerabilities privately via email:
 
-1. **GitHub Private Vulnerability Reporting (preferred):**
-   <https://github.com/vodr-ai/vodr-stop-drift/security/advisories/new>
-2. **Email:**
-   `security@vodr.ai`
+- **Primary security contact:** `security@vodr.ai`
+
+*(GitHub Private Vulnerability Reporting will be enabled and listed here once the repository is public.)*
 
 ### What to Include
 
@@ -28,9 +27,9 @@ To help us reproduce and remediate issues quickly, please include:
 - Minimal policy TOML and reproduction input (SQL query, JSON-RPC frame, or receipt JSON).
 - Target OS, Rust toolchain version, and commit SHA or release tag.
 
-### Response Expectations
+### Response Process
 
-- We aim to acknowledge private reports within **2 business days** and provide an initial triage assessment and remediation timeline within **5 business days**.
+- Reports sent to `security@vodr.ai` are reviewed on a best-effort basis; we aim to acknowledge receipt promptly and follow up with triage findings once reproduced.
 - We coordinate disclosure with reporters and credit researchers who wish to be acknowledged once a fix is released.
 
 ## Scope & Threat Model

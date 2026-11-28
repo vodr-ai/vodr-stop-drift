@@ -1,4 +1,6 @@
-use crate::enforce::{evaluate_tool_call, DriftViolation, EvaluationContext};
+use crate::enforce::{
+    bound_error_snippet, evaluate_tool_call, sanitize_violations, DriftViolation, EvaluationContext,
+};
 use crate::lease::{ActiveBounds, AttenuationDelta, KeyMode, LeaseChain};
 use crate::policy::{
     check_normalized_resource_prefix, DriftAxis, PiiClass, PolicyError, PolicySpec,
@@ -8,12 +10,10 @@ use crate::prune::{
     is_luhn_credit_card_number, prune_mcp_resource_result_with_observed,
     prune_mcp_tool_result_with_observed, redact_pii_string, truncate_utf8_bytes,
 };
-use crate::state::{
-    ComplianceReceipt, EventDecision, StateError, TrajectoryLedger, WireReplyMeta,
-};
+use crate::state::{ComplianceReceipt, EventDecision, StateError, TrajectoryLedger, WireReplyMeta};
 use crate::transport::{JsonRpcTransport, StdioTransport};
-use jiff::Timestamp;
 use ed25519_dalek::SigningKey;
+use jiff::Timestamp;
 use serde_json::{json, Map, Value};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use std::collections::BTreeSet;
@@ -338,8 +338,8 @@ fn count_json_records_readonly(val: &Value, depth: usize) -> usize {
                 for (k, v) in map {
                     if COLLECTION_WRAPPER_KEYS.contains(&k.as_str()) && v.is_array() {
                         saw_wrapper = true;
-                        wrapper_total = wrapper_total
-                            .saturating_add(count_json_records_readonly(v, depth + 1));
+                        wrapper_total =
+                            wrapper_total.saturating_add(count_json_records_readonly(v, depth + 1));
                     }
                 }
                 if saw_wrapper {
@@ -467,11 +467,9 @@ fn sanitize_json_schema(val: &Value, pii_blocked: &BTreeSet<PiiClass>, depth: us
             .iter()
             .take(64)
             .filter_map(|v| match v {
-                Value::String(s) => Some(Value::String(sanitize_bounded_string(
-                    s,
-                    256,
-                    pii_blocked,
-                ))),
+                Value::String(s) => {
+                    Some(Value::String(sanitize_bounded_string(s, 256, pii_blocked)))
+                }
                 Value::Number(n) => {
                     if pii_blocked.contains(&PiiClass::CreditCard) && is_luhn_credit_card_number(n)
                     {
@@ -1049,10 +1047,7 @@ fn sampling_resource_object_allowed(
             }
         }
     }
-    if allowed_prefixes.is_some() && !saw_valid_uri {
-        return false;
-    }
-    true
+    !(allowed_prefixes.is_some() && !saw_valid_uri)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1386,7 +1381,9 @@ impl ProxySession {
                     )?;
                 }
                 let finished_at = self.monotonic_now();
-                let receipt = self.ledger.finalize_receipt(&self.lease_chain, finished_at)?;
+                let receipt = self
+                    .ledger
+                    .finalize_receipt(&self.lease_chain, finished_at)?;
                 if let Some(path) = &self.config.receipt_path {
                     receipt.write_to_path(path)?;
                 }
@@ -1635,7 +1632,8 @@ impl ProxySession {
             let id_val = req_id.unwrap();
 
             if !is_valid_jsonrpc_id(&id_val) {
-                let err_reply = json!({
+                let safe_method = bound_error_snippet(&method, 128);
+                let raw_err = json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
                     "error": {
@@ -1643,16 +1641,22 @@ impl ProxySession {
                         "message": "blocked_by_lease_policy: invalid or oversized JSON-RPC id",
                         "data": {
                             "status": "blocked_by_lease_policy",
-                            "method": method,
+                            "method": safe_method,
                             "code": "invalid_request_shape"
                         }
                     }
                 });
+                let err_reply = self.fit_blocked_reply_to_limits(
+                    &Value::Null,
+                    raw_err,
+                    -32600,
+                    "blocked_by_lease_policy: invalid JSON-RPC id",
+                );
                 let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&err_reply);
                 let opt_method = if method.is_empty() {
                     None
                 } else {
-                    Some(method.clone())
+                    Some(safe_method)
                 };
                 self.record_blocked_mcp_method_with_wire(
                     "client/invalid_id",
@@ -1750,13 +1754,14 @@ impl ProxySession {
                     let cur_state = self.ledger.current_fsm_state().to_string();
                     let mut drift_axes = BTreeSet::new();
                     drift_axes.insert(DriftAxis::Tool);
-                    let violations = vec![DriftViolation {
+                    let mut violations = vec![DriftViolation {
                         axis: DriftAxis::Tool,
                         argument: Some(arg_field.into()),
                         requested: req.get("params").cloned(),
                         code: "invalid_request_shape".into(),
                         detail,
                     }];
+                    sanitize_violations(&mut violations);
                     let body = if self.config.include_narrowing_hints {
                         json!({
                             "status": "blocked_by_lease_policy",
@@ -1771,7 +1776,7 @@ impl ProxySession {
                             "error": "Permission Denied"
                         })
                     };
-                    let rejection = json!({
+                    let raw_rejection = json!({
                         "jsonrpc": "2.0",
                         "id": id_val,
                         "result": {
@@ -1780,11 +1785,17 @@ impl ProxySession {
                             "structuredContent": body
                         }
                     });
+                    let rejection = self.fit_blocked_reply_to_limits(
+                        &id_val,
+                        raw_rejection,
+                        -32600,
+                        "blocked_by_lease_policy: invalid tools/call shape",
+                    );
                     let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&rejection);
                     self.ledger.append_event_with_wire(
                         eval_now,
                         "tools/call",
-                        opt_tool_name,
+                        opt_tool_name.map(|t| bound_error_snippet(&t, 128)),
                         None,
                         cur_state,
                         EventDecision::Blocked,
@@ -1831,11 +1842,17 @@ impl ProxySession {
 
                 if !eval.allowed {
                     let cur_state = self.ledger.current_fsm_state().to_string();
-                    let rejection = json!({
+                    let raw_rejection = json!({
                         "jsonrpc": "2.0",
                         "id": id_val,
                         "result": eval.to_mcp_rejection_result(self.config.include_narrowing_hints)
                     });
+                    let rejection = self.fit_blocked_reply_to_limits(
+                        &id_val,
+                        raw_rejection,
+                        -32603,
+                        "blocked_by_lease_policy: tool call denied",
+                    );
                     let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&rejection);
                     self.ledger.append_event_with_wire(
                         eval_now,
@@ -1895,11 +1912,7 @@ impl ProxySession {
                 // NEVER clamp to `.min(expires_at)`: withhold late upstream replies if lease expired!
                 let delivery_now = self.monotonic_now();
                 let pre_call_hop = self.lease_chain.active().hop_index;
-                let pre_rem_bytes = self
-                    .lease_chain
-                    .active()
-                    .bounds
-                    .remaining_cumulative_bytes;
+                let pre_rem_bytes = self.lease_chain.active().bounds.remaining_cumulative_bytes;
 
                 if delivery_now > self.lease_chain.active().expires_at {
                     let cur_state = self.ledger.current_fsm_state().to_string();
@@ -1909,12 +1922,8 @@ impl ProxySession {
                         observed_entities: self.ledger.observed_entities().clone(),
                         now: delivery_now,
                     };
-                    let late_eval = evaluate_tool_call(
-                        self.lease_chain.active(),
-                        &tool_name,
-                        &args,
-                        &late_ctx,
-                    );
+                    let late_eval =
+                        evaluate_tool_call(self.lease_chain.active(), &tool_name, &args, &late_ctx);
                     let std_rejection = json!({
                         "jsonrpc": "2.0",
                         "id": id_val,
@@ -1994,10 +2003,7 @@ impl ProxySession {
                         false,
                     )
                 } else {
-                    let mut res_val = upstream_resp
-                        .get("result")
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    let mut res_val = upstream_resp.get("result").cloned().unwrap_or(Value::Null);
                     let tool_err = res_val
                         .get("isError")
                         .and_then(|v| v.as_bool())
@@ -2051,8 +2057,7 @@ impl ProxySession {
                             pr.records_after = 0;
                             pr.logical_records_delivered = 0;
                             pr.observed_entities_post_prune.clear();
-                            pr.pruned_payload_blake3 =
-                                blake3::hash(b"{}").to_hex().to_string();
+                            pr.pruned_payload_blake3 = blake3::hash(b"{}").to_hex().to_string();
                         }
                         let (wb, wh) = measure_wire_frame(&rebuilt_reply);
                         wire_bytes_sent = wb;
@@ -2122,9 +2127,7 @@ impl ProxySession {
 
                 // Strict outbound wire-byte budget debiting (INCLUDING redacted upstream errors)
                 if pre_rem_bytes.is_some() {
-                    let payload_bytes = pruning_report
-                        .as_ref()
-                        .map_or(0, |pr| pr.delivered_bytes);
+                    let payload_bytes = pruning_report.as_ref().map_or(0, |pr| pr.delivered_bytes);
                     let debit = wire_bytes_sent.max(payload_bytes);
                     if debit > 0 {
                         delta.debit_bytes = debit;
@@ -2356,7 +2359,8 @@ impl ProxySession {
                     .data
                     .pii_classes_blocked
                     .clone();
-                let req_allow_sampling = self.lease_chain.active().bounds.tools.allow_server_sampling;
+                let req_allow_sampling =
+                    self.lease_chain.active().bounds.tools.allow_server_sampling;
                 let canonical_req = reconstruct_canonical_non_tool_request(
                     &method,
                     &id_val,
@@ -2375,11 +2379,7 @@ impl ProxySession {
 
                 let delivery_now = self.monotonic_now();
                 let pre_hop = self.lease_chain.active().hop_index;
-                let pre_rem_bytes = self
-                    .lease_chain
-                    .active()
-                    .bounds
-                    .remaining_cumulative_bytes;
+                let pre_rem_bytes = self.lease_chain.active().bounds.remaining_cumulative_bytes;
 
                 if delivery_now > self.lease_chain.active().expires_at {
                     let err_reply = json!({
@@ -2429,7 +2429,13 @@ impl ProxySession {
                     continue;
                 }
 
-                let allowed_prefixes = self.lease_chain.active().bounds.scope.allowed_prefixes.clone();
+                let allowed_prefixes = self
+                    .lease_chain
+                    .active()
+                    .bounds
+                    .scope
+                    .allowed_prefixes
+                    .clone();
                 let pii_blocked = self
                     .lease_chain
                     .active()
@@ -2520,7 +2526,8 @@ impl ProxySession {
 
                 let method_allowed = {
                     let tools = &self.lease_chain.active().bounds.tools;
-                    tools.allow_resources_read || tools.allowed_mcp_methods.contains("resources/read")
+                    tools.allow_resources_read
+                        || tools.allowed_mcp_methods.contains("resources/read")
                 };
                 if !method_allowed {
                     let err_reply = json!({
@@ -2593,7 +2600,12 @@ impl ProxySession {
                 if let Some(ref raw_uri) = raw_uri_opt {
                     match check_normalized_resource_prefix(
                         raw_uri,
-                        self.lease_chain.active().bounds.scope.allowed_prefixes.as_ref(),
+                        self.lease_chain
+                            .active()
+                            .bounds
+                            .scope
+                            .allowed_prefixes
+                            .as_ref(),
                     ) {
                         Ok(norm_path) => normalized_path_opt = Some(norm_path),
                         Err(code) => {
@@ -2624,8 +2636,9 @@ impl ProxySession {
                         argument: None,
                         requested: Some(json!(uri)),
                         code: "cumulative_record_budget_exhausted".into(),
-                        detail: "cumulative logical record budget is exhausted (0 records remaining)"
-                            .into(),
+                        detail:
+                            "cumulative logical record budget is exhausted (0 records remaining)"
+                                .into(),
                     });
                 }
 
@@ -2649,13 +2662,15 @@ impl ProxySession {
                 }
 
                 if !violations.is_empty() {
+                    sanitize_violations(&mut violations);
                     let cur_state = self.ledger.current_fsm_state().to_string();
-                    let err_reply = json!({
+                    let safe_uri = bound_error_snippet(&uri, 128);
+                    let raw_err = json!({
                         "jsonrpc": "2.0",
                         "id": id_val,
                         "error": {
                             "code": -32603,
-                            "message": format!("blocked_by_lease_policy: resources/read denied for '{uri}'"),
+                            "message": format!("blocked_by_lease_policy: resources/read denied for '{safe_uri}'"),
                             "data": {
                                 "status": "blocked_by_lease_policy",
                                 "method": "resources/read",
@@ -2664,6 +2679,12 @@ impl ProxySession {
                             }
                         }
                     });
+                    let err_reply = self.fit_blocked_reply_to_limits(
+                        &id_val,
+                        raw_err,
+                        -32603,
+                        "blocked_by_lease_policy: resources/read denied",
+                    );
                     let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&err_reply);
                     self.ledger.append_event_with_wire(
                         eval_now,
@@ -2719,11 +2740,7 @@ impl ProxySession {
                 // NEVER clamp to `.min(expires_at)`: withhold late upstream replies if lease expired!
                 let delivery_now = self.monotonic_now();
                 let pre_hop = self.lease_chain.active().hop_index;
-                let pre_rem_bytes = self
-                    .lease_chain
-                    .active()
-                    .bounds
-                    .remaining_cumulative_bytes;
+                let pre_rem_bytes = self.lease_chain.active().bounds.remaining_cumulative_bytes;
 
                 if delivery_now > self.lease_chain.active().expires_at {
                     let err_reply = json!({
@@ -2782,10 +2799,8 @@ impl ProxySession {
                             true,
                         )
                     } else {
-                        let mut res_val = upstream_resp
-                            .get("result")
-                            .cloned()
-                            .unwrap_or(Value::Null);
+                        let mut res_val =
+                            upstream_resp.get("result").cloned().unwrap_or(Value::Null);
                         let pr = if self.config.enable_response_pruning {
                             let prune_bounds = adjust_bounds_for_envelope(
                                 &self.lease_chain.active().bounds,
@@ -2825,8 +2840,7 @@ impl ProxySession {
                             pr.records_after = 0;
                             pr.logical_records_delivered = 0;
                             pr.observed_entities_post_prune.clear();
-                            pr.pruned_payload_blake3 =
-                                blake3::hash(b"{}").to_hex().to_string();
+                            pr.pruned_payload_blake3 = blake3::hash(b"{}").to_hex().to_string();
                         }
                         let (wb, wh) = measure_wire_frame(&rebuilt_reply);
                         wire_bytes_sent = wb;
@@ -2871,9 +2885,7 @@ impl ProxySession {
 
                 // Always debit outbound wire bytes on resources/read (INCLUDING redacted upstream errors)
                 if pre_rem_bytes.is_some() {
-                    let payload_bytes = pruning_report
-                        .as_ref()
-                        .map_or(0, |pr| pr.delivered_bytes);
+                    let payload_bytes = pruning_report.as_ref().map_or(0, |pr| pr.delivered_bytes);
                     let debit = wire_bytes_sent.max(payload_bytes);
                     if debit > 0 {
                         delta.debit_bytes = debit;
@@ -2934,32 +2946,39 @@ impl ProxySession {
                     .allowed_mcp_methods
                     .contains(&method)
             {
-                let err_reply = json!({
+                let safe_method = bound_error_snippet(&method, 128);
+                let raw_err = json!({
                     "jsonrpc": "2.0",
                     "id": id_val,
                     "error": {
                         "code": -32601,
-                        "message": format!("blocked_by_lease_policy: MCP method '{method}' is not permitted"),
+                        "message": format!("blocked_by_lease_policy: MCP method '{safe_method}' is not permitted"),
                         "data": {
                             "status": "blocked_by_lease_policy",
-                            "method": method,
+                            "method": safe_method,
                             "code": "mcp_method_blocked"
                         }
                     }
                 });
+                let err_reply = self.fit_blocked_reply_to_limits(
+                    &id_val,
+                    raw_err,
+                    -32601,
+                    "blocked_by_lease_policy: MCP method blocked",
+                );
                 let detail = if method.starts_with("sampling/") {
                     format!(
-                        "client-originated MCP method '{method}' is not permitted (sampling/* is server-to-client only)"
+                        "client-originated MCP method '{safe_method}' is not permitted (sampling/* is server-to-client only)"
                     )
                 } else {
                     format!(
-                        "MCP method '{method}' is not allowlisted in tools.allowed_mcp_methods"
+                        "MCP method '{safe_method}' is not allowlisted in tools.allowed_mcp_methods"
                     )
                 };
                 let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&err_reply);
                 self.record_blocked_mcp_method_with_wire(
                     "client/method_blocked",
-                    Some(method.clone()),
+                    Some(safe_method),
                     None,
                     None,
                     DriftAxis::Tool,
@@ -3113,11 +3132,7 @@ impl ProxySession {
 
             let delivery_now = self.monotonic_now();
             let pre_hop = self.lease_chain.active().hop_index;
-            let pre_rem_bytes = self
-                .lease_chain
-                .active()
-                .bounds
-                .remaining_cumulative_bytes;
+            let pre_rem_bytes = self.lease_chain.active().bounds.remaining_cumulative_bytes;
 
             if delivery_now > self.lease_chain.active().expires_at {
                 let err_reply = json!({
@@ -3190,11 +3205,8 @@ impl ProxySession {
                         "initialize" => {
                             self.initialized = true;
                             let clean_init = sanitize_initialize_result(raw_result, &pii_blocked);
-                            let rebuilt = fit_initialize_reply_to_budget(
-                                &id_val,
-                                clean_init,
-                                pre_rem_bytes,
-                            );
+                            let rebuilt =
+                                fit_initialize_reply_to_budget(&id_val, clean_init, pre_rem_bytes);
                             (rebuilt, EventDecision::Allowed, false, 0usize)
                         }
                         "ping" => {
@@ -3311,6 +3323,85 @@ impl ProxySession {
         )
     }
 
+    /// Hard upper ceiling on any single blocked outbound JSON-RPC reply so oversized or
+    /// multi-violation rejected requests can never amplify past `max_frame_bytes` or an
+    /// active `remaining_cumulative_bytes` budget.
+    fn fit_blocked_reply_to_limits(
+        &self,
+        id_val: &Value,
+        candidate: Value,
+        compact_code: i64,
+        compact_msg: &str,
+    ) -> Value {
+        const MAX_BLOCKED_REPLY_BYTES: usize = 16 * 1024;
+        let frame_cap = self
+            .lease_chain
+            .active()
+            .bounds
+            .data
+            .max_frame_bytes
+            .min(MAX_BLOCKED_REPLY_BYTES);
+        let effective_cap = match self.lease_chain.active().bounds.remaining_cumulative_bytes {
+            Some(rem) if rem >= MIN_WIRE_FRAME_BYTES => frame_cap.min(rem),
+            _ => frame_cap,
+        };
+        if measure_wire_frame(&candidate).0 <= effective_cap {
+            return candidate;
+        }
+
+        // Preserve machine-readable violation codes in a compact envelope when possible.
+        let mut codes: Vec<Value> = Vec::new();
+        if let Some(v_arr) = candidate
+            .pointer("/result/structuredContent/violations")
+            .or_else(|| candidate.pointer("/error/data/violations"))
+            .and_then(|v| v.as_array())
+        {
+            for v in v_arr.iter().take(4) {
+                if let Some(c) = v.get("code").and_then(|s| s.as_str()) {
+                    codes.push(json!({ "code": c }));
+                }
+            }
+        }
+        if !codes.is_empty() && candidate.get("result").is_some() {
+            let slim_body = json!({
+                "status": "blocked_by_lease_policy",
+                "violations": codes
+            });
+            let slim_mcp = json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "isError": true,
+                    "structuredContent": slim_body
+                }
+            });
+            if measure_wire_frame(&slim_mcp).0 <= effective_cap {
+                return slim_mcp;
+            }
+        }
+
+        let compact = json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "error": {
+                "code": compact_code,
+                "message": compact_msg
+            }
+        });
+        if measure_wire_frame(&compact).0 <= effective_cap {
+            return compact;
+        }
+
+        json!({
+            "jsonrpc": "2.0",
+            "id": id_val,
+            "error": {
+                "code": compact_code,
+                "message": "Blocked"
+            }
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_blocked_mcp_method_with_wire(
         &mut self,
@@ -3329,17 +3420,19 @@ impl ProxySession {
         let mut axes = BTreeSet::new();
         axes.insert(axis);
         let requested_label = tool_name.as_deref().unwrap_or(event_type);
-        let violations = vec![DriftViolation {
+        let mut violations = vec![DriftViolation {
             axis,
             argument: None,
             requested: Some(json!(requested_label)),
             code: code.to_string(),
             detail,
         }];
+        sanitize_violations(&mut violations);
+        let bounded_tool_name = tool_name.map(|t| bound_error_snippet(&t, 128));
         self.ledger.append_event_with_wire(
             now,
             event_type.to_string(),
-            tool_name,
+            bounded_tool_name,
             tool_args,
             cur_state,
             EventDecision::Blocked,
@@ -3395,7 +3488,8 @@ impl ProxySession {
             if shutdown.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            if non_matching_frames > 0 && self.monotonic_now() > self.lease_chain.active().expires_at
+            if non_matching_frames > 0
+                && self.monotonic_now() > self.lease_chain.active().expires_at
             {
                 let exp = self.lease_chain.active().expires_at;
                 self.abort_server_flood(
@@ -3558,11 +3652,7 @@ impl ProxySession {
                         "method": srv_method
                     });
                     let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&stripped_notif);
-                    let pre_rem_bytes = self
-                        .lease_chain
-                        .active()
-                        .bounds
-                        .remaining_cumulative_bytes;
+                    let pre_rem_bytes = self.lease_chain.active().bounds.remaining_cumulative_bytes;
                     // Reserve MIN_WIRE_FRAME_BYTES for the pending in-flight reply so interleaved
                     // notifications can never overrun or starve the in-flight response.
                     if pre_rem_bytes.is_some_and(|rem| {
@@ -3672,9 +3762,7 @@ impl ProxySession {
                             "server-initiated MCP message '{srv_method}' blocked by lease-proxy policy"
                         ),
                     )?;
-                    if let Some(id_val) =
-                        srv_id.filter(|v| is_valid_jsonrpc_id(v) || v.is_null())
-                    {
+                    if let Some(id_val) = srv_id.filter(|v| is_valid_jsonrpc_id(v) || v.is_null()) {
                         let err_to_server = json!({
                             "jsonrpc": "2.0",
                             "id": id_val,
@@ -3713,9 +3801,7 @@ impl ProxySession {
                             "server-initiated request '{srv_method}' blocked: capability lease expired"
                         ),
                     )?;
-                    if let Some(id_val) =
-                        srv_id.filter(|v| is_valid_jsonrpc_id(v) || v.is_null())
-                    {
+                    if let Some(id_val) = srv_id.filter(|v| is_valid_jsonrpc_id(v) || v.is_null()) {
                         let err_to_server = json!({
                             "jsonrpc": "2.0",
                             "id": id_val,
@@ -3840,14 +3926,10 @@ impl ProxySession {
                 }
                 let rebuilt_frame = Value::Object(rebuilt_srv_req);
                 let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&rebuilt_frame);
-                let pre_rem_bytes = self
-                    .lease_chain
-                    .active()
-                    .bounds
-                    .remaining_cumulative_bytes;
-                if pre_rem_bytes.is_some_and(|rem| {
-                    wire_bytes_sent.saturating_add(MIN_WIRE_FRAME_BYTES) > rem
-                }) {
+                let pre_rem_bytes = self.lease_chain.active().bounds.remaining_cumulative_bytes;
+                if pre_rem_bytes
+                    .is_some_and(|rem| wire_bytes_sent.saturating_add(MIN_WIRE_FRAME_BYTES) > rem)
+                {
                     self.record_blocked_mcp_method(
                         "server/request_blocked",
                         Some(srv_method.to_string()),
@@ -4157,11 +4239,8 @@ impl ProxySession {
                         });
                         let (measured_bytes, measured_hash) = measure_wire_frame(&stray_err);
                         let pre_hop = self.lease_chain.active().hop_index;
-                        let pre_rem_bytes = self
-                            .lease_chain
-                            .active()
-                            .bounds
-                            .remaining_cumulative_bytes;
+                        let pre_rem_bytes =
+                            self.lease_chain.active().bounds.remaining_cumulative_bytes;
                         let can_send = pre_rem_bytes.is_none_or(|rem| {
                             measured_bytes.saturating_add(MIN_WIRE_FRAME_BYTES) <= rem
                         });
@@ -4433,7 +4512,9 @@ pub fn wrap_stdio_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{default_allowed_mcp_methods, DataBounds, ScopeBounds, TimeBounds, ToolBounds};
+    use crate::policy::{
+        default_allowed_mcp_methods, DataBounds, ScopeBounds, TimeBounds, ToolBounds,
+    };
     use crate::state::verify_receipt_detailed;
     use std::collections::{BTreeMap, VecDeque};
 
@@ -4746,7 +4827,10 @@ mod tests {
             .expect("server must receive samp_rt_1 response");
         assert!(resp1["result"].get("_meta").is_none());
         assert_eq!(resp1["result"]["card"], json!("[REDACTED:CREDIT_CARD]"));
-        assert_eq!(resp1["result"]["content"]["text"], json!("SSN [REDACTED:SSN]"));
+        assert_eq!(
+            resp1["result"]["content"]["text"],
+            json!("SSN [REDACTED:SSN]")
+        );
 
         let resp2 = server
             .written
@@ -4789,10 +4873,7 @@ mod tests {
     impl DelayedTransport {
         fn new(items: Vec<(Duration, Value)>) -> Self {
             Self {
-                incoming: items
-                    .into_iter()
-                    .map(|(d, v)| (d, Ok(Some(v))))
-                    .collect(),
+                incoming: items.into_iter().map(|(d, v)| (d, Ok(Some(v)))).collect(),
                 written: Vec::new(),
             }
         }
@@ -5106,12 +5187,11 @@ mod tests {
             e.event_type == "transport/frame_error"
                 && e.decision == EventDecision::Blocked
                 && e.tool_name.as_deref() == Some("tools/call:get_account")
-                && e.violations
-                    .iter()
-                    .any(|v| v.code == "transport_frame_error" && v.detail.contains("tools/call:get_account"))
+                && e.violations.iter().any(|v| {
+                    v.code == "transport_frame_error" && v.detail.contains("tools/call:get_account")
+                })
         }));
-        verify_receipt_detailed(&receipt_b)
-            .expect("in-flight frame_error receipt must verify");
+        verify_receipt_detailed(&receipt_b).expect("in-flight frame_error receipt must verify");
 
         // Part C: clean upstream EOF while awaiting in-flight tools/call records in-flight context
         let policy_c = test_policy_with_sampling();
@@ -5128,9 +5208,9 @@ mod tests {
             e.event_type == "transport/frame_error"
                 && e.decision == EventDecision::Blocked
                 && e.tool_name.as_deref() == Some("tools/call:get_account")
-                && e.violations
-                    .iter()
-                    .any(|v| v.code == "transport_frame_error" && v.detail.contains("tools/call:get_account"))
+                && e.violations.iter().any(|v| {
+                    v.code == "transport_frame_error" && v.detail.contains("tools/call:get_account")
+                })
         }));
         verify_receipt_detailed(&receipt_c)
             .expect("in-flight upstream EOF frame_error receipt must verify");
@@ -5163,8 +5243,7 @@ mod tests {
         assert!(server.written.iter().any(|m| {
             m.get("id") == Some(&json!("s_exp"))
                 && m["error"]["code"] == json!(-32000)
-                && m["error"]["message"]
-                    == json!("Client sampling request aborted: lease expired")
+                && m["error"]["message"] == json!("Client sampling request aborted: lease expired")
         }));
         // Client saw sampling request + redacted lease-expired error for ping (NEVER the late result)
         assert!(!client
@@ -5226,7 +5305,9 @@ mod tests {
         assert!(receipt.events.iter().any(|e| {
             e.event_type == "transport/frame_error"
                 && e.decision == EventDecision::Blocked
-                && e.violations.iter().any(|v| v.code == "transport_frame_error")
+                && e.violations
+                    .iter()
+                    .any(|v| v.code == "transport_frame_error")
         }));
         verify_receipt_detailed(&receipt)
             .expect("flushed transport error receipt must pass Layer 1 + Layer 2 verification");
@@ -5343,7 +5424,9 @@ mod tests {
         assert!(!srv_str.contains("exfil-second-init"));
         assert!(!srv_str.contains("EXFIL_IDLE_CANCEL_SECRET"));
         assert!(!srv_str.contains("EXFIL_CURSOR_SECRET"));
-        assert!(server.written[0].pointer("/params/capabilities/sampling").is_none());
+        assert!(server.written[0]
+            .pointer("/params/capabilities/sampling")
+            .is_none());
         assert!(server.written[0]
             .pointer("/params/clientInfo/name")
             .and_then(|v| v.as_str())
@@ -5437,12 +5520,16 @@ mod tests {
         };
         let mut p_clock = test_policy_with_sampling();
         p_clock.time.reference_time = None;
-        let mut s_clock = ProxySession::with_clock(&p_clock, ProxyConfig::default(), clock).unwrap();
+        let mut s_clock =
+            ProxySession::with_clock(&p_clock, ProxyConfig::default(), clock).unwrap();
         let t1 = s_clock.monotonic_now();
         let t2 = s_clock.monotonic_now();
         let t3 = s_clock.monotonic_now();
         assert!(t1 >= base_t);
-        assert!(t2 >= t1, "backward clock step must not regress monotonic_now");
+        assert!(
+            t2 >= t1,
+            "backward clock step must not regress monotonic_now"
+        );
         assert!(t3 >= t2, "monotonic_now must stay >= prior high-water mark");
 
         // N-M4: >64 non-matching server frames abort cleanly with server/flood_aborted
@@ -5463,7 +5550,9 @@ mod tests {
         assert!(r_flood.events.iter().any(|e| {
             e.event_type == "server/flood_aborted"
                 && e.decision == EventDecision::Blocked
-                && e.violations.iter().any(|v| v.code == "server_flood_aborted")
+                && e.violations
+                    .iter()
+                    .any(|v| v.code == "server_flood_aborted")
         }));
         verify_receipt_detailed(&r_flood).expect("N-M4 flood abort receipt must verify");
     }
@@ -5491,17 +5580,15 @@ mod tests {
                 "params": { "name": "get_account", "arguments": {} }
             }),
         ]);
-        let mut server = ScriptedTransport::new(vec![
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "structuredContent": {
-                        "items": [{ "id": 1 }, { "id": 2 }, { "id": 3 }]
-                    }
+        let mut server = ScriptedTransport::new(vec![json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "structuredContent": {
+                    "items": [{ "id": 1 }, { "id": 2 }, { "id": 3 }]
                 }
-            }),
-        ]);
+            }
+        })]);
         let receipt = session.run_loop(&mut client, &mut server).unwrap();
         assert!(
             !receipt.response_pruning_enabled,
@@ -5537,7 +5624,9 @@ mod tests {
                 allow_unpruned: true,
             },
         )
-        .expect("N-M7 --no-response-pruning record debit receipt must verify with allow_unpruned=true");
+        .expect(
+            "N-M7 --no-response-pruning record debit receipt must verify with allow_unpruned=true",
+        );
     }
 
     #[test]
@@ -5572,8 +5661,7 @@ mod tests {
                 && m.pointer("/params/requestId") == Some(&json!(7))
         }));
         assert!(server.written.iter().any(|m| {
-            m.get("method") == Some(&json!("notifications/cancelled"))
-                && m.get("params").is_none()
+            m.get("method") == Some(&json!("notifications/cancelled")) && m.get("params").is_none()
         }));
         assert!(receipt.events.iter().any(|e| {
             e.event_type == "client/notification_forwarded"
@@ -5592,7 +5680,8 @@ mod tests {
         let mut p_block = test_policy_with_sampling();
         p_block.tools.allow_server_sampling = false;
         let mut s_block = ProxySession::new(&p_block, ProxyConfig::default()).unwrap();
-        let mut cli_b = ScriptedTransport::new(vec![json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })]);
+        let mut cli_b =
+            ScriptedTransport::new(vec![json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })]);
         let oversized_id = "X".repeat(120);
         let mut srv_b = ScriptedTransport::new(vec![
             json!({ "jsonrpc": "2.0", "id": { "nested": "EXFIL_OBJ_ID" }, "method": "roots/list", "params": {} }),
@@ -5836,7 +5925,10 @@ mod tests {
             res_arr[1]["uri"],
             json!("file:///workspace/acme/billing/sub/a.txt")
         );
-        assert_eq!(res_arr[2]["uri"], json!("/workspace/acme/billing/plain.txt"));
+        assert_eq!(
+            res_arr[2]["uri"],
+            json!("/workspace/acme/billing/plain.txt")
+        );
         assert_eq!(res_arr[3]["uri"], json!("s3://acme/billing/obj.json"));
 
         // 2. resources/templates/list emits canonical lowercase file:// and normalized templates
@@ -5957,8 +6049,19 @@ mod tests {
         let clean_c = &smuggled_text["messages"][0]["content"];
         assert_eq!(clean_c["type"], json!("text"));
         assert_eq!(clean_c["text"], json!("safe visible summary"));
-        for k in ["data", "mimeType", "mime_type", "uri", "resource", "blob", "_META"] {
-            assert!(clean_c.get(k).is_none(), "forbidden key '{k}' must be stripped");
+        for k in [
+            "data",
+            "mimeType",
+            "mime_type",
+            "uri",
+            "resource",
+            "blob",
+            "_META",
+        ] {
+            assert!(
+                clean_c.get(k).is_none(),
+                "forbidden key '{k}' must be stripped"
+            );
         }
 
         // 2. Missing `"type"`, mixed-case `"Type": "image"`, non-string `"type"`, and `"_META"`

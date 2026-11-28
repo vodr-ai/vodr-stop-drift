@@ -4,8 +4,8 @@ use crate::enforce::{
 use crate::lease::{verify_lease_chain, CapabilityLease, KeyMode, LeaseChain, LeaseError};
 use crate::policy::{check_normalized_resource_prefix, DriftAxis, MIN_WIRE_FRAME_BYTES};
 use crate::prune::PruningReport;
-use jiff::Timestamp;
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
+use jiff::Timestamp;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -141,7 +141,8 @@ impl AuditEvent {
             manifest_tools_stripped: self.manifest_tools_stripped,
             prev_event_hash: &self.prev_event_hash,
         };
-        let bytes = serde_json::to_vec(&body).expect("AuditEvent canonical serialization infallible");
+        let bytes =
+            serde_json::to_vec(&body).expect("AuditEvent canonical serialization infallible");
         blake3::hash(&bytes).to_hex().to_string()
     }
 }
@@ -233,8 +234,8 @@ impl ComplianceReceipt {
             lease_chain: &self.lease_chain,
             events: &self.events,
         };
-        let bytes =
-            serde_json::to_vec(&body).expect("ComplianceReceipt canonical serialization infallible");
+        let bytes = serde_json::to_vec(&body)
+            .expect("ComplianceReceipt canonical serialization infallible");
         blake3::hash(&bytes).to_hex().to_string()
     }
 
@@ -347,9 +348,8 @@ pub fn verify_receipt_with_options(
         )));
     }
 
-    let vk_bytes = hex::decode(&receipt.verifying_key_hex).map_err(|e| {
-        StateError::ReceiptVerification(format!("invalid verifying_key_hex: {e}"))
-    })?;
+    let vk_bytes = hex::decode(&receipt.verifying_key_hex)
+        .map_err(|e| StateError::ReceiptVerification(format!("invalid verifying_key_hex: {e}")))?;
     let vk_arr: [u8; 32] = vk_bytes.try_into().map_err(|_| {
         StateError::ReceiptVerification("verifying key must be exactly 32 bytes".into())
     })?;
@@ -379,9 +379,10 @@ pub fn verify_receipt_with_options(
 
     // 1b. Verify full monotonic Ed25519 lease chain
     verify_lease_chain(&receipt.lease_chain, &vk)?;
-    let root_lease = receipt.lease_chain.first().ok_or_else(|| {
-        StateError::ReceiptVerification("lease_chain is empty".into())
-    })?;
+    let root_lease = receipt
+        .lease_chain
+        .first()
+        .ok_or_else(|| StateError::ReceiptVerification("lease_chain is empty".into()))?;
     if root_lease.policy_hash != receipt.policy_hash {
         return Err(StateError::ReceiptVerification(
             "root lease policy_hash does not match receipt policy_hash".into(),
@@ -532,7 +533,10 @@ pub fn verify_receipt_with_options(
                 }
             } else if ev.decision == EventDecision::Blocked
                 && ev.tool_args.is_none()
-                && ev.violations.iter().any(|v| v.code == "invalid_request_shape")
+                && ev
+                    .violations
+                    .iter()
+                    .any(|v| v.code == "invalid_request_shape")
             {
                 // Fail-closed malformed `tools/call` rejected before evaluate_tool_call
                 // (e.g., non-object params or non-object params.arguments such as an array).
@@ -749,7 +753,12 @@ pub fn verify_receipt_with_options(
                                 }
                             }
                             if let Some(tight) = post_rule.tighten_max_records {
-                                if !post_hop.bounds.data.max_records.is_some_and(|mr| mr <= tight) {
+                                if !post_hop
+                                    .bounds
+                                    .data
+                                    .max_records
+                                    .is_some_and(|mr| mr <= tight)
+                                {
                                     return Err(StateError::ReceiptVerification(format!(
                                         "semantic replay seq {} ({}): post_call failed to tighten data.max_records to <= {} (found {:?})",
                                         ev.seq, tool_name, tight, post_hop.bounds.data.max_records
@@ -950,15 +959,12 @@ pub fn verify_receipt_with_options(
                             ev.seq
                         )));
                     }
-                    let uri = args
-                        .get("uri")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| {
-                            StateError::ReceiptVerification(format!(
-                                "semantic replay seq {}: allowed resources/read missing params.uri",
-                                ev.seq
-                            ))
-                        })?;
+                    let uri = args.get("uri").and_then(|v| v.as_str()).ok_or_else(|| {
+                        StateError::ReceiptVerification(format!(
+                            "semantic replay seq {}: allowed resources/read missing params.uri",
+                            ev.seq
+                        ))
+                    })?;
                     let normalized_path = match check_normalized_resource_prefix(
                         uri,
                         pre_hop.bounds.scope.allowed_prefixes.as_ref(),
@@ -2328,7 +2334,9 @@ impl TrajectoryLedger {
             receipt_signature_hex: String::new(),
         };
         receipt.receipt_hash = receipt.compute_hash();
-        let sig = lease_chain.signing_key().sign(receipt.receipt_hash.as_bytes());
+        let sig = lease_chain
+            .signing_key()
+            .sign(receipt.receipt_hash.as_bytes());
         receipt.receipt_signature_hex = hex::encode(sig.to_bytes());
         Ok(receipt)
     }
@@ -2623,8 +2631,12 @@ mod tests {
             }
             r.summary.total_wire_bytes_to_client = total_wire;
             r.receipt_hash = r.compute_hash();
-            r.receipt_signature_hex =
-                hex::encode(chain.signing_key().sign(r.receipt_hash.as_bytes()).to_bytes());
+            r.receipt_signature_hex = hex::encode(
+                chain
+                    .signing_key()
+                    .sign(r.receipt_hash.as_bytes())
+                    .to_bytes(),
+            );
             r
         };
 
@@ -2671,7 +2683,9 @@ mod tests {
         let err_no_pruning = verify_receipt_with_options(&no_pruning, &strict_opts)
             .expect_err("Allowed non-error tools/call missing pruning must be rejected");
         assert!(
-            err_no_pruning.to_string().contains("missing pruning report"),
+            err_no_pruning
+                .to_string()
+                .contains("missing pruning report"),
             "expected missing pruning report error, got: {err_no_pruning}"
         );
 
@@ -2688,7 +2702,10 @@ mod tests {
         )
         .unwrap();
         let mut rr_args = Map::new();
-        rr_args.insert("uri".into(), Value::String("/workspace/acme/doc.txt".into()));
+        rr_args.insert(
+            "uri".into(),
+            Value::String("/workspace/acme/doc.txt".into()),
+        );
         let rr_hash = blake3::hash(&serde_json::to_vec(&rr_args).unwrap())
             .to_hex()
             .to_string();
@@ -2732,7 +2749,9 @@ mod tests {
         let err_no_eval_ts = verify_receipt_with_options(&no_eval_ts, &strict_opts)
             .expect_err("Allowed tools/call missing eval_timestamp must be rejected");
         assert!(
-            err_no_eval_ts.to_string().contains("missing eval_timestamp"),
+            err_no_eval_ts
+                .to_string()
+                .contains("missing eval_timestamp"),
             "expected missing eval_timestamp error, got: {err_no_eval_ts}"
         );
 

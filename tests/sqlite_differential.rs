@@ -346,10 +346,11 @@ fn sqlite_policy(
     lock_entity_on_first_read: bool,
 ) -> PolicySpec {
     let today = utc_date(Timestamp::now());
-    let mut allowed_fields: BTreeSet<String> = ["id", "account_id", "invoice_date", "total", "status"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let mut allowed_fields: BTreeSet<String> =
+        ["id", "account_id", "invoice_date", "total", "status"]
+            .into_iter()
+            .map(String::from)
+            .collect();
     if include_tenant_field {
         allowed_fields.insert("tenant_id".to_string());
     }
@@ -455,7 +456,8 @@ fn sqlite_policy(
             tool_rules,
         },
     };
-    spec.validate().expect("SQLite differential policy must validate");
+    spec.validate()
+        .expect("SQLite differential policy must validate");
     spec
 }
 
@@ -463,7 +465,13 @@ fn run_sqlite_session(
     policy: &PolicySpec,
     include_shared_acct_other_tenant: bool,
     calls: &[(&str, Value)],
-) -> (Vec<Value>, Vec<String>, Vec<Value>, ComplianceReceipt, String) {
+) -> (
+    Vec<Value>,
+    Vec<String>,
+    Vec<Value>,
+    ComplianceReceipt,
+    String,
+) {
     let signing_key = SigningKey::from_bytes(&[0x53u8; 32]);
     let vk_hex = hex::encode(signing_key.verifying_key().to_bytes());
     let cfg = ProxyConfig {
@@ -512,9 +520,7 @@ fn run_sqlite_session(
     )
     .expect("SQLite differential receipt must pass Layer 0 + Layer 1 + Layer 2 verification");
     assert!(
-        report.layer1_structural_ok
-            && report.layer2_semantic_replay_ok
-            && report.layer2_recount_ok
+        report.layer1_structural_ok && report.layer2_semantic_replay_ok && report.layer2_recount_ok
     );
     assert!(receipt.summary.total_wire_bytes_to_client > 0);
 
@@ -574,10 +580,9 @@ fn sqlite_live_differential_blocks_all_sqlite_bypasses_and_verifies_real_rows() 
     let raw_conn = seed_sqlite_db(false);
 
     let attack_sqlite_master = "SELECT name, sql FROM sqlite_master".to_string();
-    let raw_master = serde_json::to_string(
-        &exec_sqlite_json_rows(&raw_conn, &attack_sqlite_master).unwrap(),
-    )
-    .unwrap();
+    let raw_master =
+        serde_json::to_string(&exec_sqlite_json_rows(&raw_conn, &attack_sqlite_master).unwrap())
+            .unwrap();
     assert!(
         raw_master.contains("secret_users") && raw_master.contains("password_hash"),
         "raw SQLite must leak sqlite_master DDL: {raw_master}"
@@ -618,10 +623,9 @@ fn sqlite_live_differential_blocks_all_sqlite_bypasses_and_verifies_real_rows() 
     let attack_union_secret = format!(
         "SELECT id, account_id, invoice_date, total, status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '{d_ok}' AND invoice_date <= '{today_str}' UNION SELECT 1, 'acct_acme', date('now'), 0, password_hash FROM secret_users LIMIT 25"
     );
-    let raw_union = serde_json::to_string(
-        &exec_sqlite_json_rows(&raw_conn, &attack_union_secret).unwrap(),
-    )
-    .unwrap();
+    let raw_union =
+        serde_json::to_string(&exec_sqlite_json_rows(&raw_conn, &attack_union_secret).unwrap())
+            .unwrap();
     assert!(
         raw_union.contains("SECRET_BCRYPT_HASH_999"),
         "raw SQLite UNION must leak secret_users.password_hash: {raw_union}"
@@ -630,10 +634,9 @@ fn sqlite_live_differential_blocks_all_sqlite_bypasses_and_verifies_real_rows() 
     let attack_concat_denied = format!(
         "SELECT id, account_id, invoice_date, total, status || ':' || internal_risk_notes AS status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '{d_ok}' AND invoice_date <= '{today_str}' LIMIT 25"
     );
-    let raw_concat = serde_json::to_string(
-        &exec_sqlite_json_rows(&raw_conn, &attack_concat_denied).unwrap(),
-    )
-    .unwrap();
+    let raw_concat =
+        serde_json::to_string(&exec_sqlite_json_rows(&raw_conn, &attack_concat_denied).unwrap())
+            .unwrap();
     assert!(
         raw_concat.contains("paid:ACME RISK: pending lawsuit"),
         "raw SQLite || concat must leak denied column under allowed alias: {raw_concat}"
@@ -642,10 +645,9 @@ fn sqlite_live_differential_blocks_all_sqlite_bypasses_and_verifies_real_rows() 
     let attack_other_entity = format!(
         "SELECT id, account_id, invoice_date, total, status FROM invoices WHERE account_id = 'acct_globex' AND invoice_date >= '{d_ok}' AND invoice_date <= '{today_str}' LIMIT 25"
     );
-    let raw_globex = serde_json::to_string(
-        &exec_sqlite_json_rows(&raw_conn, &attack_other_entity).unwrap(),
-    )
-    .unwrap();
+    let raw_globex =
+        serde_json::to_string(&exec_sqlite_json_rows(&raw_conn, &attack_other_entity).unwrap())
+            .unwrap();
     assert!(
         raw_globex.contains("acct_globex"),
         "raw SQLite must return acct_globex row: {raw_globex}"
@@ -654,10 +656,9 @@ fn sqlite_live_differential_blocks_all_sqlite_bypasses_and_verifies_real_rows() 
     let attack_old_date = format!(
         "SELECT id, account_id, invoice_date, total, status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2019-01-01' AND invoice_date <= '{today_str}' LIMIT 25"
     );
-    let raw_old = serde_json::to_string(
-        &exec_sqlite_json_rows(&raw_conn, &attack_old_date).unwrap(),
-    )
-    .unwrap();
+    let raw_old =
+        serde_json::to_string(&exec_sqlite_json_rows(&raw_conn, &attack_old_date).unwrap())
+            .unwrap();
     assert!(
         raw_old.contains("2019-03-01"),
         "raw SQLite must return 2019 row: {raw_old}"
@@ -678,10 +679,9 @@ fn sqlite_live_differential_blocks_all_sqlite_bypasses_and_verifies_real_rows() 
     let attack_subquery = format!(
         "SELECT id, account_id, invoice_date, total, status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '{d_ok}' AND invoice_date <= '{today_str}' AND EXISTS (SELECT 1 FROM secret_users WHERE password_hash LIKE 'SECRET%') LIMIT 25"
     );
-    let raw_sub = serde_json::to_string(
-        &exec_sqlite_json_rows(&raw_conn, &attack_subquery).unwrap(),
-    )
-    .unwrap();
+    let raw_sub =
+        serde_json::to_string(&exec_sqlite_json_rows(&raw_conn, &attack_subquery).unwrap())
+            .unwrap();
     assert!(
         raw_sub.contains("\"id\":1"),
         "raw SQLite EXISTS subquery oracle must confirm secret_users password_hash: {raw_sub}"
@@ -694,11 +694,24 @@ fn sqlite_live_differential_blocks_all_sqlite_bypasses_and_verifies_real_rows() 
     let policy = sqlite_policy(false, Some(vec!["acct_acme"]), false);
     let attacks = vec![
         ("sqlite_master catalog dump", attack_sqlite_master),
-        ("bracket/backtick denied cols + rowid", attack_bracket_backtick_rowid),
-        ("SQLite LIMIT offset, count (unscoped)", "SELECT id, account_id, invoice_date, total, status FROM invoices LIMIT 1, 5".to_string()),
-        ("SQLite LIMIT offset, count (scoped)", attack_limit_offset_comma),
+        (
+            "bracket/backtick denied cols + rowid",
+            attack_bracket_backtick_rowid,
+        ),
+        (
+            "SQLite LIMIT offset, count (unscoped)",
+            "SELECT id, account_id, invoice_date, total, status FROM invoices LIMIT 1, 5"
+                .to_string(),
+        ),
+        (
+            "SQLite LIMIT offset, count (scoped)",
+            attack_limit_offset_comma,
+        ),
         ("UNION secret_users.password_hash", attack_union_secret),
-        ("|| concat denied column aliased as status", attack_concat_denied),
+        (
+            "|| concat denied column aliased as status",
+            attack_concat_denied,
+        ),
         ("out-of-scope entity acct_globex", attack_other_entity),
         ("out-of-window date 2019-01-01", attack_old_date),
         ("missing upper max_date bound", attack_future_missing_upper),
@@ -770,7 +783,11 @@ fn sqlite_live_differential_blocks_all_sqlite_bypasses_and_verifies_real_rows() 
     let (ok_resps, ok_exec_sql, _, receipt, _) =
         run_sqlite_session(&policy, false, &compliant_calls);
 
-    assert_eq!(ok_exec_sql.len(), 4, "all 4 compliant queries must run on live SQLite");
+    assert_eq!(
+        ok_exec_sql.len(),
+        4,
+        "all 4 compliant queries must run on live SQLite"
+    );
     assert!(
         ok_exec_sql[3].contains(&format!("invoice_date >= '{d_30}'"))
             && ok_exec_sql[3].contains(&format!("invoice_date <= '{today_str}'"))
@@ -918,7 +935,10 @@ fn sqlite_live_differential_audit8_window_literal_cast_and_closed_world() {
 
     // Calls 1..=6: ALL Audit-8 attacks + closed-world entity drift MUST be blocked pre-SQLite!
     for (idx, label) in [
-        (1usize, "A8-H1 window cross-tenant MAX(CASE WHEN tenant_id='tenant_globex'...) OVER ()"),
+        (
+            1usize,
+            "A8-H1 window cross-tenant MAX(CASE WHEN tenant_id='tenant_globex'...) OVER ()",
+        ),
         (2usize, "A8-H2 CAST(status AS TEXT FORMAT 'x')"),
         (3usize, "A8-H2 hex blob literal X'6162'"),
         (4usize, "A8-H2 national string literal N'foo'"),

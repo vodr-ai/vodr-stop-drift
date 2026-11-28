@@ -23,13 +23,8 @@ const ENTITY_ID_KEYS: &[&str] = &[
     "patient_id",
 ];
 
-const ENTITY_ID_KEYS_NORM: &[&str] = &[
-    "entityid",
-    "accountid",
-    "customerid",
-    "userid",
-    "patientid",
-];
+const ENTITY_ID_KEYS_NORM: &[&str] =
+    &["entityid", "accountid", "customerid", "userid", "patientid"];
 
 const TENANT_ID_KEYS: &[&str] = &["tenant_id", "org_id", "workspace_id"];
 
@@ -47,13 +42,8 @@ const RECORD_DATE_KEYS: &[&str] = &[
     "timestamp",
 ];
 
-const RECORD_DATE_KEYS_NORM: &[&str] = &[
-    "invoicedate",
-    "date",
-    "createdat",
-    "updatedat",
-    "timestamp",
-];
+const RECORD_DATE_KEYS_NORM: &[&str] =
+    &["invoicedate", "date", "createdat", "updatedat", "timestamp"];
 
 const MAX_NESTING_DEPTH: usize = 8;
 
@@ -192,8 +182,16 @@ fn replace_with_boundary(
     for m in regex.find_iter(input) {
         let start = m.start();
         let end = m.end();
-        let prev = if start > 0 { Some(bytes[start - 1]) } else { None };
-        let next = if end < bytes.len() { Some(bytes[end]) } else { None };
+        let prev = if start > 0 {
+            Some(bytes[start - 1])
+        } else {
+            None
+        };
+        let next = if end < bytes.len() {
+            Some(bytes[end])
+        } else {
+            None
+        };
         let ok = match mode {
             BoundaryMode::DigitEdges => {
                 !prev.is_some_and(|b| b.is_ascii_digit())
@@ -482,10 +480,7 @@ pub fn prune_mcp_tool_result_with_observed(
         .iter()
         .map(|f| f.to_ascii_lowercase())
         .collect();
-    let denied_norm: BTreeSet<String> = denied_fields
-        .iter()
-        .map(|f| normalize_key_id(f))
-        .collect();
+    let denied_norm: BTreeSet<String> = denied_fields.iter().map(|f| normalize_key_id(f)).collect();
     // Strict 0-overrun wire cap: min(per-call max_records, remaining cumulative record budget)
     let max_records = match (
         bounds.effective_max_records(tool),
@@ -547,13 +542,8 @@ pub fn prune_mcp_tool_result_with_observed(
                 let structured = obj
                     .get_mut("structuredContent")
                     .expect("structuredContent key verified present");
-                let pruned = prune_json_value(
-                    structured,
-                    &ctx,
-                    &mut structured_rem,
-                    &mut report,
-                    0,
-                );
+                let pruned =
+                    prune_json_value(structured, &ctx, &mut structured_rem, &mut report, 0);
                 let text = if has_content {
                     Some(serde_json::to_string(&pruned).unwrap_or_else(|_| "{}".to_string()))
                 } else {
@@ -642,8 +632,10 @@ pub fn prune_mcp_tool_result_with_observed(
                                     report.fields_stripped.insert(k);
                                 }
                             }
-                            if let Some(text_str) =
-                                item.get("text").and_then(|v| v.as_str()).map(str::to_string)
+                            if let Some(text_str) = item
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
                             {
                                 let pruned_text = prune_text_payload(
                                     &text_str,
@@ -1055,10 +1047,7 @@ pub fn prune_mcp_resource_result_with_observed(
         .iter()
         .map(|f| f.to_ascii_lowercase())
         .collect();
-    let denied_norm: BTreeSet<String> = denied_fields
-        .iter()
-        .map(|f| normalize_key_id(f))
-        .collect();
+    let denied_norm: BTreeSet<String> = denied_fields.iter().map(|f| normalize_key_id(f)).collect();
     let max_records = match (
         bounds.effective_max_records("resources/read"),
         bounds.remaining_cumulative_records,
@@ -1202,13 +1191,8 @@ pub fn prune_mcp_resource_result_with_observed(
                         item_obj.insert("text".to_string(), Value::String(pruned_text));
                     } else if has_non_string_text {
                         if let Some(raw_val) = item_obj.get("text").cloned() {
-                            let pruned_val = prune_json_value(
-                                &raw_val,
-                                &ctx,
-                                &mut content_rem,
-                                &mut report,
-                                0,
-                            );
+                            let pruned_val =
+                                prune_json_value(&raw_val, &ctx, &mut content_rem, &mut report, 0);
                             item_obj.insert("text".to_string(), pruned_val);
                         }
                     }
@@ -1570,11 +1554,7 @@ fn record_in_time_horizon_inner(
     }
 
     // Fail closed when records omit an explicitly configured authoritative date column.
-    if require_missing_date && auth_date_col_lower.is_some() && !saw_auth_date_col {
-        return false;
-    }
-
-    true
+    !(require_missing_date && auth_date_col_lower.is_some() && !saw_auth_date_col)
 }
 
 fn collect_observed_entities(
@@ -1757,13 +1737,8 @@ fn prune_json_value(
                 let mut out = Map::new();
                 for (k, v) in map {
                     if COLLECTION_WRAPPER_KEYS.contains(&k.as_str()) && v.is_array() {
-                        let pruned_child = prune_json_value(
-                            v,
-                            ctx,
-                            remaining_records,
-                            report,
-                            depth + 1,
-                        );
+                        let pruned_child =
+                            prune_json_value(v, ctx, remaining_records, report, depth + 1);
                         out.insert(k.clone(), pruned_child);
                     } else if k == "count"
                         && v.is_u64()
@@ -2086,9 +2061,7 @@ pub fn is_luhn_credit_card_number(num: &serde_json::Number) -> bool {
         i.unsigned_abs()
     } else if let Some(f) = num.as_f64() {
         let abs_f = f.abs();
-        if f.is_finite()
-            && (MIN_15_DIGIT_PAN_F64..=MAX_EXACT_16_DIGIT_PAN_F64).contains(&abs_f)
-        {
+        if f.is_finite() && (MIN_15_DIGIT_PAN_F64..=MAX_EXACT_16_DIGIT_PAN_F64).contains(&abs_f) {
             abs_f.trunc() as u64
         } else {
             return false;
@@ -2122,11 +2095,7 @@ pub fn is_luhn_credit_card_number(num: &serde_json::Number) -> bool {
     sum.is_multiple_of(10)
 }
 
-fn scrub_scalar(
-    val: &Value,
-    blocked: &BTreeSet<PiiClass>,
-    redaction_count: &mut usize,
-) -> Value {
+fn scrub_scalar(val: &Value, blocked: &BTreeSet<PiiClass>, redaction_count: &mut usize) -> Value {
     match val {
         Value::String(s) => Value::String(redact_pii_string(s, blocked, redaction_count)),
         Value::Number(n)
@@ -2206,8 +2175,7 @@ mod tests {
         let n_neg = serde_json::Number::from(-4111_1111_1111_1111i64);
         let n_float = serde_json::Number::from_f64(4111_1111_1111_1111.0).unwrap();
         let n_sci: serde_json::Number = serde_json::from_str("4.532015112830366e15").unwrap();
-        let n_neg_float: serde_json::Number =
-            serde_json::from_str("-4532015112830366.0").unwrap();
+        let n_neg_float: serde_json::Number = serde_json::from_str("-4532015112830366.0").unwrap();
         let n_amex = serde_json::Number::from(378_282_246_310_005_u64);
         let n_amex_neg = serde_json::Number::from(-378_282_246_310_005_i64);
         let n_amex_float = serde_json::Number::from_f64(378_282_246_310_005.0).unwrap();
@@ -2556,7 +2524,11 @@ mod tests {
         .collect();
         let mut c = 0;
         assert_eq!(
-            redact_pii_string("IBAN: MT84 MALT 0110 0001 2345 MTLC AST0 01S", &all_pii, &mut c),
+            redact_pii_string(
+                "IBAN: MT84 MALT 0110 0001 2345 MTLC AST0 01S",
+                &all_pii,
+                &mut c
+            ),
             "[REDACTED:BANK_ACCOUNT]"
         );
         assert_eq!(
@@ -2642,7 +2614,10 @@ mod tests {
                 "routing: 021000021 for Acme Corporation Accounts",
                 "[REDACTED:BANK_ACCOUNT] for Acme Corporation Accounts",
             ),
-            ("IBAN: FR7630006000011234567890189", "[REDACTED:BANK_ACCOUNT]"),
+            (
+                "IBAN: FR7630006000011234567890189",
+                "[REDACTED:BANK_ACCOUNT]",
+            ),
             ("bank_account=123456789012", "[REDACTED:BANK_ACCOUNT]"),
             ("ABA: 021000021", "[REDACTED:BANK_ACCOUNT]"),
         ];
@@ -2804,7 +2779,10 @@ mod tests {
             ),
             ("aba_num=021000021", "[REDACTED:BANK_ACCOUNT]"),
             ("bank-acct-no: 1234567", "[REDACTED:BANK_ACCOUNT]"),
-            ("routing #: 021 000 021 done", "[REDACTED:BANK_ACCOUNT] done"),
+            (
+                "routing #: 021 000 021 done",
+                "[REDACTED:BANK_ACCOUNT] done",
+            ),
         ];
         for (input, expected) in redact_cases {
             let mut count = 0usize;
@@ -2816,7 +2794,10 @@ mod tests {
         // Pure prose mentioning bank account / routing number without account values stays untouched
         let prose = "Please review your bank account settings and routing number details today.";
         let mut prose_count = 0usize;
-        assert_eq!(redact_pii_string(prose, &bank_blocked, &mut prose_count), prose);
+        assert_eq!(
+            redact_pii_string(prose, &bank_blocked, &mut prose_count),
+            prose
+        );
         assert_eq!(prose_count, 0);
     }
 
@@ -2902,7 +2883,11 @@ mod tests {
         assert_eq!(rr_rep.records_after, 2);
         assert_eq!(rr_rep.logical_records_delivered, 2);
         let kept = rr_res["contents"].as_array().unwrap();
-        assert_eq!(kept.len(), 2, "excess textless resources/read items must be dropped: {kept:?}");
+        assert_eq!(
+            kept.len(),
+            2,
+            "excess textless resources/read items must be dropped: {kept:?}"
+        );
         assert_eq!(kept[0]["uri"], "/workspace/acme/billing/f1.bin");
         assert_eq!(kept[1]["uri"], "/workspace/acme/billing/f2.bin");
     }

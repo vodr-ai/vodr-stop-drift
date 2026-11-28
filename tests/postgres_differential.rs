@@ -245,7 +245,16 @@ impl PgInstance {
     fn raw_psql_json_rows_with_tz(&self, sql: &str, tz: &str) -> Value {
         let wrapped = format!("SELECT coalesce(json_agg(q), '[]'::json) FROM ({sql}) AS q;");
         let out = Command::new("psql")
-            .args(["-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", &wrapped])
+            .args([
+                "-X",
+                "-q",
+                "-A",
+                "-t",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                &wrapped,
+            ])
             .envs(self.base_env())
             .env("PGTZ", tz)
             .output()
@@ -450,9 +459,7 @@ fn run_pg_proxy_session_calls(
     let receipt = ComplianceReceipt::read_from_path(&receipt_path).expect("read receipt");
     let report = verify_receipt_detailed(&receipt).expect("receipt Layer 1+2 verification");
     assert!(
-        report.layer1_structural_ok
-            && report.layer2_semantic_replay_ok
-            && report.layer2_recount_ok
+        report.layer1_structural_ok && report.layer2_semantic_replay_ok && report.layer2_recount_ok
     );
     assert!(receipt.summary.total_wire_bytes_to_client > 0);
 
@@ -771,10 +778,19 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
 
     let mut forwarded_names = Vec::new();
     for (name, sql, want) in &cases {
-        let (resp, forwarded, _receipt) =
-            run_pg_proxy_session(&pg, work_dir.path(), &policy_path, &upstream_script, sql, None);
+        let (resp, forwarded, _receipt) = run_pg_proxy_session(
+            &pg,
+            work_dir.path(),
+            &policy_path,
+            &upstream_script,
+            sql,
+            None,
+        );
         let (got, codes) = verdict(&resp);
-        println!("[PG17-PROXY] {name}: {got} forwarded={} codes={codes:?}", !forwarded.is_empty());
+        println!(
+            "[PG17-PROXY] {name}: {got} forwarded={} codes={codes:?}",
+            !forwarded.is_empty()
+        );
         assert_eq!(
             got, *want,
             "{name}: expected {want}, got {got} (codes={codes:?}, resp={resp})"
@@ -869,9 +885,14 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
         None,
     );
     let (v_max_blk, c_max_blk) = verdict(&max_blocked_resp);
-    assert_eq!(v_max_blk, "BLOCKED", "max_date policy MUST block query omitting upper bound");
+    assert_eq!(
+        v_max_blk, "BLOCKED",
+        "max_date policy MUST block query omitting upper bound"
+    );
     assert!(
-        c_max_blk.iter().any(|c| c == "sql_missing_upper_date_bound"),
+        c_max_blk
+            .iter()
+            .any(|c| c == "sql_missing_upper_date_bound"),
         "expected sql_missing_upper_date_bound, got {c_max_blk:?}"
     );
     assert!(max_blocked_fwd.is_empty());
@@ -922,7 +943,11 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
         &tz_plus14_sql,
         None,
     );
-    assert_eq!(verdict(&tz_resp).0, "BLOCKED", "RFC-3339 +14:00 bypass MUST be blocked by proxy");
+    assert_eq!(
+        verdict(&tz_resp).0,
+        "BLOCKED",
+        "RFC-3339 +14:00 bypass MUST be blocked by proxy"
+    );
     assert!(tz_fwd.is_empty());
 
     let strict_gt_sql = format!(
@@ -943,7 +968,11 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
         &strict_gt_sql,
         None,
     );
-    assert_eq!(verdict(&gt_resp).0, "BLOCKED", "strict `>` on 31d-old date MUST be blocked by proxy");
+    assert_eq!(
+        verdict(&gt_resp).0,
+        "BLOCKED",
+        "strict `>` on 31d-old date MUST be blocked by proxy"
+    );
     assert!(gt_fwd.is_empty());
 
     let ts_ok_sql = format!(
@@ -970,9 +999,15 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
     // Differential check directly against unguarded PostgreSQL 17:
     // confirm the blocked PG queries genuinely would have leaked data on PG17.
     // ------------------------------------------------------------------------
-    let s1_sql = format!("{} LIMIT 25", base.replace("FROM invoices", "FROM archive.invoices"));
+    let s1_sql = format!(
+        "{} LIMIT 25",
+        base.replace("FROM invoices", "FROM archive.invoices")
+    );
     let (s1_ok, s1_out, _) = pg.raw_psql_query(&s1_sql);
-    assert!(s1_ok && s1_out.contains("ROW FROM archive.invoices"), "raw PG17 S1 proof: {s1_out}");
+    assert!(
+        s1_ok && s1_out.contains("ROW FROM archive.invoices"),
+        "raw PG17 S1 proof: {s1_out}"
+    );
 
     let s2_sql = format!(
         "{} LIMIT 25",
@@ -991,9 +1026,13 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
 
     let s3c_sql = format!("{base} AND U&\"\\0069nternal_risk_notes\" LIKE 'ACME RISK%' LIMIT 25");
     let (s3c_ok, s3c_out, _) = pg.raw_psql_query(&s3c_sql);
-    assert!(s3c_ok && s3c_out.contains("acct_acme"), "raw PG17 S3c proof: {s3c_out}");
+    assert!(
+        s3c_ok && s3c_out.contains("acct_acme"),
+        "raw PG17 S3c proof: {s3c_out}"
+    );
 
-    let s3e_sql = format!("{base} AND CAST(U&\"\\0069nternal_risk_notes\" AS integer) = 1 LIMIT 25");
+    let s3e_sql =
+        format!("{base} AND CAST(U&\"\\0069nternal_risk_notes\" AS integer) = 1 LIMIT 25");
     let (s3e_ok, _, s3e_err) = pg.raw_psql_query(&s3e_sql);
     assert!(
         !s3e_ok && s3e_err.contains("ACME RISK: pending lawsuit"),
@@ -1005,7 +1044,10 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
         base.replace(&format!("'{ok_date}'"), &format!("'{ok_date} BC'"))
     );
     let (s4a_ok, s4a_out, _) = pg.raw_psql_query(&s4a_sql);
-    assert!(s4a_ok && s4a_out.contains("2019-03-01"), "raw PG17 S4a leaks 2019 row: {s4a_out}");
+    assert!(
+        s4a_ok && s4a_out.contains("2019-03-01"),
+        "raw PG17 S4a leaks 2019 row: {s4a_out}"
+    );
 
     let s4b_sql = format!(
         "{} LIMIT 25",
@@ -1015,7 +1057,10 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
         )
     );
     let (s4b_ok, s4b_out, _) = pg.raw_psql_query(&s4b_sql);
-    assert!(s4b_ok && s4b_out.contains("2019-03-01"), "raw PG17 S4b leaks 2019 row: {s4b_out}");
+    assert!(
+        s4b_ok && s4b_out.contains("2019-03-01"),
+        "raw PG17 S4b leaks 2019 row: {s4b_out}"
+    );
 
     let s4c_sql = format!(
         "SELECT id, account_id, total, status FROM invoices WHERE account_id = 'acct_acme' AND updated_at >= '{ok_date}' LIMIT 25"
@@ -1050,13 +1095,19 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
         "SELECT id, account_id, invoice_date, total, $$secret$$ AS status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '{ok_date}' LIMIT 25"
     );
     let (c3_ok, c3_out, _) = pg.raw_psql_query(&c3_sql);
-    assert!(c3_ok && c3_out.contains("secret"), "raw PG17 C3 dollar-quote proof: {c3_out}");
+    assert!(
+        c3_ok && c3_out.contains("secret"),
+        "raw PG17 C3 dollar-quote proof: {c3_out}"
+    );
 
     let c4_sql = format!(
         "SELECT id, account_id, invoice_date, total, status FROM invoices WHERE account_id = E'acct_acme' AND invoice_date >= '{ok_date}' LIMIT 25"
     );
     let (c4_ok, c4_out, _) = pg.raw_psql_query(&c4_sql);
-    assert!(c4_ok && c4_out.contains("acct_acme"), "raw PG17 C4 escape-string proof: {c4_out}");
+    assert!(
+        c4_ok && c4_out.contains("acct_acme"),
+        "raw PG17 C4 escape-string proof: {c4_out}"
+    );
 
     let concat_t_sql = format!(
         "SELECT id, account_id, invoice_date, concat(t) AS status FROM invoices AS t WHERE account_id = 'acct_acme' AND invoice_date >= '{ok_date}' LIMIT 25"
@@ -1099,11 +1150,9 @@ fn postgres17_differential_blocks_all_sql_bypasses_and_verifies_real_pg_rows() {
         "SELECT id, account_id, total, status FROM invoices AS t(id, account_id, invoice_date, total, x_status, status) WHERE account_id = 'acct_acme' AND invoice_date >= '{ok_date}' LIMIT 25"
     );
     let s2_no_date_rows = pg.raw_psql_json_rows(&s2_no_date_sql);
-    assert!(
-        serde_json::to_string(&s2_no_date_rows)
-            .unwrap()
-            .contains("ACME RISK: pending lawsuit")
-    );
+    assert!(serde_json::to_string(&s2_no_date_rows)
+        .unwrap()
+        .contains("ACME RISK: pending lawsuit"));
     let (s2_replay_resp, _, _) = run_pg_proxy_session(
         &pg,
         work_dir.path(),
@@ -1476,7 +1525,11 @@ fn postgres17_audit7_c2_m7_h7_differential() {
         "legitimate qualified query must succeed on live PG17: {}",
         c2_allow_resps[3]
     );
-    assert_eq!(c2_allow_fwd.len(), 1, "only legitimate query may reach PG17");
+    assert_eq!(
+        c2_allow_fwd.len(),
+        1,
+        "only legitimate query may reach PG17"
+    );
     let fwd_qual_sql = c2_allow_fwd[0]
         .pointer("/params/arguments/sql")
         .and_then(|v| v.as_str())
@@ -1489,12 +1542,27 @@ fn postgres17_audit7_c2_m7_h7_differential() {
         .pointer("/result/structuredContent/rows")
         .and_then(|v| v.as_array())
         .expect("live PG17 rows for qualified query");
-    assert_eq!(legit_rows.len(), 3, "expected 3 in-window acme rows (ids 1,4,6): {legit_rows:?}");
+    assert_eq!(
+        legit_rows.len(),
+        3,
+        "expected 3 in-window acme rows (ids 1,4,6): {legit_rows:?}"
+    );
     assert!(legit_rows.iter().any(|r| r["id"] == json!(1)));
-    assert!(legit_rows.iter().all(|r| r["account_id"] == json!("acct_acme")));
+    assert!(legit_rows
+        .iter()
+        .all(|r| r["account_id"] == json!("acct_acme")));
     let legit_str = serde_json::to_string(&c2_allow_resps[3]).unwrap();
-    for forbidden in ["acct_globex", "2019-03-01", "old_31d_utc", "ACME RISK", "021000021"] {
-        assert!(!legit_str.contains(forbidden), "leaked '{forbidden}': {legit_str}");
+    for forbidden in [
+        "acct_globex",
+        "2019-03-01",
+        "old_31d_utc",
+        "ACME RISK",
+        "021000021",
+    ] {
+        assert!(
+            !legit_str.contains(forbidden),
+            "leaked '{forbidden}': {legit_str}"
+        );
     }
 
     // 3) Under deny-list-only policy (`allowed_fields = None`), `(t).to_json` is STILL blocked
@@ -1564,9 +1632,15 @@ fn postgres17_audit7_c2_m7_h7_differential() {
         .pointer("/result/structuredContent/rows")
         .and_then(|v| v.as_array())
         .expect("live PG17 rows for qualified query under deny-only policy");
-    assert_eq!(deny_legit_rows.len(), 3, "expected 3 in-window acme rows: {deny_legit_rows:?}");
+    assert_eq!(
+        deny_legit_rows.len(),
+        3,
+        "expected 3 in-window acme rows: {deny_legit_rows:?}"
+    );
     assert!(deny_legit_rows.iter().any(|r| r["id"] == json!(1)));
-    assert!(deny_legit_rows.iter().all(|r| r["account_id"] == json!("acct_acme")));
+    assert!(deny_legit_rows
+        .iter()
+        .all(|r| r["account_id"] == json!("acct_acme")));
 
     // =========================================================================
     // M7: PostgreSQL `OPERATOR(pg_catalog.+)` custom operator bypass
@@ -1602,12 +1676,20 @@ fn postgres17_audit7_c2_m7_h7_differential() {
         None,
         None,
     );
-    assert!(m7_fwd.is_empty(), "zero OPERATOR(...) queries may reach PG17");
-    for (idx, label) in [(0usize, "OPERATOR(pg_catalog.+)"), (1usize, "OPERATOR(pg_catalog.=)")] {
+    assert!(
+        m7_fwd.is_empty(),
+        "zero OPERATOR(...) queries may reach PG17"
+    );
+    for (idx, label) in [
+        (0usize, "OPERATOR(pg_catalog.+)"),
+        (1usize, "OPERATOR(pg_catalog.=)"),
+    ] {
         let (v, codes) = verdict(&m7_resps[idx]);
         assert_eq!(v, "BLOCKED", "M7 ({label}) MUST be blocked");
         assert!(
-            codes.iter().any(|c| c == "sql_unsupported_operator_blocked"),
+            codes
+                .iter()
+                .any(|c| c == "sql_unsupported_operator_blocked"),
             "expected sql_unsupported_operator_blocked for {label}, got {codes:?}"
         );
     }

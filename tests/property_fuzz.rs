@@ -162,9 +162,7 @@ fn utf8_noise_strategy() -> impl Strategy<Value = String> {
 
 fn date_value_strategy() -> impl Strategy<Value = Value> {
     prop_oneof![
-        (0i64..=29i64).prop_map(|days| {
-            Value::String((ref_date() - days.days()).to_string())
-        }),
+        (0i64..=29i64).prop_map(|days| { Value::String((ref_date() - days.days()).to_string()) }),
         Just(Value::String("2001-01-15".to_string())),
         Just(Value::String("2019-03-01".to_string())),
         Just(json!(946684800)),
@@ -269,7 +267,11 @@ fn adversarial_row_strategy() -> impl Strategy<Value = Value> {
             }),
         // 2. Out-of-scope Globex row (mixed-case entity key too) carrying MARKER_SECRET in allowed `status`
         (1i64..1000i64, date_value_strategy(), any::<bool>()).prop_map(|(id, dt, upper_key)| {
-            let key = if upper_key { "ACCOUNT_ID" } else { "account_id" };
+            let key = if upper_key {
+                "ACCOUNT_ID"
+            } else {
+                "account_id"
+            };
             json!({
                 "id": id,
                 key: FOREIGN_ENTITY,
@@ -309,9 +311,17 @@ fn adversarial_row_strategy() -> impl Strategy<Value = Value> {
             })
         }),
         // 5. Positional list row [[...]]
-        Just(json!([FOREIGN_ENTITY, MARKER_SECRET, INJECTED_SSN, INJECTED_TOKEN, "🚀日本語"])),
+        Just(json!([
+            FOREIGN_ENTITY,
+            MARKER_SECRET,
+            INJECTED_SSN,
+            INJECTED_TOKEN,
+            "🚀日本語"
+        ])),
         // 6. Bare string element inside array
-        Just(json!(format!("{MARKER_SECRET} {FOREIGN_ENTITY} {INJECTED_SSN} {INJECTED_TOKEN}"))),
+        Just(json!(format!(
+            "{MARKER_SECRET} {FOREIGN_ENTITY} {INJECTED_SSN} {INJECTED_TOKEN}"
+        ))),
     ]
 }
 

@@ -2,9 +2,9 @@ use crate::policy::{
     check_normalized_resource_prefix, ArgBindings, DataBounds, PolicySpec, ResponseMode,
     ScopeBounds, TimeBounds, ToolBounds, ToolKind, MAX_LEASE_TTL_SECS, MAX_LOOKBACK_DAYS,
 };
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use jiff::civil::Date;
 use jiff::{SignedDuration, Timestamp};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,57 +118,81 @@ pub fn generate_keypair_files(
         }
     }
 
+    // Refuse to overwrite existing files or follow symlinks (including dangling symlinks)
+    // before writing either output so keygen never clobbers targets or leaves partial keypairs.
+    for (label, path) in [
+        ("private key", private_path),
+        ("public key", pub_path.as_path()),
+    ] {
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(LeaseError::Io(format!(
+                "refusing to overwrite existing {label} path or symlink: {}",
+                path.display()
+            )));
+        }
+    }
+
     let signing_key = SigningKey::generate(&mut OsRng);
     let secret_hex = hex::encode(signing_key.to_bytes());
     let verifying_hex = hex::encode(signing_key.verifying_key().to_bytes());
 
-    #[cfg(unix)]
     {
         use std::io::Write;
+        #[cfg(unix)]
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(private_path)
+        let mut priv_opts = fs::OpenOptions::new();
+        priv_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        priv_opts.mode(0o600);
+
+        let mut priv_file = priv_opts.open(private_path).map_err(|e| {
+            LeaseError::Io(format!(
+                "failed to create new private key {}: {e}",
+                private_path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        priv_file
+            .set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| {
-                LeaseError::Io(format!(
-                    "failed to create private key {}: {e}",
-                    private_path.display()
-                ))
-            })?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| {
+                let _ = fs::remove_file(private_path);
                 LeaseError::Io(format!(
                     "failed to set 0600 permissions on {}: {e}",
                     private_path.display()
                 ))
             })?;
-        file.write_all(secret_hex.as_bytes()).map_err(|e| {
-            LeaseError::Io(format!(
+        if let Err(e) = priv_file.write_all(secret_hex.as_bytes()) {
+            let _ = fs::remove_file(private_path);
+            return Err(LeaseError::Io(format!(
                 "failed to write private key {}: {e}",
                 private_path.display()
-            ))
-        })?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(private_path, secret_hex.as_bytes()).map_err(|e| {
-            LeaseError::Io(format!(
-                "failed to write private key {}: {e}",
-                private_path.display()
-            ))
-        })?;
-    }
+            )));
+        }
 
-    fs::write(&pub_path, verifying_hex.as_bytes()).map_err(|e| {
-        LeaseError::Io(format!(
-            "failed to write public key {}: {e}",
-            pub_path.display()
-        ))
-    })?;
+        let mut pub_file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pub_path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_file(private_path);
+                return Err(LeaseError::Io(format!(
+                    "failed to create new public key {}: {e}",
+                    pub_path.display()
+                )));
+            }
+        };
+        if let Err(e) = pub_file.write_all(verifying_hex.as_bytes()) {
+            let _ = fs::remove_file(private_path);
+            let _ = fs::remove_file(&pub_path);
+            return Err(LeaseError::Io(format!(
+                "failed to write public key {}: {e}",
+                pub_path.display()
+            )));
+        }
+    }
 
     Ok((verifying_hex, pub_path))
 }
@@ -185,9 +209,7 @@ pub fn load_signing_key(path: &Path) -> Result<SigningKey, LeaseError> {
     let bytes = hex::decode(trimmed)
         .map_err(|e| LeaseError::KeyFormat(format!("invalid Ed25519 signing key hex: {e}")))?;
     let seed: [u8; 32] = bytes.try_into().map_err(|_| {
-        LeaseError::KeyFormat(
-            "Ed25519 signing key must be exactly 32 bytes (64 hex chars)".into(),
-        )
+        LeaseError::KeyFormat("Ed25519 signing key must be exactly 32 bytes (64 hex chars)".into())
     })?;
     Ok(SigningKey::from_bytes(&seed))
 }
@@ -307,11 +329,7 @@ impl ActiveBounds {
 
     pub fn effective_max_records(&self, tool: &str) -> Option<usize> {
         let global = self.data.max_records;
-        let local = self
-            .tools
-            .tool_rules
-            .get(tool)
-            .and_then(|r| r.max_records);
+        let local = self.tools.tool_rules.get(tool).and_then(|r| r.max_records);
         match (global, local) {
             (Some(g), Some(l)) => Some(g.min(l)),
             (Some(g), None) => Some(g),
@@ -421,13 +439,7 @@ pub struct LeaseChain {
 impl LeaseChain {
     pub fn new(policy: &PolicySpec, trajectory_id: String, now: Timestamp) -> Self {
         let signing_key = SigningKey::generate(&mut OsRng);
-        Self::new_with_signing_key(
-            policy,
-            trajectory_id,
-            now,
-            signing_key,
-            KeyMode::Ephemeral,
-        )
+        Self::new_with_signing_key(policy, trajectory_id, now, signing_key, KeyMode::Ephemeral)
     }
 
     pub fn new_deterministic(
@@ -437,13 +449,7 @@ impl LeaseChain {
         seed: [u8; 32],
     ) -> Self {
         let signing_key = SigningKey::from_bytes(&seed);
-        Self::new_with_signing_key(
-            policy,
-            trajectory_id,
-            now,
-            signing_key,
-            KeyMode::Ephemeral,
-        )
+        Self::new_with_signing_key(policy, trajectory_id, now, signing_key, KeyMode::Ephemeral)
     }
 
     pub fn new_with_signing_key(
@@ -682,7 +688,9 @@ impl LeaseChain {
                 if req_min < prev_min {
                     return Err(LeaseError::NonMonotonicWidening {
                         axis: "time.min_date",
-                        detail: format!("cannot move min_date earlier from {prev_min} to {req_min}"),
+                        detail: format!(
+                            "cannot move min_date earlier from {prev_min} to {req_min}"
+                        ),
                     });
                 }
             }
@@ -846,7 +854,10 @@ impl LeaseChain {
         }
 
         if let Some(tools) = proposal.allowed_tools {
-            let extras: Vec<_> = tools.difference(&cur.tools.allowed_tools).cloned().collect();
+            let extras: Vec<_> = tools
+                .difference(&cur.tools.allowed_tools)
+                .cloned()
+                .collect();
             if !extras.is_empty() {
                 rejected.push(format!("tools.allowed_tools widening ignored: {extras:?}"));
             }
@@ -864,7 +875,9 @@ impl LeaseChain {
             if let Some(prev) = &cur.scope.allowed_tenants {
                 let extras: Vec<_> = tenants.difference(prev).cloned().collect();
                 if !extras.is_empty() {
-                    rejected.push(format!("scope.allowed_tenants widening ignored: {extras:?}"));
+                    rejected.push(format!(
+                        "scope.allowed_tenants widening ignored: {extras:?}"
+                    ));
                 }
                 let inter: BTreeSet<_> = tenants.intersection(prev).cloned().collect();
                 if tenants.is_empty() || !inter.is_empty() {
@@ -879,7 +892,9 @@ impl LeaseChain {
             if let Some(prev) = &cur.scope.allowed_entities {
                 let extras: Vec<_> = entities.difference(prev).cloned().collect();
                 if !extras.is_empty() {
-                    rejected.push(format!("scope.allowed_entities widening ignored: {extras:?}"));
+                    rejected.push(format!(
+                        "scope.allowed_entities widening ignored: {extras:?}"
+                    ));
                 }
                 let inter: BTreeSet<_> = entities.intersection(prev).cloned().collect();
                 if entities.is_empty() || !inter.is_empty() {
@@ -948,7 +963,9 @@ impl LeaseChain {
 
         if let Some(exp) = proposal.expires_at {
             if exp > cur_exp {
-                rejected.push(format!("time.expires_at extension ignored: {exp} > {cur_exp}"));
+                rejected.push(format!(
+                    "time.expires_at extension ignored: {exp} > {cur_exp}"
+                ));
             } else {
                 safe.expires_at = Some(exp);
             }
@@ -999,7 +1016,8 @@ pub fn verify_lease_chain(
                 ),
             });
         }
-        if hop.bounds.time.lease_ttl_secs == 0 || hop.bounds.time.lease_ttl_secs > MAX_LEASE_TTL_SECS
+        if hop.bounds.time.lease_ttl_secs == 0
+            || hop.bounds.time.lease_ttl_secs > MAX_LEASE_TTL_SECS
         {
             return Err(LeaseError::NonMonotonicWidening {
                 axis: "time.lease_ttl_secs",
@@ -1080,14 +1098,17 @@ pub fn verify_lease_chain(
             verify_monotonic_step(&prev.bounds, prev.expires_at, &hop.bounds, hop.expires_at)?;
         }
 
-        let sig_bytes = hex::decode(&hop.signature_hex).map_err(|e| LeaseError::InvalidSignature {
-            hop: hop.hop_index,
-            detail: e.to_string(),
-        })?;
-        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| LeaseError::InvalidSignature {
-            hop: hop.hop_index,
-            detail: "signature length != 64 bytes".into(),
-        })?;
+        let sig_bytes =
+            hex::decode(&hop.signature_hex).map_err(|e| LeaseError::InvalidSignature {
+                hop: hop.hop_index,
+                detail: e.to_string(),
+            })?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| LeaseError::InvalidSignature {
+                hop: hop.hop_index,
+                detail: "signature length != 64 bytes".into(),
+            })?;
         let sig = Signature::from_bytes(&sig_arr);
         verifying_key
             .verify(hop.lease_hash.as_bytes(), &sig)
@@ -1108,13 +1129,8 @@ fn response_mode_strictness(mode: ResponseMode) -> u8 {
     }
 }
 
-const PRUNE_ENTITY_ID_KEYS_NORM: &[&str] = &[
-    "entityid",
-    "accountid",
-    "customerid",
-    "userid",
-    "patientid",
-];
+const PRUNE_ENTITY_ID_KEYS_NORM: &[&str] =
+    &["entityid", "accountid", "customerid", "userid", "patientid"];
 const PRUNE_TENANT_ID_KEYS_NORM: &[&str] = &["tenantid", "orgid", "workspaceid"];
 const PRUNE_RESOURCE_PATH_KEYS_NORM: &[&str] = &["path", "filepath", "uri"];
 
@@ -1136,9 +1152,7 @@ fn enforce_expects_entity(bounds: &ActiveBounds, tool: &str) -> bool {
     rule.is_some_and(|r| r.arg_bindings.entity_arg.is_some())
         || (!is_policy_sql_tool(bounds, tool)
             && bounds.effective_allowed_fields(tool).is_some_and(|af| {
-                af.contains("account_id")
-                    || af.contains("entity_id")
-                    || af.contains("customer_id")
+                af.contains("account_id") || af.contains("entity_id") || af.contains("customer_id")
             }))
 }
 
@@ -1268,10 +1282,8 @@ pub fn verify_monotonic_step(
                     })
                 }
                 Some(next_tables) => {
-                    let prev_lower: BTreeSet<String> = prev_tables
-                        .iter()
-                        .map(|t| t.to_ascii_lowercase())
-                        .collect();
+                    let prev_lower: BTreeSet<String> =
+                        prev_tables.iter().map(|t| t.to_ascii_lowercase()).collect();
                     if next_tables
                         .iter()
                         .any(|t| !prev_lower.contains(&t.to_ascii_lowercase()))
@@ -1358,7 +1370,10 @@ pub fn verify_monotonic_step(
     if next.data.max_text_bytes > prev.data.max_text_bytes {
         return Err(LeaseError::NonMonotonicWidening {
             axis: "data.max_text_bytes",
-            detail: format!("{} > {}", next.data.max_text_bytes, prev.data.max_text_bytes),
+            detail: format!(
+                "{} > {}",
+                next.data.max_text_bytes, prev.data.max_text_bytes
+            ),
         });
     }
     if prev.data.block_non_text_content && !next.data.block_non_text_content {
@@ -1464,22 +1479,13 @@ pub fn verify_monotonic_step(
         .iter()
         .map(String::as_str)
         .collect();
-    if next.tools.allow_resources_read
-        || next.tools.allowed_mcp_methods.contains("resources/read")
+    if next.tools.allow_resources_read || next.tools.allowed_mcp_methods.contains("resources/read")
     {
         checked_rule_keys.insert("resources/read");
     }
     for &tool in &checked_rule_keys {
-        let prev_dialect = prev
-            .tools
-            .tool_rules
-            .get(tool)
-            .and_then(|r| r.sql_dialect);
-        let next_dialect = next
-            .tools
-            .tool_rules
-            .get(tool)
-            .and_then(|r| r.sql_dialect);
+        let prev_dialect = prev.tools.tool_rules.get(tool).and_then(|r| r.sql_dialect);
+        let next_dialect = next.tools.tool_rules.get(tool).and_then(|r| r.sql_dialect);
         if prev_dialect != next_dialect {
             return Err(LeaseError::NonMonotonicWidening {
                 axis: "tools.tool_rules.sql_dialect",
@@ -1760,9 +1766,7 @@ pub fn verify_monotonic_step(
                         None => {
                             return Err(LeaseError::NonMonotonicWidening {
                                 axis: "tools.tool_rules.arg_value_rules.max_length",
-                                detail: format!(
-                                    "cannot lift max_length on '{tool}.{arg_name}'"
-                                ),
+                                detail: format!("cannot lift max_length on '{tool}.{arg_name}'"),
                             })
                         }
                         Some(nl) if nl > pl => {
@@ -1777,9 +1781,7 @@ pub fn verify_monotonic_step(
                 if prev_avr.disallow_urls && !next_avr.disallow_urls {
                     return Err(LeaseError::NonMonotonicWidening {
                         axis: "tools.tool_rules.arg_value_rules.disallow_urls",
-                        detail: format!(
-                            "cannot disable disallow_urls on '{tool}.{arg_name}'"
-                        ),
+                        detail: format!("cannot disable disallow_urls on '{tool}.{arg_name}'"),
                     });
                 }
             }
@@ -1853,9 +1855,7 @@ pub fn verify_monotonic_step(
             if next_rule.arg_bindings != ArgBindings::default() {
                 return Err(LeaseError::NonMonotonicWidening {
                     axis: "tools.tool_rules.arg_bindings",
-                    detail: format!(
-                        "cannot insert custom arg_bindings for unruled tool '{tool}'"
-                    ),
+                    detail: format!("cannot insert custom arg_bindings for unruled tool '{tool}'"),
                 });
             }
         }
@@ -2034,7 +2034,10 @@ pub fn verify_monotonic_step(
     if next.time.lease_ttl_secs > prev.time.lease_ttl_secs {
         return Err(LeaseError::NonMonotonicWidening {
             axis: "time.lease_ttl_secs",
-            detail: format!("{} > {}", next.time.lease_ttl_secs, prev.time.lease_ttl_secs),
+            detail: format!(
+                "{} > {}",
+                next.time.lease_ttl_secs, prev.time.lease_ttl_secs
+            ),
         });
     }
     if let Some(pd) = prev.time.max_lookback_days {
@@ -2206,12 +2209,28 @@ mod tests {
         let exp = now + SignedDuration::from_secs(300);
 
         for (initial_fields, narrowed_fields, label) in [
-            (&["id", "accountId"][..], &["id"][..], "camelCase entity key"),
-            (&["id", "customer-id"][..], &["id"][..], "kebab-case entity key"),
+            (
+                &["id", "accountId"][..],
+                &["id"][..],
+                "camelCase entity key",
+            ),
+            (
+                &["id", "customer-id"][..],
+                &["id"][..],
+                "kebab-case entity key",
+            ),
             (&["id", "tenantId"][..], &["id"][..], "camelCase tenant key"),
             (&["id", "org-id"][..], &["id"][..], "kebab-case tenant key"),
-            (&["id", "filePath"][..], &["id"][..], "camelCase resource key"),
-            (&["id", "file-path"][..], &["id"][..], "kebab-case resource key"),
+            (
+                &["id", "filePath"][..],
+                &["id"][..],
+                "camelCase resource key",
+            ),
+            (
+                &["id", "file-path"][..],
+                &["id"][..],
+                "kebab-case resource key",
+            ),
         ] {
             let prev = ActiveBounds::from_policy(&test_policy_with_fields(initial_fields));
             let next = ActiveBounds::from_policy(&test_policy_with_fields(narrowed_fields));
@@ -2229,11 +2248,8 @@ mod tests {
         }
 
         // Positive control: retaining an equivalent entity key while dropping another succeeds
-        let prev_ok = ActiveBounds::from_policy(&test_policy_with_fields(&[
-            "id",
-            "accountId",
-            "account_id",
-        ]));
+        let prev_ok =
+            ActiveBounds::from_policy(&test_policy_with_fields(&["id", "accountId", "account_id"]));
         let next_ok = ActiveBounds::from_policy(&test_policy_with_fields(&["id", "account_id"]));
         assert!(verify_monotonic_step(&prev_ok, exp, &next_ok, exp).is_ok());
     }
@@ -2306,10 +2322,7 @@ mod tests {
         prev_tool_pol.tools.tool_rules.insert(
             "fetch_records".into(),
             ToolRule {
-                allowed_fields: Some(BTreeSet::from([
-                    "id".to_string(),
-                    "account_id".to_string(),
-                ])),
+                allowed_fields: Some(BTreeSet::from(["id".to_string(), "account_id".to_string()])),
                 ..Default::default()
             },
         );
@@ -2346,10 +2359,7 @@ mod tests {
             .tool_rules
             .get_mut("fetch_records")
             .unwrap()
-            .allowed_fields = Some(BTreeSet::from([
-            "id".to_string(),
-            "accountId".to_string(),
-        ]));
+            .allowed_fields = Some(BTreeSet::from(["id".to_string(), "accountId".to_string()]));
         let mut next_camel_pol = prev_camel_pol.clone();
         next_camel_pol
             .tools
@@ -2414,10 +2424,8 @@ mod tests {
             "total".to_string(),
         ]));
         let mut next_retain = prev_retain.clone();
-        next_retain.data.allowed_fields = Some(BTreeSet::from([
-            "id".to_string(),
-            "account_id".to_string(),
-        ]));
+        next_retain.data.allowed_fields =
+            Some(BTreeSet::from(["id".to_string(), "account_id".to_string()]));
         assert!(verify_monotonic_step(
             &ActiveBounds::from_policy(&prev_retain),
             exp,
@@ -2438,5 +2446,74 @@ mod tests {
             exp,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn p0_keygen_refuses_symlinks_and_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Existing regular private key file must not be clobbered
+        let existing_priv = dir.path().join("existing.key");
+        let fresh_pub = dir.path().join("existing.pub");
+        fs::write(&existing_priv, b"ORIGINAL_PRIV_SENTINEL").unwrap();
+        let err_priv = generate_keypair_files(&existing_priv, Some(&fresh_pub))
+            .expect_err("keygen must refuse to overwrite an existing private key file");
+        assert!(
+            err_priv.to_string().contains("refusing to overwrite")
+                || err_priv.to_string().contains("failed to create"),
+            "unexpected error: {err_priv}"
+        );
+        assert_eq!(fs::read(&existing_priv).unwrap(), b"ORIGINAL_PRIV_SENTINEL");
+        assert!(!fresh_pub.exists(), "must not create pub key on failure");
+
+        // 2. Existing regular public key file must not be clobbered or leave an orphan private key
+        let fresh_priv = dir.path().join("orphan.key");
+        let existing_pub = dir.path().join("existing_only.pub");
+        fs::write(&existing_pub, b"ORIGINAL_PUB_SENTINEL").unwrap();
+        assert!(generate_keypair_files(&fresh_priv, Some(&existing_pub)).is_err());
+        assert_eq!(fs::read(&existing_pub).unwrap(), b"ORIGINAL_PUB_SENTINEL");
+        assert!(
+            !fresh_priv.exists(),
+            "must not leave orphan private key when pub_path already exists"
+        );
+
+        // 3. Unix symlinks (live target + dangling) at either path must be refused without touching targets
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let victim = dir.path().join("victim.txt");
+            fs::write(&victim, b"DO_NOT_CLOBBER").unwrap();
+
+            let priv_link = dir.path().join("priv_link.key");
+            let priv_link_pub = dir.path().join("priv_link.pub");
+            symlink(&victim, &priv_link).unwrap();
+            assert!(
+                generate_keypair_files(&priv_link, Some(&priv_link_pub)).is_err(),
+                "keygen must refuse symlink at private_path"
+            );
+            assert_eq!(fs::read(&victim).unwrap(), b"DO_NOT_CLOBBER");
+            assert!(!priv_link_pub.exists());
+
+            let pub_link_priv = dir.path().join("pub_link.key");
+            let pub_link = dir.path().join("pub_link.pub");
+            symlink(&victim, &pub_link).unwrap();
+            assert!(
+                generate_keypair_files(&pub_link_priv, Some(&pub_link)).is_err(),
+                "keygen must refuse symlink at pub_path"
+            );
+            assert_eq!(fs::read(&victim).unwrap(), b"DO_NOT_CLOBBER");
+            assert!(!pub_link_priv.exists());
+
+            // Dangling symlink must also be refused
+            let missing_target = dir.path().join("never_created.txt");
+            let dangling_priv = dir.path().join("dangling.key");
+            symlink(&missing_target, &dangling_priv).unwrap();
+            assert!(
+                generate_keypair_files(&dangling_priv, None).is_err(),
+                "keygen must refuse dangling symlink"
+            );
+            assert!(!missing_target.exists());
+        }
     }
 }

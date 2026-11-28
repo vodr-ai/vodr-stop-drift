@@ -4,11 +4,11 @@ use jiff::civil::Date;
 use jiff::Span;
 use serde_json::{json, Value};
 use sqlparser::ast::{
-    BinaryOperator, DataType, Distinct, Expr, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArgumentList, FunctionArguments, GroupByExpr, HavingBound,
-    JsonPathElem, ListAggOnOverflow, NamedWindowExpr, ObjectName, Query, Select, SelectItem,
-    SetExpr, Statement, Subscript, TableFactor, UnaryOperator, Value as SqlValue,
-    WildcardAdditionalOptions, WindowFrameBound, WindowSpec, WindowType,
+    BinaryOperator, DataType, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
+    FunctionArgumentList, FunctionArguments, GroupByExpr, HavingBound, JsonPathElem,
+    ListAggOnOverflow, NamedWindowExpr, ObjectName, Query, Select, SelectItem, SetExpr, Statement,
+    Subscript, TableFactor, UnaryOperator, Value as SqlValue, WildcardAdditionalOptions,
+    WindowFrameBound, WindowSpec, WindowType,
 };
 use sqlparser::dialect::{GenericDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::{Parser, ParserError};
@@ -240,8 +240,8 @@ fn contains_ascii_word_ci(haystack: &str, needle_lower: &str) -> bool {
     for i in 0..=(h.len() - n.len()) {
         let left_ok = i == 0 || !(h[i - 1].is_ascii_alphanumeric() || h[i - 1] == b'_');
         let right_pos = i + n.len();
-        let right_ok = right_pos == h.len()
-            || !(h[right_pos].is_ascii_alphanumeric() || h[right_pos] == b'_');
+        let right_ok =
+            right_pos == h.len() || !(h[right_pos].is_ascii_alphanumeric() || h[right_pos] == b'_');
         if left_ok
             && right_ok
             && h[i..right_pos]
@@ -506,7 +506,8 @@ impl TableQualifiers {
                     out.whole_row_names.insert(bare.clone());
                 }
                 if let Some(a) = alias {
-                    out.whole_row_names.insert(a.name.value.to_ascii_lowercase());
+                    out.whole_row_names
+                        .insert(a.name.value.to_ascii_lowercase());
                 }
                 if select.from.len() == 1 && twj.joins.is_empty() {
                     out.is_single_table = true;
@@ -661,7 +662,9 @@ pub fn evaluate_sql_ast(sql: &str, params: &SqlCheckParams<'_>) -> SqlCheckOutpu
             argument: Some(params.sql_arg_name.to_string()),
             requested: Some(Value::String(sql.to_string())),
             code: "sql_dollar_quote_blocked".into(),
-            detail: "PostgreSQL dollar-quoted strings (`$$` / `$tag$`) are unconditionally forbidden".into(),
+            detail:
+                "PostgreSQL dollar-quoted strings (`$$` / `$tag$`) are unconditionally forbidden"
+                    .into(),
         });
     }
     if contains_postgres_escape_string(sql) {
@@ -829,7 +832,9 @@ fn evaluate_sql_ast_parsed(sql: &str, params: &SqlCheckParams<'_>) -> SqlCheckOu
                 argument: Some(params.sql_arg_name.to_string()),
                 requested: Some(Value::String(sql.to_string())),
                 code: "sql_canonical_roundtrip_failed".into(),
-                detail: "fail-closed: canonicalized SQL AST failed lexical or round-trip equality check".into(),
+                detail:
+                    "fail-closed: canonicalized SQL AST failed lexical or round-trip equality check"
+                        .into(),
             });
         }
     }
@@ -1061,10 +1066,11 @@ fn expr_exceeds_max_depth(root: &Expr, max_depth: usize) -> bool {
                                 FunctionArgumentClause::Having(HavingBound(_, e)) => {
                                     stack.push((e, next));
                                 }
-                                FunctionArgumentClause::OnOverflow(ListAggOnOverflow::Truncate {
-                                    filler: Some(e),
-                                    ..
-                                }) => {
+                                FunctionArgumentClause::OnOverflow(
+                                    ListAggOnOverflow::Truncate {
+                                        filler: Some(e), ..
+                                    },
+                                ) => {
                                     stack.push((e, next));
                                 }
                                 FunctionArgumentClause::IgnoreOrRespectNulls(_)
@@ -1423,7 +1429,13 @@ fn inspect_query(query: &mut Query, params: &SqlCheckParams<'_>, out: &mut SqlCh
             detail: "SQL LIMIT BY clause is forbidden under strict record-cap minimization".into(),
         });
         for lb_expr in &query.limit_by {
-            check_expr_for_subqueries_and_denied_cols(lb_expr, "LIMIT BY", &qualifiers, params, out);
+            check_expr_for_subqueries_and_denied_cols(
+                lb_expr,
+                "LIMIT BY",
+                &qualifiers,
+                params,
+                out,
+            );
         }
     }
     if let Some(offset) = &query.offset {
@@ -1561,9 +1573,8 @@ fn strip_table_qualifiers_in_window_spec(
         {
             ok &= strip_table_qualifiers_in_expr(e, qualifiers);
         }
-        if let Some(
-            WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)),
-        ) = &mut frame.end_bound
+        if let Some(WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e))) =
+            &mut frame.end_bound
         {
             ok &= strip_table_qualifiers_in_expr(e, qualifiers);
         }
@@ -1626,10 +1637,8 @@ fn strip_table_qualifiers_in_expr(expr: &mut Expr, qualifiers: &TableQualifiers)
     match expr {
         Expr::Identifier(_) | Expr::Value(_) | Expr::TypedString { .. } => true,
         Expr::CompoundIdentifier(parts) => {
-            let parts_lower: Vec<String> = parts
-                .iter()
-                .map(|p| p.value.to_ascii_lowercase())
-                .collect();
+            let parts_lower: Vec<String> =
+                parts.iter().map(|p| p.value.to_ascii_lowercase()).collect();
             if let Some(col_lower) = qualifiers.strip_single_table_col(&parts_lower) {
                 if qualifiers.is_whole_row_ident(col_lower) {
                     return false;
@@ -2069,11 +2078,7 @@ fn inspect_select(
                 }
                 for hint_expr in with_hints {
                     check_expr_for_subqueries_and_denied_cols(
-                        hint_expr,
-                        "FROM",
-                        qualifiers,
-                        params,
-                        out,
+                        hint_expr, "FROM", qualifiers, params, out,
                     );
                 }
 
@@ -2371,8 +2376,7 @@ fn inspect_select(
     let mut all_referenced_entities: BTreeSet<String> = BTreeSet::new();
     let mut proven_tenants_by_col: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut all_referenced_tenants: BTreeSet<String> = BTreeSet::new();
-    let mut date_bounds_by_col: BTreeMap<String, (Option<Date>, Option<Date>)> =
-        BTreeMap::new();
+    let mut date_bounds_by_col: BTreeMap<String, (Option<Date>, Option<Date>)> = BTreeMap::new();
     let mut has_unsound_where = false;
 
     if let Some(where_expr) = select.selection.as_mut() {
@@ -2566,8 +2570,12 @@ fn inspect_select(
         });
 
         if !has_single_fully_bounded_col {
-            let has_any_lower = date_bounds_by_col.values().any(|(min_d, _)| min_d.is_some());
-            let has_any_upper = date_bounds_by_col.values().any(|(_, max_d)| max_d.is_some());
+            let has_any_lower = date_bounds_by_col
+                .values()
+                .any(|(min_d, _)| min_d.is_some());
+            let has_any_upper = date_bounds_by_col
+                .values()
+                .any(|(_, max_d)| max_d.is_some());
             let mut emitted_missing = false;
 
             if let Some(earliest) = params.earliest_allowed {
@@ -2651,9 +2659,9 @@ fn is_required_where_scope_or_date_col(col_lower: &str, params: &SqlCheckParams<
             }
         } else {
             let af_has_date = params.allowed_fields.is_some_and(|af| {
-                DATE_COLS.iter().any(|dc| {
-                    field_in_set_ci(af, dc) && !field_in_set_ci(params.denied_fields, dc)
-                })
+                DATE_COLS
+                    .iter()
+                    .any(|dc| field_in_set_ci(af, dc) && !field_in_set_ci(params.denied_fields, dc))
             });
             if !af_has_date && col_lower == fallback_non_denied_date_col(params) {
                 return true;
@@ -3102,10 +3110,8 @@ fn check_expr_for_subqueries_and_denied_cols(
                     });
                 }
             }
-            let parts_lower: Vec<String> = parts
-                .iter()
-                .map(|p| p.value.to_ascii_lowercase())
-                .collect();
+            let parts_lower: Vec<String> =
+                parts.iter().map(|p| p.value.to_ascii_lowercase()).collect();
             if qualifiers.is_whole_row_compound(&parts_lower) {
                 out.drift_axes.insert(DriftAxis::Data);
                 out.violations.push(DriftViolation {
@@ -3241,7 +3247,10 @@ fn check_expr_for_subqueries_and_denied_cols(
                 | BinaryOperator::And
                 | BinaryOperator::Or => {}
                 BinaryOperator::StringConcat
-                    if matches!(params.sql_dialect, SqlDialect::Postgres | SqlDialect::Sqlite) => {}
+                    if matches!(
+                        params.sql_dialect,
+                        SqlDialect::Postgres | SqlDialect::Sqlite
+                    ) => {}
                 BinaryOperator::Xor | BinaryOperator::StringConcat => {
                     out.drift_axes.insert(DriftAxis::Scope);
                     out.drift_axes.insert(DriftAxis::Time);
@@ -3495,8 +3504,8 @@ fn check_expr_for_subqueries_and_denied_cols(
                 .last()
                 .map(|id| id.value.to_ascii_lowercase())
                 .unwrap_or_default();
-            let fn_allowed = func.name.0.len() == 1
-                && SAFE_SQL_FUNCTIONS.contains(&base_fn_lower.as_str());
+            let fn_allowed =
+                func.name.0.len() == 1 && SAFE_SQL_FUNCTIONS.contains(&base_fn_lower.as_str());
             if !fn_allowed {
                 out.drift_axes.insert(DriftAxis::Data);
                 out.drift_axes.insert(DriftAxis::Tool);
@@ -3661,11 +3670,7 @@ fn collect_function_arg_identifiers(
 /// Collect all column identifiers (normalized to lowercase, stripping known table/alias qualifiers)
 /// across the explicit safe `Expr` allowlist.
 /// Returns `false` if any subquery or unsupported expression variant is encountered.
-fn collect_identifiers(
-    expr: &Expr,
-    qualifiers: &TableQualifiers,
-    out: &mut Vec<String>,
-) -> bool {
+fn collect_identifiers(expr: &Expr, qualifiers: &TableQualifiers, out: &mut Vec<String>) -> bool {
     match expr {
         Expr::Identifier(id) => {
             let low = id.value.to_ascii_lowercase();
@@ -3675,10 +3680,8 @@ fn collect_identifiers(
             true
         }
         Expr::CompoundIdentifier(parts) => {
-            let parts_lower: Vec<String> = parts
-                .iter()
-                .map(|p| p.value.to_ascii_lowercase())
-                .collect();
+            let parts_lower: Vec<String> =
+                parts.iter().map(|p| p.value.to_ascii_lowercase()).collect();
             if let Some(col) = qualifiers.strip_single_table_col(&parts_lower) {
                 if !is_sql_pseudo_ident(col) {
                     out.push(col.to_string());
@@ -4406,10 +4409,8 @@ fn col_ident_lower(expr: &Expr, qualifiers: &TableQualifiers) -> Option<String> 
     match expr {
         Expr::Identifier(id) => Some(id.value.to_ascii_lowercase()),
         Expr::CompoundIdentifier(parts) => {
-            let parts_lower: Vec<String> = parts
-                .iter()
-                .map(|p| p.value.to_ascii_lowercase())
-                .collect();
+            let parts_lower: Vec<String> =
+                parts.iter().map(|p| p.value.to_ascii_lowercase()).collect();
             qualifiers
                 .strip_single_table_col(&parts_lower)
                 .map(str::to_string)
@@ -4484,7 +4485,8 @@ fn extract_scope_conjunct(
             op: BinaryOperator::Eq,
             right,
         } => {
-            if let (Some(col), Some(val)) = (col_ident_lower(left, qualifiers), string_literal(right))
+            if let (Some(col), Some(val)) =
+                (col_ident_lower(left, qualifiers), string_literal(right))
             {
                 if ENTITY_COLS.contains(&col.as_str()) || TENANT_COLS.contains(&col.as_str()) {
                     record_domain(&col, [val].into_iter().collect());
@@ -4808,9 +4810,7 @@ fn eval_date_expr(expr: &Expr, reference_date: Date) -> Option<(Date, Date)> {
             value,
         } => parse_plain_iso_date(value).map(|d| (d, d)),
         Expr::Value(SqlValue::SingleQuotedString(s))
-        | Expr::Value(SqlValue::DoubleQuotedString(s)) => {
-            parse_plain_iso_date(s).map(|d| (d, d))
-        }
+        | Expr::Value(SqlValue::DoubleQuotedString(s)) => parse_plain_iso_date(s).map(|d| (d, d)),
         Expr::Identifier(id) if id.value.eq_ignore_ascii_case("CURRENT_DATE") => {
             Some((reference_date, reference_date))
         }
@@ -4944,7 +4944,7 @@ fn parse_interval_seconds_bounds(raw: &str, explicit_unit: Option<&str>) -> Opti
 
     let mut total_lo: i128 = 0;
     let mut total_hi: i128 = 0;
-    for pair in tokens.chunks_exact(2) {
+    for pair in tokens.as_chunks::<2>().0 {
         let num = pair[0].parse::<i128>().ok()?;
         let (u_lo, u_hi) = unit_seconds_range(pair[1])?;
         let a = num.checked_mul(u_lo)?;
@@ -5062,9 +5062,7 @@ fn choose_compliant_date_col(extracted: Option<&str>, params: &SqlCheckParams<'_
     }
     if let Some(c) = extracted {
         let low = c.to_ascii_lowercase();
-        if is_authoritative_date_col(&low, params)
-            && !field_in_set_ci(params.denied_fields, &low)
-        {
+        if is_authoritative_date_col(&low, params) && !field_in_set_ci(params.denied_fields, &low) {
             return low;
         }
     }
@@ -5168,7 +5166,10 @@ fn synthesize_compliant_sql(
 mod tests {
     use super::*;
 
-    fn test_sql_params<'a>(dialect: SqlDialect, denied: &'a BTreeSet<String>) -> SqlCheckParams<'a> {
+    fn test_sql_params<'a>(
+        dialect: SqlDialect,
+        denied: &'a BTreeSet<String>,
+    ) -> SqlCheckParams<'a> {
         SqlCheckParams {
             sql_arg_name: "sql",
             sql_dialect: dialect,
@@ -5278,7 +5279,11 @@ mod tests {
                 "SELECT id || status FROM invoices WHERE account_id = 'acct_acme' AND invoice_date >= '2026-10-26' LIMIT 5",
                 &p,
             );
-            assert!(out.violations.is_empty(), "{dialect:?}: {:?}", out.violations);
+            assert!(
+                out.violations.is_empty(),
+                "{dialect:?}: {:?}",
+                out.violations
+            );
         }
 
         // MySQL & Generic reject `||` and `XOR` with sql_unsound_logic_blocked (Scope + Time)
@@ -5391,10 +5396,12 @@ mod tests {
         // disallow_wildcards = false STILL blocks wildcards when denied_fields is non-empty or allowed_fields is Some
         let mut p_denied = test_sql_params(SqlDialect::Postgres, &denied);
         p_denied.disallow_wildcards = false;
-        assert!(evaluate_sql_ast("SELECT * FROM invoices LIMIT 5", &p_denied)
-            .violations
-            .iter()
-            .any(|v| v.code == "sql_select_wildcard"));
+        assert!(
+            evaluate_sql_ast("SELECT * FROM invoices LIMIT 5", &p_denied)
+                .violations
+                .iter()
+                .any(|v| v.code == "sql_select_wildcard")
+        );
         assert!(
             evaluate_sql_ast("SELECT concat(*) FROM invoices LIMIT 5", &p_denied)
                 .violations
@@ -5538,14 +5545,12 @@ mod tests {
         .violations
         .iter()
         .any(|v| v.code == "sql_comment_blocked"));
-        assert!(
-            evaluate_sql_ast(
-                "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status = '#ok' LIMIT 5",
-                &p_mysql,
-            )
-            .violations
-            .is_empty()
-        );
+        assert!(evaluate_sql_ast(
+            "SELECT status FROM invoices WHERE account_id = 'acct_acme' AND status = '#ok' LIMIT 5",
+            &p_mysql,
+        )
+        .violations
+        .is_empty());
         assert!(evaluate_sql_ast(
             "SELECT $é$x$é$ FROM invoices WHERE account_id = 'acct_acme' LIMIT 5",
             &p,
@@ -5594,7 +5599,9 @@ mod tests {
             let hash_flip = "SELECT id FROM invoices WHERE account_id = 'acct_acme' AND note = '\\' AND status = ' UNION SELECT ssn_owner FROM invoices #' LIMIT 5";
             let out = evaluate_sql_ast(hash_flip, &p);
             assert!(
-                out.violations.iter().any(|v| v.code == "sql_comment_blocked"),
+                out.violations
+                    .iter()
+                    .any(|v| v.code == "sql_comment_blocked"),
                 "{dialect:?} must block quote-parity hash comment: {:?}",
                 out.violations
             );

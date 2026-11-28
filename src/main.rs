@@ -515,13 +515,34 @@ fn main() -> ExitCode {
                             "  response_pruning_enabled     : {}",
                             r.response_pruning_enabled
                         );
-                        println!("  lease_hops_verified          : {}", rep.lease_hops_verified);
-                        println!("  events_hash_verified         : {}", rep.events_hash_verified);
-                        println!("  tool_calls_replayed          : {}", rep.tool_calls_replayed);
-                        println!("  budget_overruns              : {}", rep.budget_overruns_detected);
-                        println!("  allowed_calls                : {}", r.summary.allowed_calls);
-                        println!("  blocked_calls                : {}", r.summary.blocked_calls);
-                        println!("  blocked_mcp_methods          : {}", r.summary.blocked_mcp_methods);
+                        println!(
+                            "  lease_hops_verified          : {}",
+                            rep.lease_hops_verified
+                        );
+                        println!(
+                            "  events_hash_verified         : {}",
+                            rep.events_hash_verified
+                        );
+                        println!(
+                            "  tool_calls_replayed          : {}",
+                            rep.tool_calls_replayed
+                        );
+                        println!(
+                            "  budget_overruns              : {}",
+                            rep.budget_overruns_detected
+                        );
+                        println!(
+                            "  allowed_calls                : {}",
+                            r.summary.allowed_calls
+                        );
+                        println!(
+                            "  blocked_calls                : {}",
+                            r.summary.blocked_calls
+                        );
+                        println!(
+                            "  blocked_mcp_methods          : {}",
+                            r.summary.blocked_mcp_methods
+                        );
                         println!(
                             "  server_notifications_dropped : {}",
                             r.summary.server_notifications_dropped
@@ -530,18 +551,30 @@ fn main() -> ExitCode {
                             "  upstream_errors_redacted     : {}",
                             r.summary.upstream_errors_redacted
                         );
-                        println!("  fields_pruned                : {}", r.summary.total_fields_stripped);
-                        println!("  non_text_blocked             : {}", r.summary.non_text_items_blocked);
+                        println!(
+                            "  fields_pruned                : {}",
+                            r.summary.total_fields_stripped
+                        );
+                        println!(
+                            "  non_text_blocked             : {}",
+                            r.summary.non_text_items_blocked
+                        );
                         println!(
                             "  records_delivered            : {}",
                             r.summary.total_logical_records_delivered
                         );
-                        println!("  bytes_delivered              : {}", r.summary.total_bytes_delivered);
+                        println!(
+                            "  bytes_delivered              : {}",
+                            r.summary.total_bytes_delivered
+                        );
                         println!(
                             "  wire_bytes_to_client         : {}",
                             r.summary.total_wire_bytes_to_client
                         );
-                        println!("  pii_redacted                 : {}", r.summary.total_pii_redactions);
+                        println!(
+                            "  pii_redacted                 : {}",
+                            r.summary.total_pii_redactions
+                        );
                         println!("  receipt_hash                 : {}", r.receipt_hash);
                         ExitCode::SUCCESS
                     }
@@ -612,10 +645,7 @@ fn main() -> ExitCode {
                 if let Some(parent) = output.parent() {
                     if !parent.as_os_str().is_empty() {
                         if let Err(e) = fs::create_dir_all(parent) {
-                            eprintln!(
-                                "failed to create directory for {}: {e}",
-                                output.display()
-                            );
+                            eprintln!("failed to create directory for {}: {e}", output.display());
                             return ExitCode::from(1);
                         }
                     }
@@ -750,11 +780,24 @@ fn detect_arg_bindings(props: &Map<String, Value>) -> ArgBindings {
                 "record_id",
                 "subject_id",
             ],
-            &["entity_id", "account_id", "customer_id", "user_id", "patient_id", "entity"],
+            &[
+                "entity_id",
+                "account_id",
+                "customer_id",
+                "user_id",
+                "patient_id",
+                "entity",
+            ],
         ),
         tenant_arg: pick_matching_prop(
             props,
-            &["tenant_id", "org_id", "organization_id", "workspace_id", "tenant"],
+            &[
+                "tenant_id",
+                "org_id",
+                "organization_id",
+                "workspace_id",
+                "tenant",
+            ],
             &["tenant", "org_id", "workspace_id"],
         ),
         resource_arg: pick_matching_prop(
@@ -827,20 +870,11 @@ fn detect_arg_bindings(props: &Map<String, Value>) -> ArgBindings {
         end_date_arg: pick_matching_prop(
             props,
             &[
-                "end_date",
-                "to_date",
-                "until",
-                "before",
-                "date_to",
-                "end_time",
+                "end_date", "to_date", "until", "before", "date_to", "end_time",
             ],
             &["end_date", "to_date"],
         ),
-        sql_arg: pick_matching_prop(
-            props,
-            &["sql", "query", "sql_query", "statement"],
-            &["sql"],
-        ),
+        sql_arg: pick_matching_prop(props, &["sql", "query", "sql_query", "statement"], &["sql"]),
     }
 }
 
@@ -921,7 +955,10 @@ fn infer_tool_kind(tool_name: &str) -> ToolKind {
         || lower.starts_with("set_")
         || lower.starts_with("put_")
         || lower.starts_with("post_")
-        || matches!(tokens.first().map(String::as_str), Some("set" | "put" | "post"))
+        || matches!(
+            tokens.first().map(String::as_str),
+            Some("set" | "put" | "post")
+        )
     {
         ToolKind::Write
     } else {
@@ -1491,8 +1528,10 @@ mod tests {
         // Non-matching frame cap (64) terminates cleanly
         let (tx2, rx2) = mpsc::channel();
         for i in 0..MAX_NON_MATCHING_FRAMES {
-            tx2.send(Ok(Some(json!({ "jsonrpc": "2.0", "method": "notifications/spam", "params": { "i": i } }))))
-                .unwrap();
+            tx2.send(Ok(Some(
+                json!({ "jsonrpc": "2.0", "method": "notifications/spam", "params": { "i": i } }),
+            )))
+            .unwrap();
         }
         let mut cap2 = CaptureTransport(Vec::new());
         let err = read_response_for_id(&rx2, &mut cap2, 1, Duration::from_secs(2)).unwrap_err();

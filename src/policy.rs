@@ -45,7 +45,9 @@ pub enum PiiClass {
     TaxId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseMode {
     /// Expect structuredContent or valid JSON-in-text; project fields and fail closed if unparseable.
@@ -57,7 +59,9 @@ pub enum ResponseMode {
     StrictStructured,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolKind {
     #[default]
@@ -67,7 +71,9 @@ pub enum ToolKind {
     Admin,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SqlDialect {
     #[default]
@@ -752,8 +758,7 @@ pub fn normalize_prefix_pattern(raw: &str) -> String {
         None => (None, false, raw),
     };
     if preserved_scheme.is_some()
-        && (raw.contains('\\')
-            || stripped.split('/').next().is_some_and(|s| s.contains('@')))
+        && (raw.contains('\\') || stripped.split('/').next().is_some_and(|s| s.contains('@')))
     {
         return String::new();
     }
@@ -878,7 +883,9 @@ impl PolicySpec {
 
     pub fn validate(&self) -> Result<(), PolicyError> {
         if self.policy_id.trim().is_empty() {
-            return Err(PolicyError::Validation("policy_id must be non-empty".into()));
+            return Err(PolicyError::Validation(
+                "policy_id must be non-empty".into(),
+            ));
         }
         if self.tools.allowed_tools.is_empty() {
             return Err(PolicyError::Validation(
@@ -1025,11 +1032,7 @@ impl PolicySpec {
 
     pub fn effective_max_records(&self, tool: &str) -> Option<usize> {
         let global = self.data.max_records;
-        let local = self
-            .tools
-            .tool_rules
-            .get(tool)
-            .and_then(|r| r.max_records);
+        let local = self.tools.tool_rules.get(tool).and_then(|r| r.max_records);
         match (global, local) {
             (Some(g), Some(l)) => Some(g.min(l)),
             (Some(g), None) => Some(g),
@@ -1138,10 +1141,7 @@ mod tests {
             Ok("https://allowed.com/npm/@scope/pkg.json".to_string())
         );
         assert_eq!(
-            check_normalized_resource_prefix(
-                "s3://acme-bucket/billing/inv.json",
-                Some(&prefixes),
-            ),
+            check_normalized_resource_prefix("s3://acme-bucket/billing/inv.json", Some(&prefixes),),
             Ok("s3://acme-bucket/billing/inv.json".to_string())
         );
         assert_eq!(
@@ -1227,11 +1227,17 @@ mod tests {
         assert_eq!(normalize_prefix_pattern("file:///C:/"), "C:/");
 
         assert_eq!(
-            check_normalized_resource_prefix("file:///C:/workspace/acme/a.txt", Some(&win_prefixes)),
+            check_normalized_resource_prefix(
+                "file:///C:/workspace/acme/a.txt",
+                Some(&win_prefixes)
+            ),
             Ok("C:/workspace/acme/a.txt".to_string())
         );
         assert_eq!(
-            check_normalized_resource_prefix("FILE:///C:\\workspace\\acme\\a.txt", Some(&win_prefixes)),
+            check_normalized_resource_prefix(
+                "FILE:///C:\\workspace\\acme\\a.txt",
+                Some(&win_prefixes)
+            ),
             Ok("C:/workspace/acme/a.txt".to_string())
         );
         assert_eq!(
@@ -1239,7 +1245,10 @@ mod tests {
             Ok("C:/workspace/acme/a.txt".to_string())
         );
         assert_eq!(
-            check_normalized_resource_prefix("C:\\workspace\\acme\\sub\\a.txt", Some(&win_prefixes)),
+            check_normalized_resource_prefix(
+                "C:\\workspace\\acme\\sub\\a.txt",
+                Some(&win_prefixes)
+            ),
             Ok("C:/workspace/acme/sub/a.txt".to_string())
         );
         assert_eq!(
@@ -1307,10 +1316,16 @@ mod tests {
                 tool_rules: BTreeMap::new(),
             },
         };
-        assert!(make_policy_with_prefix("C:/workspace/acme/").validate().is_ok());
-        assert!(make_policy_with_prefix("file:///C:/workspace/acme/").validate().is_ok());
+        assert!(make_policy_with_prefix("C:/workspace/acme/")
+            .validate()
+            .is_ok());
+        assert!(make_policy_with_prefix("file:///C:/workspace/acme/")
+            .validate()
+            .is_ok());
         assert!(make_policy_with_prefix("C:/").validate().is_ok());
         assert!(make_policy_with_prefix("C:../secret").validate().is_err());
-        assert!(make_policy_with_prefix("C:/workspace/acme/a.txt:ads").validate().is_err());
+        assert!(make_policy_with_prefix("C:/workspace/acme/a.txt:ads")
+            .validate()
+            .is_err());
     }
 }
