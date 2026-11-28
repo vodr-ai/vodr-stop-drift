@@ -6,7 +6,8 @@ use crate::policy::{check_normalized_resource_prefix, DriftAxis, MIN_WIRE_FRAME_
 use crate::prune::PruningReport;
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
 use jiff::Timestamp;
-use rusqlite::{params, Connection};
+use rand::Rng;
+use rusqlite::{params, Connection, ErrorCode, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1873,6 +1874,37 @@ pub struct TrajectoryLedger {
     last_event_hash: String,
 }
 
+fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Retry transient `SQLITE_BUSY` / `SQLITE_LOCKED` errors with bounded jittered exponential
+/// backoff. Needed alongside `busy_timeout` because SQLite intentionally skips `busy_timeout`
+/// on concurrent `SHARED -> RESERVED` lock upgrades (such as simultaneous first-open
+/// `PRAGMA journal_mode = WAL` transitions on a brand-new database file).
+fn retry_sqlite_busy<T, F>(mut op: F) -> Result<T, rusqlite::Error>
+where
+    F: FnMut() -> Result<T, rusqlite::Error>,
+{
+    const MAX_ATTEMPTS: usize = 64;
+    let mut rng = rand::thread_rng();
+    for attempt in 0..MAX_ATTEMPTS {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(err) if is_sqlite_busy_or_locked(&err) && attempt + 1 < MAX_ATTEMPTS => {
+                let base_ms = (2u64 << attempt.min(5)).min(50);
+                let jitter_ms = rng.gen_range(0..=base_ms);
+                std::thread::sleep(std::time::Duration::from_millis(base_ms + jitter_ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("retry_sqlite_busy always returns inside the loop")
+}
+
 impl TrajectoryLedger {
     #[allow(clippy::too_many_arguments)]
     pub fn open_file(
@@ -1891,9 +1923,9 @@ impl TrajectoryLedger {
             }
         }
         let conn = Connection::open(db_path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        retry_sqlite_busy(|| conn.pragma_update(None, "journal_mode", "WAL"))?;
+        retry_sqlite_busy(|| conn.pragma_update(None, "synchronous", "NORMAL"))?;
         Self::init(
             conn,
             trajectory_id,
@@ -1930,7 +1962,7 @@ impl TrajectoryLedger {
 
     #[allow(clippy::too_many_arguments)]
     fn init(
-        conn: Connection,
+        mut conn: Connection,
         trajectory_id: String,
         policy_id: String,
         policy_hash: String,
@@ -1939,97 +1971,105 @@ impl TrajectoryLedger {
         initial_fsm_state: String,
         started_at: Timestamp,
     ) -> Result<Self, StateError> {
-        conn.execute_batch(
-            "
-            CREATE TABLE IF NOT EXISTS trajectories (
-                trajectory_id TEXT PRIMARY KEY,
-                policy_id TEXT NOT NULL,
-                policy_hash TEXT NOT NULL,
-                root_lease_hash TEXT NOT NULL,
-                verifying_key_hex TEXT NOT NULL,
-                started_at TEXT NOT NULL,
-                finished_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS events (
-                trajectory_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                timestamp TEXT NOT NULL,
-                eval_timestamp TEXT,
-                event_type TEXT NOT NULL,
-                tool_name TEXT,
-                tool_args_json TEXT,
-                fsm_state_before TEXT NOT NULL,
-                fsm_state_after TEXT NOT NULL,
-                decision TEXT NOT NULL,
-                drift_axes_json TEXT NOT NULL,
-                violations_json TEXT NOT NULL,
-                args_hash TEXT,
-                forwarded_args_hash TEXT,
-                pruning_json TEXT,
-                narrowing_hint_json TEXT,
-                taint_flags_json TEXT NOT NULL,
-                pre_call_lease_hop INTEGER NOT NULL,
-                lease_hop_index INTEGER NOT NULL,
-                wire_bytes_sent INTEGER NOT NULL DEFAULT 0,
-                wire_reply_blake3 TEXT,
-                upstream_error_redacted INTEGER NOT NULL DEFAULT 0,
-                upstream_tool_error INTEGER NOT NULL DEFAULT 0,
-                manifest_tools_stripped INTEGER NOT NULL DEFAULT 0,
-                prev_event_hash TEXT NOT NULL,
-                event_hash TEXT NOT NULL,
-                PRIMARY KEY (trajectory_id, seq)
-            );
-            CREATE TABLE IF NOT EXISTS observed_entities (
-                trajectory_id TEXT NOT NULL,
-                entity_id TEXT NOT NULL,
-                first_seen_seq INTEGER NOT NULL,
-                source TEXT NOT NULL,
-                PRIMARY KEY (trajectory_id, entity_id)
-            );
-            CREATE TABLE IF NOT EXISTS taint_ledger (
-                trajectory_id TEXT NOT NULL,
-                label TEXT NOT NULL,
-                applied_at_seq INTEGER NOT NULL,
-                source_tool TEXT NOT NULL,
-                PRIMARY KEY (trajectory_id, label)
-            );
-            ",
-        )?;
+        let started_at_str = started_at.to_string();
+        retry_sqlite_busy(|| {
+            // Acquire RESERVED upfront via BEGIN IMMEDIATE so SQLite's busy_timeout handles
+            // concurrent schema initialization cleanly instead of failing immediately on
+            // SHARED -> RESERVED deadlock avoidance.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS trajectories (
+                    trajectory_id TEXT PRIMARY KEY,
+                    policy_id TEXT NOT NULL,
+                    policy_hash TEXT NOT NULL,
+                    root_lease_hash TEXT NOT NULL,
+                    verifying_key_hex TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    trajectory_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    eval_timestamp TEXT,
+                    event_type TEXT NOT NULL,
+                    tool_name TEXT,
+                    tool_args_json TEXT,
+                    fsm_state_before TEXT NOT NULL,
+                    fsm_state_after TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    drift_axes_json TEXT NOT NULL,
+                    violations_json TEXT NOT NULL,
+                    args_hash TEXT,
+                    forwarded_args_hash TEXT,
+                    pruning_json TEXT,
+                    narrowing_hint_json TEXT,
+                    taint_flags_json TEXT NOT NULL,
+                    pre_call_lease_hop INTEGER NOT NULL,
+                    lease_hop_index INTEGER NOT NULL,
+                    wire_bytes_sent INTEGER NOT NULL DEFAULT 0,
+                    wire_reply_blake3 TEXT,
+                    upstream_error_redacted INTEGER NOT NULL DEFAULT 0,
+                    upstream_tool_error INTEGER NOT NULL DEFAULT 0,
+                    manifest_tools_stripped INTEGER NOT NULL DEFAULT 0,
+                    prev_event_hash TEXT NOT NULL,
+                    event_hash TEXT NOT NULL,
+                    PRIMARY KEY (trajectory_id, seq)
+                );
+                CREATE TABLE IF NOT EXISTS observed_entities (
+                    trajectory_id TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    first_seen_seq INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    PRIMARY KEY (trajectory_id, entity_id)
+                );
+                CREATE TABLE IF NOT EXISTS taint_ledger (
+                    trajectory_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    applied_at_seq INTEGER NOT NULL,
+                    source_tool TEXT NOT NULL,
+                    PRIMARY KEY (trajectory_id, label)
+                );
+                ",
+            )?;
 
-        // Forward-compatible column upgrade when attaching to an older SQLite WAL DB;
-        // ignore ONLY "duplicate column name" and propagate real SQLite I/O or lock errors.
-        for alter_sql in [
-            "ALTER TABLE events ADD COLUMN wire_bytes_sent INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE events ADD COLUMN wire_reply_blake3 TEXT",
-            "ALTER TABLE events ADD COLUMN upstream_error_redacted INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE events ADD COLUMN forwarded_args_hash TEXT",
-            "ALTER TABLE events ADD COLUMN upstream_tool_error INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE events ADD COLUMN manifest_tools_stripped INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE events ADD COLUMN eval_timestamp TEXT",
-        ] {
-            if let Err(err) = conn.execute(alter_sql, []) {
-                let is_dup_col = err
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains("duplicate column name");
-                if !is_dup_col {
-                    return Err(err.into());
+            // Forward-compatible column upgrade when attaching to an older SQLite WAL DB;
+            // ignore ONLY "duplicate column name" and propagate real SQLite I/O or lock errors.
+            for alter_sql in [
+                "ALTER TABLE events ADD COLUMN wire_bytes_sent INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE events ADD COLUMN wire_reply_blake3 TEXT",
+                "ALTER TABLE events ADD COLUMN upstream_error_redacted INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE events ADD COLUMN forwarded_args_hash TEXT",
+                "ALTER TABLE events ADD COLUMN upstream_tool_error INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE events ADD COLUMN manifest_tools_stripped INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE events ADD COLUMN eval_timestamp TEXT",
+            ] {
+                if let Err(err) = tx.execute(alter_sql, []) {
+                    let is_dup_col = err
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("duplicate column name");
+                    if !is_dup_col {
+                        return Err(err);
+                    }
                 }
             }
-        }
 
-        conn.execute(
-            "INSERT INTO trajectories (trajectory_id, policy_id, policy_hash, root_lease_hash, verifying_key_hex, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                trajectory_id,
-                policy_id,
-                policy_hash,
-                root_lease_hash,
-                verifying_key_hex,
-                started_at.to_string(),
-            ],
-        )?;
+            tx.execute(
+                "INSERT INTO trajectories (trajectory_id, policy_id, policy_hash, root_lease_hash, verifying_key_hex, started_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    trajectory_id,
+                    policy_id,
+                    policy_hash,
+                    root_lease_hash,
+                    verifying_key_hex,
+                    started_at_str,
+                ],
+            )?;
+            tx.commit()
+        })?;
 
         Ok(Self {
             conn,
@@ -2075,16 +2115,14 @@ impl TrajectoryLedger {
     pub fn record_entity(&mut self, entity_id: &str, source: &str) -> Result<(), StateError> {
         if !self.observed_entities.contains(entity_id) {
             let seq = (self.events.len() as u64) + 1;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO observed_entities (trajectory_id, entity_id, first_seen_seq, source)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    self.trajectory_id,
-                    entity_id,
-                    i64::try_from(seq).unwrap_or(i64::MAX),
-                    source
-                ],
-            )?;
+            let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
+            retry_sqlite_busy(|| {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO observed_entities (trajectory_id, entity_id, first_seen_seq, source)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![self.trajectory_id, entity_id, seq_i64, source],
+                )
+            })?;
             self.observed_entities.insert(entity_id.to_string());
         }
         Ok(())
@@ -2093,16 +2131,14 @@ impl TrajectoryLedger {
     pub fn add_taint(&mut self, label: &str, source_tool: &str) -> Result<(), StateError> {
         if !self.active_taints.contains(label) {
             let seq = (self.events.len() as u64) + 1;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO taint_ledger (trajectory_id, label, applied_at_seq, source_tool)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    self.trajectory_id,
-                    label,
-                    i64::try_from(seq).unwrap_or(i64::MAX),
-                    source_tool
-                ],
-            )?;
+            let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
+            retry_sqlite_busy(|| {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO taint_ledger (trajectory_id, label, applied_at_seq, source_tool)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![self.trajectory_id, label, seq_i64, source_tool],
+                )
+            })?;
             self.active_taints.insert(label.to_string());
         }
         Ok(())
@@ -2194,49 +2230,67 @@ impl TrajectoryLedger {
         };
         ev.event_hash = ev.compute_hash();
 
-        self.conn.execute(
-            "INSERT INTO events (
-                trajectory_id, seq, timestamp, eval_timestamp, event_type, tool_name, tool_args_json,
-                fsm_state_before, fsm_state_after, decision,
-                drift_axes_json, violations_json, args_hash, forwarded_args_hash,
-                pruning_json, narrowing_hint_json, taint_flags_json,
-                pre_call_lease_hop, lease_hop_index,
-                wire_bytes_sent, wire_reply_blake3, upstream_error_redacted,
-                upstream_tool_error, manifest_tools_stripped,
-                prev_event_hash, event_hash
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
-            params![
-                self.trajectory_id,
-                i64::try_from(ev.seq).unwrap_or(i64::MAX),
-                ev.timestamp.to_string(),
-                ev.eval_timestamp.map(|t| t.to_string()),
-                ev.event_type,
-                ev.tool_name,
-                ev.tool_args.as_ref().map(serde_json::to_string).transpose()?,
-                ev.fsm_state_before,
-                ev.fsm_state_after,
-                serde_json::to_string(&ev.decision)?,
-                serde_json::to_string(&ev.drift_axes)?,
-                serde_json::to_string(&ev.violations)?,
-                ev.args_hash,
-                ev.forwarded_args_hash,
-                ev.pruning.as_ref().map(serde_json::to_string).transpose()?,
-                ev.narrowing_hint
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
-                serde_json::to_string(&ev.taint_flags)?,
-                ev.pre_call_lease_hop,
-                ev.lease_hop_index,
-                ev.wire_bytes_sent as i64,
-                ev.wire_reply_blake3,
-                i64::from(ev.upstream_error_redacted),
-                i64::from(ev.upstream_tool_error),
-                ev.manifest_tools_stripped as i64,
-                ev.prev_event_hash,
-                ev.event_hash,
-            ],
-        )?;
+        let seq_i64 = i64::try_from(ev.seq).unwrap_or(i64::MAX);
+        let ts_str = ev.timestamp.to_string();
+        let eval_ts_str = ev.eval_timestamp.map(|t| t.to_string());
+        let tool_args_json = ev
+            .tool_args
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let decision_json = serde_json::to_string(&ev.decision)?;
+        let drift_axes_json = serde_json::to_string(&ev.drift_axes)?;
+        let violations_json = serde_json::to_string(&ev.violations)?;
+        let pruning_json = ev.pruning.as_ref().map(serde_json::to_string).transpose()?;
+        let narrowing_hint_json = ev
+            .narrowing_hint
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let taint_flags_json = serde_json::to_string(&ev.taint_flags)?;
+
+        retry_sqlite_busy(|| {
+            self.conn.execute(
+                "INSERT INTO events (
+                    trajectory_id, seq, timestamp, eval_timestamp, event_type, tool_name, tool_args_json,
+                    fsm_state_before, fsm_state_after, decision,
+                    drift_axes_json, violations_json, args_hash, forwarded_args_hash,
+                    pruning_json, narrowing_hint_json, taint_flags_json,
+                    pre_call_lease_hop, lease_hop_index,
+                    wire_bytes_sent, wire_reply_blake3, upstream_error_redacted,
+                    upstream_tool_error, manifest_tools_stripped,
+                    prev_event_hash, event_hash
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                params![
+                    self.trajectory_id,
+                    seq_i64,
+                    ts_str,
+                    eval_ts_str,
+                    ev.event_type,
+                    ev.tool_name,
+                    tool_args_json,
+                    ev.fsm_state_before,
+                    ev.fsm_state_after,
+                    decision_json,
+                    drift_axes_json,
+                    violations_json,
+                    ev.args_hash,
+                    ev.forwarded_args_hash,
+                    pruning_json,
+                    narrowing_hint_json,
+                    taint_flags_json,
+                    ev.pre_call_lease_hop,
+                    ev.lease_hop_index,
+                    ev.wire_bytes_sent as i64,
+                    ev.wire_reply_blake3,
+                    i64::from(ev.upstream_error_redacted),
+                    i64::from(ev.upstream_tool_error),
+                    ev.manifest_tools_stripped as i64,
+                    ev.prev_event_hash,
+                    ev.event_hash,
+                ],
+            )
+        })?;
 
         self.current_fsm_state = next_fsm_state;
         self.manifest_tools_stripped += ev.manifest_tools_stripped;
@@ -2250,10 +2304,13 @@ impl TrajectoryLedger {
         lease_chain: &LeaseChain,
         finished_at: Timestamp,
     ) -> Result<ComplianceReceipt, StateError> {
-        self.conn.execute(
-            "UPDATE trajectories SET finished_at = ?1 WHERE trajectory_id = ?2",
-            params![finished_at.to_string(), self.trajectory_id],
-        )?;
+        let finished_str = finished_at.to_string();
+        retry_sqlite_busy(|| {
+            self.conn.execute(
+                "UPDATE trajectories SET finished_at = ?1 WHERE trajectory_id = ?2",
+                params![finished_str, self.trajectory_id],
+            )
+        })?;
 
         let (final_fsm_state, active_taints) = match self.events.last() {
             Some(last) => (last.fsm_state_after.clone(), last.taint_flags.clone()),
@@ -2848,5 +2905,97 @@ mod tests {
                 .contains("duplicate Allowed initialize"),
             "expected duplicate Allowed initialize error, got: {err_dup_init}"
         );
+    }
+
+    #[test]
+    fn wal_concurrent_32_thread_first_open_and_writes_zero_sqlite_busy() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+        let mut policy = crate::policy::PolicySpec::from_path(&policy_path).unwrap();
+        policy.data.max_cumulative_bytes = None;
+
+        // Run 3 fresh brand-new DB rounds, each slamming 32 threads through a Barrier
+        // simultaneously into TrajectoryLedger::open_file + entity/taint/event/finalize writes.
+        for round in 0..3usize {
+            let db_path = dir.path().join(format!("wal_stress_round_{round}.sqlite"));
+            let barrier = Arc::new(Barrier::new(32));
+            let mut handles = Vec::with_capacity(32);
+
+            for worker in 0..32usize {
+                let db_p = db_path.clone();
+                let bar = Arc::clone(&barrier);
+                let pol = policy.clone();
+                handles.push(std::thread::spawn(move || {
+                    let t0: Timestamp = "2026-11-27T12:00:00Z".parse().unwrap();
+                    let traj_id = format!("traj_r{round}_w{worker}");
+                    let chain = LeaseChain::new(&pol, traj_id.clone(), t0);
+                    let reply_hash = blake3::hash(b"{}\n").to_hex().to_string();
+
+                    bar.wait();
+
+                    let mut ledger = TrajectoryLedger::open_file(
+                        &db_p,
+                        traj_id,
+                        pol.policy_id.clone(),
+                        pol.policy_hash(),
+                        &chain.hops()[0].lease_hash,
+                        &chain.verifying_key_hex(),
+                        pol.tools.initial_state.clone(),
+                        t0,
+                    )
+                    .expect("32-thread concurrent open_file must never fail with SQLITE_BUSY");
+
+                    ledger
+                        .record_entity("acct_acme", "stress")
+                        .expect("concurrent record_entity must succeed");
+                    for seq in 0..4i64 {
+                        let ts = t0 + jiff::SignedDuration::from_millis(seq);
+                        ledger
+                            .append_event_with_wire(
+                                ts,
+                                "ping",
+                                None,
+                                None,
+                                pol.tools.initial_state.clone(),
+                                EventDecision::Allowed,
+                                BTreeSet::new(),
+                                Vec::new(),
+                                None,
+                                None,
+                                None,
+                                0,
+                                0,
+                                WireReplyMeta {
+                                    wire_bytes_sent: 3,
+                                    wire_reply_blake3: Some(reply_hash.clone()),
+                                    ..WireReplyMeta::default()
+                                },
+                            )
+                            .expect("concurrent append_event_with_wire must succeed");
+                    }
+                    let receipt = ledger
+                        .finalize_receipt(&chain, t0 + jiff::SignedDuration::from_secs(1))
+                        .expect("concurrent finalize_receipt must succeed");
+                    verify_receipt_detailed(&receipt).expect("concurrent receipt must verify");
+                }));
+            }
+
+            for h in handles {
+                h.join().expect("WAL stress worker thread panicked");
+            }
+
+            let conn = Connection::open(&db_path).unwrap();
+            let traj_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM trajectories", [], |r| r.get(0))
+                .unwrap();
+            let ev_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(traj_cnt, 32);
+            assert_eq!(ev_cnt, 128);
+        }
     }
 }
