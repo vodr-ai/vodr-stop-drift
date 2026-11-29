@@ -2576,50 +2576,17 @@ impl ProxySession {
                 let pre_rem_bytes = self.lease_chain.active().bounds.remaining_cumulative_bytes;
 
                 if delivery_now > self.lease_chain.active().expires_at {
-                    let err_reply = json!({
-                        "jsonrpc": "2.0",
-                        "id": id_val,
-                        "error": {
-                            "code": -32603,
-                            "message": "blocked_by_lease_policy: lease expired before reply delivery"
-                        }
-                    });
-                    let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&err_reply);
-                    let cur_state = self.ledger.current_fsm_state().to_string();
-                    let mut axes = BTreeSet::new();
-                    axes.insert(DriftAxis::Time);
-                    let violations = vec![DriftViolation {
-                        axis: DriftAxis::Time,
-                        argument: None,
-                        requested: Some(json!(method)),
-                        code: "lease_expired".into(),
-                        detail: format!(
-                            "capability lease expired at {} before '{method}' reply delivery",
-                            self.lease_chain.active().expires_at
-                        ),
-                    }];
-                    self.ledger.append_event_with_wire(
-                        delivery_now,
+                    let req_val = json!(method);
+                    self.withhold_expired_mcp_reply(
+                        client,
+                        &id_val,
                         method,
                         None,
                         None,
-                        cur_state,
-                        EventDecision::Blocked,
-                        axes,
-                        violations,
-                        None,
-                        None,
-                        None,
+                        req_val,
                         pre_hop,
-                        pre_hop,
-                        WireReplyMeta {
-                            wire_bytes_sent,
-                            wire_reply_blake3: Some(wire_reply_blake3),
-                            upstream_error_redacted: false,
-                            ..WireReplyMeta::default()
-                        },
+                        delivery_now,
                     )?;
-                    client.write_message(&err_reply)?;
                     continue;
                 }
 
@@ -2946,50 +2913,16 @@ impl ProxySession {
                 let pre_rem_bytes = self.lease_chain.active().bounds.remaining_cumulative_bytes;
 
                 if delivery_now > self.lease_chain.active().expires_at {
-                    let err_reply = json!({
-                        "jsonrpc": "2.0",
-                        "id": id_val,
-                        "error": {
-                            "code": -32603,
-                            "message": "blocked_by_lease_policy: lease expired before reply delivery"
-                        }
-                    });
-                    let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&err_reply);
-                    let cur_state = self.ledger.current_fsm_state().to_string();
-                    let mut axes = BTreeSet::new();
-                    axes.insert(DriftAxis::Time);
-                    let violations = vec![DriftViolation {
-                        axis: DriftAxis::Time,
-                        argument: None,
-                        requested: Some(json!(uri)),
-                        code: "lease_expired".into(),
-                        detail: format!(
-                            "capability lease expired at {} before resources/read reply delivery",
-                            self.lease_chain.active().expires_at
-                        ),
-                    }];
-                    self.ledger.append_event_with_wire(
-                        delivery_now,
-                        "resources/read",
-                        None,
+                    self.withhold_expired_mcp_reply(
+                        client,
+                        &id_val,
+                        "resources/read".to_string(),
                         Some(params_map),
-                        cur_state,
-                        EventDecision::Blocked,
-                        axes,
-                        violations,
                         Some(args_hash),
-                        None,
-                        None,
+                        json!(uri),
                         pre_hop,
-                        pre_hop,
-                        WireReplyMeta {
-                            wire_bytes_sent,
-                            wire_reply_blake3: Some(wire_reply_blake3),
-                            upstream_error_redacted: false,
-                            ..WireReplyMeta::default()
-                        },
+                        delivery_now,
                     )?;
-                    client.write_message(&err_reply)?;
                     continue;
                 }
 
@@ -3352,50 +3285,17 @@ impl ProxySession {
             let pre_rem_bytes = self.lease_chain.active().bounds.remaining_cumulative_bytes;
 
             if delivery_now > self.lease_chain.active().expires_at {
-                let err_reply = json!({
-                    "jsonrpc": "2.0",
-                    "id": id_val,
-                    "error": {
-                        "code": -32603,
-                        "message": "blocked_by_lease_policy: lease expired before reply delivery"
-                    }
-                });
-                let (wire_bytes_sent, wire_reply_blake3) = measure_wire_frame(&err_reply);
-                let cur_state = self.ledger.current_fsm_state().to_string();
-                let mut axes = BTreeSet::new();
-                axes.insert(DriftAxis::Time);
-                let violations = vec![DriftViolation {
-                    axis: DriftAxis::Time,
-                    argument: None,
-                    requested: Some(json!(method)),
-                    code: "lease_expired".into(),
-                    detail: format!(
-                        "capability lease expired at {} before '{method}' reply delivery",
-                        self.lease_chain.active().expires_at
-                    ),
-                }];
-                self.ledger.append_event_with_wire(
-                    delivery_now,
+                let req_val = json!(method);
+                self.withhold_expired_mcp_reply(
+                    client,
+                    &id_val,
                     method,
                     None,
                     None,
-                    cur_state,
-                    EventDecision::Blocked,
-                    axes,
-                    violations,
-                    None,
-                    None,
-                    None,
+                    req_val,
                     pre_hop,
-                    pre_hop,
-                    WireReplyMeta {
-                        wire_bytes_sent,
-                        wire_reply_blake3: Some(wire_reply_blake3),
-                        upstream_error_redacted: false,
-                        ..WireReplyMeta::default()
-                    },
+                    delivery_now,
                 )?;
-                client.write_message(&err_reply)?;
                 continue;
             }
 
@@ -4582,55 +4482,95 @@ impl ProxySession {
                         let can_send = pre_rem_bytes.is_none_or(|rem| {
                             measured_bytes.saturating_add(MIN_WIRE_FRAME_BYTES) <= rem
                         });
-                        let (wire_bytes_sent, wire_reply_blake3) = if can_send {
-                            if pre_rem_bytes.is_some() && measured_bytes > 0 {
-                                let delta = AttenuationDelta {
-                                    debit_bytes: measured_bytes,
-                                    ..Default::default()
-                                };
-                                self.lease_chain.attenuate(
-                                    delta,
-                                    "post_sampling_stray_debit",
-                                    msg_now,
-                                )?;
-                            }
-                            (measured_bytes, Some(measured_hash))
-                        } else {
-                            (0usize, None)
-                        };
-                        let post_hop = self.lease_chain.active().hop_index;
                         let cur_state = self.ledger.current_fsm_state().to_string();
                         let mut axes = BTreeSet::new();
                         axes.insert(DriftAxis::Tool);
-                        let violations = vec![DriftViolation {
+                        let mut violations = vec![DriftViolation {
                             axis: DriftAxis::Tool,
                             argument: None,
                             requested: opt_stray_method.as_ref().map(|m| json!(m)),
                             code: "sampling_stray_request_blocked".into(),
                             detail: "stray client JSON-RPC request blocked while server sampling/createMessage is pending".into(),
                         }];
-                        self.ledger.append_event_with_wire(
-                            msg_now,
-                            "client/sampling_stray_blocked",
-                            opt_stray_method,
-                            None,
-                            cur_state,
-                            EventDecision::Blocked,
-                            axes,
-                            violations,
-                            None,
-                            None,
-                            None,
-                            pre_hop,
-                            post_hop,
-                            WireReplyMeta {
-                                wire_bytes_sent,
-                                wire_reply_blake3,
-                                ..WireReplyMeta::default()
-                            },
-                        )?;
+                        sanitize_violations(&mut violations);
                         if can_send {
+                            let attenuation = if pre_rem_bytes.is_some() && measured_bytes > 0 {
+                                Some((
+                                    AttenuationDelta {
+                                        debit_bytes: measured_bytes,
+                                        ..Default::default()
+                                    },
+                                    "post_sampling_stray_debit".to_string(),
+                                ))
+                            } else {
+                                None
+                            };
+                            let commit_res = self.commit_allowed_reply_or_expiry(
+                                attenuation,
+                                &[],
+                                &[],
+                                PendingLedgerEvent {
+                                    event_type: "client/sampling_stray_blocked".to_string(),
+                                    tool_name: opt_stray_method
+                                        .map(|t| bound_error_snippet(&t, 128)),
+                                    tool_args: None,
+                                    fsm_state_after: cur_state,
+                                    decision: EventDecision::Blocked,
+                                    drift_axes: axes,
+                                    violations,
+                                    args_hash: None,
+                                    pruning: None,
+                                    narrowing_hint: None,
+                                    pre_call_lease_hop: pre_hop,
+                                    wire: WireReplyMeta {
+                                        wire_bytes_sent: measured_bytes,
+                                        wire_reply_blake3: Some(measured_hash),
+                                        ..WireReplyMeta::default()
+                                    },
+                                },
+                            )?;
+                            if commit_res.is_err() {
+                                self.record_blocked_mcp_method(
+                                    "client/sampling_aborted",
+                                    Some("sampling/createMessage".to_string()),
+                                    None,
+                                    None,
+                                    DriftAxis::Time,
+                                    "lease_expired",
+                                    format!(
+                                        "client sampling wait aborted: capability lease expired at {} before stray-request error delivery",
+                                        self.lease_chain.active().expires_at
+                                    ),
+                                )?;
+                                let abort_err = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": pending_srv_id,
+                                    "error": {
+                                        "code": -32000,
+                                        "message": "Client sampling request aborted: lease expired"
+                                    }
+                                });
+                                server.write_message(&abort_err)?;
+                                break;
+                            }
                             client.write_message(&stray_err)?;
+                        } else {
+                            self.ledger.append_event_with_wire(
+                                msg_now,
+                                "client/sampling_stray_blocked",
+                                opt_stray_method.map(|t| bound_error_snippet(&t, 128)),
+                                None,
+                                cur_state,
+                                EventDecision::Blocked,
+                                axes,
+                                violations,
+                                None,
+                                None,
+                                None,
+                                pre_hop,
+                                pre_hop,
+                                WireReplyMeta::default(),
+                            )?;
                         }
                     } else {
                         let hop = self.lease_chain.active().hop_index;
@@ -6733,27 +6673,52 @@ mod tests {
         verify_receipt_detailed(&receipt).expect("A8-H4 sampling receipt must verify");
     }
 
-    struct LockingServerTransport {
+    enum LockRelease {
+        Sleep(Duration),
+        Channel(mpsc::Receiver<()>),
+    }
+
+    struct LockingTransport {
         incoming: VecDeque<Value>,
         written: Vec<Value>,
         db_path: PathBuf,
-        lock_hold: Duration,
+        trigger_on_read_index: usize,
+        reads_served: usize,
+        release: Option<LockRelease>,
         on_lock_acquired: Option<Box<dyn FnOnce() + Send>>,
         lock_thread: Option<thread::JoinHandle<()>>,
     }
 
-    impl LockingServerTransport {
+    impl LockingTransport {
         fn new(
             msgs: Vec<Value>,
             db_path: PathBuf,
             lock_hold: Duration,
             on_lock_acquired: Option<Box<dyn FnOnce() + Send>>,
         ) -> Self {
+            Self::with_release(
+                msgs,
+                db_path,
+                0,
+                LockRelease::Sleep(lock_hold),
+                on_lock_acquired,
+            )
+        }
+
+        fn with_release(
+            msgs: Vec<Value>,
+            db_path: PathBuf,
+            trigger_on_read_index: usize,
+            release: LockRelease,
+            on_lock_acquired: Option<Box<dyn FnOnce() + Send>>,
+        ) -> Self {
             Self {
                 incoming: msgs.into_iter().collect(),
                 written: Vec::new(),
                 db_path,
-                lock_hold,
+                trigger_on_read_index,
+                reads_served: 0,
+                release: Some(release),
                 on_lock_acquired,
                 lock_thread: None,
             }
@@ -6766,27 +6731,36 @@ mod tests {
         }
     }
 
-    impl JsonRpcTransport for LockingServerTransport {
+    impl JsonRpcTransport for LockingTransport {
         fn read_message(&mut self) -> io::Result<Option<Value>> {
             let msg = self.incoming.pop_front();
-            if msg.is_some() && self.lock_thread.is_none() {
-                let db_path = self.db_path.clone();
-                let hold = self.lock_hold;
-                let hook = self.on_lock_acquired.take();
-                let (ready_tx, ready_rx) = mpsc::channel();
-                self.lock_thread = Some(thread::spawn(move || {
-                    let conn = rusqlite::Connection::open(&db_path).unwrap();
-                    conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
-                    let _ = ready_tx.send(());
-                    if let Some(cb) = hook {
-                        cb();
-                    }
-                    thread::sleep(hold);
-                    let _ = conn.execute_batch("COMMIT");
-                }));
-                ready_rx
-                    .recv()
-                    .expect("lock-holder failed to acquire BEGIN EXCLUSIVE");
+            if msg.is_some() {
+                let idx = self.reads_served;
+                self.reads_served += 1;
+                if idx == self.trigger_on_read_index && self.lock_thread.is_none() {
+                    let db_path = self.db_path.clone();
+                    let release = self.release.take().unwrap();
+                    let hook = self.on_lock_acquired.take();
+                    let (ready_tx, ready_rx) = mpsc::channel();
+                    self.lock_thread = Some(thread::spawn(move || {
+                        let conn = rusqlite::Connection::open(&db_path).unwrap();
+                        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+                        let _ = ready_tx.send(());
+                        if let Some(cb) = hook {
+                            cb();
+                        }
+                        match release {
+                            LockRelease::Sleep(hold) => thread::sleep(hold),
+                            LockRelease::Channel(rx) => {
+                                let _ = rx.recv();
+                            }
+                        }
+                        let _ = conn.execute_batch("COMMIT");
+                    }));
+                    ready_rx
+                        .recv()
+                        .expect("lock-holder failed to acquire BEGIN EXCLUSIVE");
+                }
             }
             Ok(msg)
         }
@@ -6831,7 +6805,7 @@ mod tests {
                 "arguments": { "account_id": "acct_acme" }
             }
         })]);
-        let mut server_a = LockingServerTransport::new(
+        let mut server_a = LockingTransport::new(
             vec![json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -6930,7 +6904,7 @@ mod tests {
             }
         })]);
         let clock_advancer = Arc::clone(&shared_clock);
-        let mut server_b = LockingServerTransport::new(
+        let mut server_b = LockingTransport::new(
             vec![json!({
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -7004,10 +6978,11 @@ mod tests {
                 "arguments": { "account_id": "acct_acme" }
             }
         })]);
-        // Advance clock past expiry at 80ms while keeping BEGIN EXCLUSIVE held across both
-        // commit_reply_before_expiry AND the 250ms withhold/finalize lock budgets.
+        // Advance clock past expiry at 80ms while keeping BEGIN EXCLUSIVE held via a release
+        // channel until AFTER run_loop returns (eliminating any fixed-sleep timing race on CI).
+        let (release_tx, release_rx) = mpsc::channel();
         let clock_advancer = Arc::clone(&shared_clock);
-        let mut server = LockingServerTransport::new(
+        let mut server = LockingTransport::with_release(
             vec![json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -7019,7 +6994,8 @@ mod tests {
                 }
             })],
             db_path.clone(),
-            Duration::from_millis(900),
+            0,
+            LockRelease::Channel(release_rx),
             Some(Box::new(move || {
                 thread::sleep(Duration::from_millis(80));
                 *clock_advancer.lock().unwrap() = t0 + jiff::SignedDuration::from_secs(61);
@@ -7031,6 +7007,7 @@ mod tests {
             "permanently wedged SQLite must fail cleanly instead of delivering past expiry",
         );
         let elapsed = t_start.elapsed();
+        let _ = release_tx.send(());
         server.join_lock_thread();
 
         assert!(
@@ -7058,5 +7035,159 @@ mod tests {
         assert_eq!(ev_cnt, 0, "undelivered reply must never be logged as sent");
         assert_eq!(ent_cnt, 0);
         assert_eq!(taint_cnt, 0);
+    }
+
+    #[test]
+    fn p2_sampling_stray_blocked_atomic_commit_no_orphan_hop_and_withholds_on_expiry() {
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let t0: Timestamp = "2026-11-27T12:00:00Z".parse().unwrap();
+        let mut policy = test_policy_with_sampling();
+        policy.time.reference_time = None;
+        policy.time.lease_ttl_secs = 60;
+        policy.data.max_cumulative_bytes = Some(4096);
+
+        let sampling_req = json!({
+            "jsonrpc": "2.0",
+            "id": "samp_stray_p2",
+            "method": "sampling/createMessage",
+            "params": {
+                "messages": [{
+                    "role": "user",
+                    "content": { "type": "text", "text": "confirm?" }
+                }]
+            }
+        });
+
+        // Subtest A: Channel-gated wedged SQLite lock on stray client request during pending
+        // sampling/createMessage must NOT leave an orphaned post_sampling_stray_debit hop or
+        // write stray_err to client.
+        let db_a = dir.path().join("stray_wedged.sqlite");
+        let cfg_a = ProxyConfig {
+            db_path: Some(db_a.clone()),
+            ..ProxyConfig::default()
+        };
+        let mut session_a = ProxySession::with_clock(&policy, cfg_a, move || t0).unwrap();
+        session_a.ledger.set_lock_budget(Duration::from_millis(200));
+
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut client_a = LockingTransport::with_release(
+            vec![
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+                json!({ "jsonrpc": "2.0", "id": 99, "method": "ping" }),
+            ],
+            db_a.clone(),
+            1,
+            LockRelease::Channel(release_rx),
+            None,
+        );
+        let mut server_a = ScriptedTransport::new(vec![
+            sampling_req.clone(),
+            json!({ "jsonrpc": "2.0", "id": 1, "result": {} }),
+        ]);
+
+        let err_a = session_a
+            .run_loop(&mut client_a, &mut server_a)
+            .expect_err("wedged SQLite on stray sampling error must fail cleanly");
+        let _ = release_tx.send(());
+        client_a.join_lock_thread();
+
+        assert!(matches!(err_a, ProxyError::State(StateError::Sqlite(_))));
+        assert_eq!(
+            client_a.written.len(),
+            1,
+            "only sampling/createMessage should reach client; stray_err must not be written"
+        );
+        assert_eq!(
+            session_a.lease_chain.hops().len(),
+            2,
+            "must NOT leak an orphaned post_sampling_stray_debit hop on SQLite failure"
+        );
+        assert!(
+            session_a
+                .lease_chain
+                .hops()
+                .iter()
+                .all(|h| h.reason != "post_sampling_stray_debit"),
+            "post_sampling_stray_debit must not be committed when SQLite write fails"
+        );
+        let conn_a = rusqlite::Connection::open(&db_a).unwrap();
+        let stray_cnt_a: i64 = conn_a
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE event_type = 'client/sampling_stray_blocked'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stray_cnt_a, 0);
+        let flushed_a = session_a
+            .ledger
+            .finalize_receipt(&session_a.lease_chain, t0)
+            .unwrap();
+        verify_receipt_detailed(&flushed_a)
+            .expect("error-flushed receipt must verify with zero orphaned stray debit hop");
+
+        // Subtest B: Synthetic clock advances past expiry while SQLite lock is held during
+        // client/sampling_stray_blocked commit -> withholds stray_err, skips debit hop, logs
+        // client/sampling_aborted (lease_expired), sends abort_err to server, and receipt verifies.
+        let db_b = dir.path().join("stray_expired.sqlite");
+        let shared_clock = Arc::new(Mutex::new(t0));
+        let clock_reader = {
+            let c = Arc::clone(&shared_clock);
+            move || *c.lock().unwrap()
+        };
+        let cfg_b = ProxyConfig {
+            db_path: Some(db_b.clone()),
+            ..ProxyConfig::default()
+        };
+        let mut session_b = ProxySession::with_clock(&policy, cfg_b, clock_reader).unwrap();
+
+        let clock_advancer = Arc::clone(&shared_clock);
+        let mut client_b = LockingTransport::with_release(
+            vec![
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+                json!({ "jsonrpc": "2.0", "id": 99, "method": "ping" }),
+            ],
+            db_b.clone(),
+            1,
+            LockRelease::Sleep(Duration::from_millis(260)),
+            Some(Box::new(move || {
+                thread::sleep(Duration::from_millis(100));
+                *clock_advancer.lock().unwrap() = t0 + jiff::SignedDuration::from_secs(61);
+            })),
+        );
+        let mut server_b = ScriptedTransport::new(vec![
+            sampling_req,
+            json!({ "jsonrpc": "2.0", "id": 1, "result": {} }),
+        ]);
+
+        let receipt_b = session_b.run_loop(&mut client_b, &mut server_b).unwrap();
+        client_b.join_lock_thread();
+
+        let cli_wire_b = serde_json::to_string(&client_b.written).unwrap();
+        assert!(
+            !cli_wire_b
+                .contains("pending server sampling/createMessage request must be answered first"),
+            "stray_err must be withheld once lease expires during lock contention: {cli_wire_b}"
+        );
+        let srv_wire_b = serde_json::to_string(&server_b.written).unwrap();
+        assert!(
+            srv_wire_b.contains("Client sampling request aborted: lease expired"),
+            "server must receive lease_expired abort error: {srv_wire_b}"
+        );
+        assert_eq!(
+            receipt_b.lease_chain.len(),
+            2,
+            "expired stray reply must not push post_sampling_stray_debit hop"
+        );
+        assert!(receipt_b
+            .events
+            .iter()
+            .any(|e| e.event_type == "client/sampling_aborted"
+                && e.decision == EventDecision::Blocked
+                && e.drift_axes.contains(&DriftAxis::Time)));
+        verify_receipt_detailed(&receipt_b)
+            .expect("expired stray sampling receipt must pass Layer 1 & Layer 2 verification");
     }
 }

@@ -1925,10 +1925,66 @@ fn remaining_lease_duration(now: Timestamp, expires_at: Timestamp) -> Duration {
     if nanos <= 0 {
         Duration::ZERO
     } else if nanos > i128::from(u64::MAX) {
-        DEFAULT_SQLITE_LOCK_BUDGET
+        Duration::MAX
     } else {
         Duration::from_nanos(nanos as u64)
     }
+}
+
+/// Handle a transient `SQLITE_BUSY` / `SQLITE_LOCKED` error inside
+/// [`TrajectoryLedger::commit_reply_before_expiry`] while honoring both `expires_at` and
+/// `lock_deadline`. Returns `Ok(())` when the caller should retry, or `Err(...)` immediately
+/// when either the lease expired or the elapsed lock budget is exhausted.
+fn sleep_sqlite_busy_before_expiry<FNow>(
+    err: rusqlite::Error,
+    min_timestamp: Timestamp,
+    expires_at: Timestamp,
+    lock_deadline: Instant,
+    clock_now: &FNow,
+    rng: &mut impl Rng,
+    attempt: &mut u32,
+) -> Result<(), StateError>
+where
+    FNow: Fn() -> Timestamp,
+{
+    let after_now = clock_now().max(min_timestamp);
+    if after_now > expires_at {
+        return Err(StateError::LeaseExpiredBeforeCommit {
+            now: after_now,
+            expires_at,
+        });
+    }
+    let lease_rem_after = remaining_lease_duration(after_now, expires_at);
+    let lock_rem_after = lock_deadline.saturating_duration_since(Instant::now());
+    if lease_rem_after.is_zero() {
+        // On a real clock at the exact expiry boundary, a 2ms pause crosses expires_at so the
+        // caller withholds cleanly; on a frozen synthetic clock, fall back to the lock budget.
+        std::thread::sleep(Duration::from_millis(2).min(lock_rem_after));
+        let boundary_now = clock_now().max(min_timestamp);
+        if boundary_now > expires_at {
+            return Err(StateError::LeaseExpiredBeforeCommit {
+                now: boundary_now,
+                expires_at,
+            });
+        }
+    }
+    let rem_budget = lock_deadline.saturating_duration_since(Instant::now());
+    if rem_budget.is_zero() {
+        return Err(err.into());
+    }
+    let base_ms = (2u64 << (*attempt).min(5)).min(50);
+    let jitter_ms = rng.gen_range(0..=base_ms);
+    let max_sleep = if lease_rem_after.is_zero() {
+        rem_budget
+    } else {
+        rem_budget.min(lease_rem_after)
+    };
+    let sleep_dur = Duration::from_millis(base_ms + jitter_ms).min(max_sleep);
+    if !sleep_dur.is_zero() {
+        std::thread::sleep(sleep_dur);
+    }
+    *attempt = attempt.saturating_add(1);
+    Ok(())
 }
 
 /// Retry transient `SQLITE_BUSY` / `SQLITE_LOCKED` errors within ONE single elapsed-time
@@ -2500,44 +2556,15 @@ impl TrajectoryLedger {
             {
                 Ok(tx) => tx,
                 Err(err) if is_sqlite_busy_or_locked(&err) => {
-                    let after_now = clock_now().max(min_timestamp);
-                    if after_now > expires_at {
-                        return Err(StateError::LeaseExpiredBeforeCommit {
-                            now: after_now,
-                            expires_at,
-                        });
-                    }
-                    let lease_rem_after = remaining_lease_duration(after_now, expires_at);
-                    let lock_rem_after = lock_deadline.saturating_duration_since(Instant::now());
-                    if lease_rem_after.is_zero() {
-                        // On a real clock at the exact expiry boundary, a 2ms pause crosses
-                        // expires_at so the caller withholds cleanly; on a frozen synthetic
-                        // clock, fall back to the lock budget.
-                        std::thread::sleep(Duration::from_millis(2).min(lock_rem_after));
-                        let boundary_now = clock_now().max(min_timestamp);
-                        if boundary_now > expires_at {
-                            return Err(StateError::LeaseExpiredBeforeCommit {
-                                now: boundary_now,
-                                expires_at,
-                            });
-                        }
-                    }
-                    let rem_budget = lock_deadline.saturating_duration_since(Instant::now());
-                    if rem_budget.is_zero() {
-                        return Err(err.into());
-                    }
-                    let base_ms = (2u64 << attempt.min(5)).min(50);
-                    let jitter_ms = rng.gen_range(0..=base_ms);
-                    let max_sleep = if lease_rem_after.is_zero() {
-                        rem_budget
-                    } else {
-                        rem_budget.min(lease_rem_after)
-                    };
-                    let sleep_dur = Duration::from_millis(base_ms + jitter_ms).min(max_sleep);
-                    if !sleep_dur.is_zero() {
-                        std::thread::sleep(sleep_dur);
-                    }
-                    attempt = attempt.saturating_add(1);
+                    sleep_sqlite_busy_before_expiry(
+                        err,
+                        min_timestamp,
+                        expires_at,
+                        lock_deadline,
+                        &clock_now,
+                        &mut rng,
+                        &mut attempt,
+                    )?;
                     continue;
                 }
                 Err(err) => return Err(err.into()),
@@ -2564,7 +2591,7 @@ impl TrajectoryLedger {
             };
             let post_call_hop = prepared_hop
                 .as_ref()
-                .map_or(pending.pre_call_lease_hop, |h| h.hop_index);
+                .map_or(pending.pre_call_lease_hop, |h| h.hop_index());
 
             let mut ev = AuditEvent {
                 seq,
@@ -2596,7 +2623,7 @@ impl TrajectoryLedger {
             ev.event_hash = ev.compute_hash();
             let ts_str = ev.timestamp.to_string();
 
-            let tx_res: Result<(), rusqlite::Error> = (|| {
+            let tx_res: Result<(), StateError> = (|| {
                 for (ent, src) in &new_entities {
                     tx.execute(
                         "INSERT OR IGNORE INTO observed_entities (trajectory_id, entity_id, first_seen_seq, source)
@@ -2651,13 +2678,28 @@ impl TrajectoryLedger {
                         ev.event_hash,
                     ],
                 )?;
-                tx.commit()
+                // Defense-in-depth for non-WAL rollback-journal filesystems: re-verify expiry
+                // and tighten busy_timeout to the remaining lease + lock budget right before commit.
+                let pre_commit_now = clock_now().max(min_timestamp);
+                if pre_commit_now > expires_at {
+                    return Err(StateError::LeaseExpiredBeforeCommit {
+                        now: pre_commit_now,
+                        expires_at,
+                    });
+                }
+                let commit_slice = lock_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(remaining_lease_duration(pre_commit_now, expires_at))
+                    .min(SQLITE_BUSY_SLICE);
+                let _ = tx.busy_timeout(commit_slice);
+                tx.commit()?;
+                Ok(())
             })();
 
             match tx_res {
                 Ok(()) => {
                     if let Some(hop) = prepared_hop {
-                        lease_chain.commit_prepared(hop);
+                        lease_chain.commit_prepared(hop)?;
                     }
                     for (ent, _) in &new_entities {
                         self.observed_entities.insert((*ent).to_string());
@@ -2671,44 +2713,18 @@ impl TrajectoryLedger {
                     self.events.push(ev);
                     return Ok(commit_now);
                 }
-                Err(err) if is_sqlite_busy_or_locked(&err) => {
-                    let after_now = clock_now().max(min_timestamp);
-                    if after_now > expires_at {
-                        return Err(StateError::LeaseExpiredBeforeCommit {
-                            now: after_now,
-                            expires_at,
-                        });
-                    }
-                    let lease_rem_after = remaining_lease_duration(after_now, expires_at);
-                    let lock_rem_after = lock_deadline.saturating_duration_since(Instant::now());
-                    if lease_rem_after.is_zero() {
-                        std::thread::sleep(Duration::from_millis(2).min(lock_rem_after));
-                        let boundary_now = clock_now().max(min_timestamp);
-                        if boundary_now > expires_at {
-                            return Err(StateError::LeaseExpiredBeforeCommit {
-                                now: boundary_now,
-                                expires_at,
-                            });
-                        }
-                    }
-                    let rem_budget = lock_deadline.saturating_duration_since(Instant::now());
-                    if rem_budget.is_zero() {
-                        return Err(err.into());
-                    }
-                    let base_ms = (2u64 << attempt.min(5)).min(50);
-                    let jitter_ms = rng.gen_range(0..=base_ms);
-                    let max_sleep = if lease_rem_after.is_zero() {
-                        rem_budget
-                    } else {
-                        rem_budget.min(lease_rem_after)
-                    };
-                    let sleep_dur = Duration::from_millis(base_ms + jitter_ms).min(max_sleep);
-                    if !sleep_dur.is_zero() {
-                        std::thread::sleep(sleep_dur);
-                    }
-                    attempt = attempt.saturating_add(1);
+                Err(StateError::Sqlite(err)) if is_sqlite_busy_or_locked(&err) => {
+                    sleep_sqlite_busy_before_expiry(
+                        err,
+                        min_timestamp,
+                        expires_at,
+                        lock_deadline,
+                        &clock_now,
+                        &mut rng,
+                        &mut attempt,
+                    )?;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -3589,5 +3605,103 @@ mod tests {
             .unwrap();
         assert_eq!(receipt.events.len(), 1);
         verify_receipt_detailed(&receipt).unwrap();
+    }
+
+    #[test]
+    fn p2_commit_reply_before_expiry_exhausts_lock_budget_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("commit_reply_budget.sqlite");
+        let policy_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+        let mut policy = crate::policy::PolicySpec::from_path(&policy_path).unwrap();
+        policy.time.lease_ttl_secs = 60;
+
+        let t0: Timestamp = "2026-11-27T12:00:00Z".parse().unwrap();
+        let mut chain = LeaseChain::new(&policy, "traj_commit_budget".into(), t0);
+        let budget = Duration::from_millis(250);
+        let mut ledger = TrajectoryLedger::open_file_with_budget(
+            &db_path,
+            "traj_commit_budget".into(),
+            policy.policy_id.clone(),
+            policy.policy_hash(),
+            &chain.hops()[0].lease_hash,
+            &chain.verifying_key_hex(),
+            policy.tools.initial_state.clone(),
+            t0,
+            budget,
+        )
+        .unwrap();
+
+        // Hold an exclusive write lock while the lease remains unexpired (fixed clock at t0).
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let reply_hash = blake3::hash(b"{}\n").to_hex().to_string();
+        let t_start = Instant::now();
+        let err = ledger
+            .commit_reply_before_expiry(
+                &mut chain,
+                Some((
+                    AttenuationDelta {
+                        debit_bytes: 12,
+                        ..Default::default()
+                    },
+                    "budget_test_debit".to_string(),
+                )),
+                t0,
+                || t0,
+                &[("acct_acme".to_string(), "request".to_string())],
+                &[("sensitive_taint".to_string(), "get_account".to_string())],
+                PendingLedgerEvent {
+                    event_type: "ping".to_string(),
+                    tool_name: None,
+                    tool_args: None,
+                    fsm_state_after: "mutated_state".to_string(),
+                    decision: EventDecision::Allowed,
+                    drift_axes: BTreeSet::new(),
+                    violations: Vec::new(),
+                    args_hash: None,
+                    pruning: None,
+                    narrowing_hint: None,
+                    pre_call_lease_hop: 0,
+                    wire: WireReplyMeta {
+                        wire_bytes_sent: 12,
+                        wire_reply_blake3: Some(reply_hash),
+                        ..WireReplyMeta::default()
+                    },
+                },
+            )
+            .expect_err("unexpired commit_reply_before_expiry must fail after lock_budget");
+        let elapsed = t_start.elapsed();
+
+        assert!(
+            matches!(&err, StateError::Sqlite(e) if is_sqlite_busy_or_locked(e)),
+            "expected SQLITE_BUSY/LOCKED on budget exhaustion, got: {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(1200),
+            "commit_reply_before_expiry elapsed {elapsed:?} escaped single {budget:?} budget"
+        );
+        assert_eq!(chain.hops().len(), 1, "failed commit must not mutate chain");
+        assert!(ledger.observed_entities().is_empty());
+        assert!(ledger.active_taints().is_empty());
+        assert_eq!(ledger.current_fsm_state(), policy.tools.initial_state);
+
+        blocker.execute_batch("COMMIT").unwrap();
+        drop(blocker);
+
+        let verify_conn = Connection::open(&db_path).unwrap();
+        let ev_cnt: i64 = verify_conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let ent_cnt: i64 = verify_conn
+            .query_row("SELECT COUNT(*) FROM observed_entities", [], |r| r.get(0))
+            .unwrap();
+        let taint_cnt: i64 = verify_conn
+            .query_row("SELECT COUNT(*) FROM taint_ledger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ev_cnt, 0);
+        assert_eq!(ent_cnt, 0);
+        assert_eq!(taint_cnt, 0);
     }
 }

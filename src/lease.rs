@@ -430,6 +430,25 @@ impl CapabilityLease {
     }
 }
 
+/// Opaque monotonic child lease minted by [`LeaseChain::prepare_attenuate`] and committed via
+/// [`LeaseChain::commit_prepared`]. Keeping the inner [`CapabilityLease`] private prevents
+/// external callers from constructing forged, widened, or unlinked hops.
+#[derive(Debug, Clone)]
+pub struct PreparedLease {
+    lease: CapabilityLease,
+    signer_verifying_key: [u8; 32],
+}
+
+impl PreparedLease {
+    pub fn hop_index(&self) -> u32 {
+        self.lease.hop_index
+    }
+
+    pub fn lease(&self) -> &CapabilityLease {
+        &self.lease
+    }
+}
+
 pub struct LeaseChain {
     signing_key: SigningKey,
     key_mode: KeyMode,
@@ -519,13 +538,28 @@ impl LeaseChain {
         now: Timestamp,
     ) -> Result<&CapabilityLease, LeaseError> {
         let next = self.prepare_attenuate(delta, reason, now)?;
-        Ok(self.commit_prepared(next))
+        self.commit_prepared(next)
     }
 
-    /// Commit a child hop previously signed via [`Self::prepare_attenuate`].
-    pub fn commit_prepared(&mut self, next: CapabilityLease) -> &CapabilityLease {
-        self.hops.push(next);
-        self.active()
+    /// Commit a child hop previously signed via [`Self::prepare_attenuate`], enforcing strict
+    /// chain-tip linkage, hop continuity, trajectory identity, monotonicity, and key match.
+    pub fn commit_prepared(&mut self, next: PreparedLease) -> Result<&CapabilityLease, LeaseError> {
+        let active = self.active();
+        let expected_hop = active.hop_index.checked_add(1);
+        if next.lease.parent_hash != active.lease_hash
+            || expected_hop != Some(next.lease.hop_index)
+            || next.lease.trajectory_id != active.trajectory_id
+            || next.lease.issued_at < active.issued_at
+            || next.signer_verifying_key != self.verifying_key().to_bytes()
+        {
+            return Err(LeaseError::ParentHashMismatch {
+                hop: next.lease.hop_index,
+                expected: active.lease_hash.clone(),
+                found: next.lease.parent_hash,
+            });
+        }
+        self.hops.push(next.lease);
+        Ok(self.active())
     }
 
     /// Compute and sign the next monotonic child hop WITHOUT mutating `self.hops` yet.
@@ -534,7 +568,7 @@ impl LeaseChain {
         delta: AttenuationDelta,
         reason: impl Into<String>,
         now: Timestamp,
-    ) -> Result<CapabilityLease, LeaseError> {
+    ) -> Result<PreparedLease, LeaseError> {
         let prev = self.active().clone();
         let mut next_bounds = prev.bounds.clone();
         let mut next_expires_at = prev.expires_at;
@@ -803,7 +837,10 @@ impl LeaseChain {
         next.lease_hash = next.compute_hash();
         let sig = self.signing_key.sign(next.lease_hash.as_bytes());
         next.signature_hex = hex::encode(sig.to_bytes());
-        Ok(next)
+        Ok(PreparedLease {
+            lease: next,
+            signer_verifying_key: self.verifying_key().to_bytes(),
+        })
     }
 
     /// Safely accepts an untrusted sub-lease proposal (e.g., from an LLM or planner):
@@ -2531,5 +2568,87 @@ mod tests {
             );
             assert!(!missing_target.exists());
         }
+    }
+
+    #[test]
+    fn p2_prepared_lease_rejects_stale_and_cross_chain_commits() {
+        let now: Timestamp = "2026-11-27T12:00:00Z".parse().unwrap();
+        let policy_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+        let policy = PolicySpec::from_path(&policy_path).unwrap();
+
+        let mut chain_a = LeaseChain::new(&policy, "traj_prepared_a".into(), now);
+        let mut chain_b = LeaseChain::new(&policy, "traj_prepared_b".into(), now);
+
+        // 1. Stale prepared hop: prepare -> attenuate -> commit_prepared(stale) must fail
+        let stale_hop = chain_a
+            .prepare_attenuate(
+                AttenuationDelta {
+                    debit_bytes: 16,
+                    ..Default::default()
+                },
+                "stale_debit",
+                now,
+            )
+            .unwrap();
+        assert_eq!(stale_hop.hop_index(), 1);
+        assert_eq!(chain_a.hops().len(), 1);
+
+        chain_a
+            .attenuate(
+                AttenuationDelta {
+                    debit_bytes: 32,
+                    ..Default::default()
+                },
+                "intervening_debit",
+                now,
+            )
+            .unwrap();
+        assert_eq!(chain_a.hops().len(), 2);
+
+        let stale_err = chain_a
+            .commit_prepared(stale_hop.clone())
+            .expect_err("stale PreparedLease must be rejected");
+        assert!(
+            matches!(stale_err, LeaseError::ParentHashMismatch { .. }),
+            "expected ParentHashMismatch for stale hop, got: {stale_err:?}"
+        );
+        assert_eq!(chain_a.hops().len(), 2);
+
+        // 2. Cross-chain prepared hop: prepared on chain_a cannot commit onto chain_b
+        let fresh_a = chain_a
+            .prepare_attenuate(
+                AttenuationDelta {
+                    debit_bytes: 8,
+                    ..Default::default()
+                },
+                "cross_chain_debit",
+                now,
+            )
+            .unwrap();
+        let cross_err = chain_b
+            .commit_prepared(fresh_a)
+            .expect_err("PreparedLease from chain_a must be rejected on chain_b");
+        assert!(
+            matches!(cross_err, LeaseError::ParentHashMismatch { .. }),
+            "expected ParentHashMismatch for cross-chain hop, got: {cross_err:?}"
+        );
+        assert_eq!(chain_b.hops().len(), 1);
+
+        // 3. Valid prepared hop commits cleanly and preserves full chain verification
+        let valid_b = chain_b
+            .prepare_attenuate(
+                AttenuationDelta {
+                    debit_bytes: 24,
+                    ..Default::default()
+                },
+                "valid_prepared_debit",
+                now,
+            )
+            .unwrap();
+        chain_b.commit_prepared(valid_b).unwrap();
+        assert_eq!(chain_b.hops().len(), 2);
+        verify_lease_chain(chain_b.hops(), &chain_b.verifying_key())
+            .expect("committed PreparedLease chain must verify");
     }
 }
