@@ -8089,7 +8089,7 @@ allowed_tenants = ["tenant_acme"]
 require_explicit_scope_args = true
 
 [time]
-lease_ttl_secs = 1
+lease_ttl_secs = 3
 
 [tools]
 allowed_tools = ["dummy_tool"]
@@ -8179,10 +8179,12 @@ initial_state = "init"
         )
         .unwrap();
 
-        // 3. Sleep 1.45s past the original 1s TTL with ZERO client requests!
-        //    The background reaper runs every <= 250ms; without idle step-up polling, the session
-        //    would be reaped around t=1.0s and ping would return 404 session_not_found.
-        thread::sleep(Duration::from_millis(1450));
+        // 3. Wait past the original 3s TTL with ZERO client requests!
+        //    Using a 3s initial TTL gives ample headroom on busy CI VMs for initialize +
+        //    step-up file creation + 100ms idle poll before the 250ms background reaper
+        //    fires; without idle step-up polling, the session would be reaped around t=3.0s
+        //    and ping would return 404 session_not_found.
+        thread::sleep(Duration::from_millis(3600));
 
         // 4. Send ping on the SAME Mcp-Session-Id — MUST succeed with 200 OK!
         let ping_body = serde_json::to_vec(&json!({

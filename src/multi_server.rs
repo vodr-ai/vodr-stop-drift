@@ -4052,20 +4052,21 @@ required_args = ["tenant_id"]
 
     #[test]
     fn round3_shutdown_aware_stdio_poisons_on_timeout_and_propagates_reject_write_err() {
-        use std::sync::atomic::AtomicUsize;
-
         // 1. After write timeout, ShutdownAwareStdio sets broken=true, drops write_tx, and
         //    subsequent writes & reads immediately return BrokenPipe with ZERO ghost writes!
         struct CountingStalledWriter {
             release: Arc<AtomicBool>,
-            writes: Arc<AtomicUsize>,
+            captured: Arc<Mutex<Vec<u8>>>,
         }
         impl Write for CountingStalledWriter {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 while !self.release.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(10));
                 }
-                self.writes.fetch_add(1, Ordering::SeqCst);
+                self.captured
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -4074,13 +4075,13 @@ required_args = ["tenant_id"]
         }
 
         let release = Arc::new(AtomicBool::new(false));
-        let writes = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut stdio_w = ShutdownAwareStdio::new_with_timeout(
             BufReader::new(io::empty()),
             CountingStalledWriter {
                 release: Arc::clone(&release),
-                writes: Arc::clone(&writes),
+                captured: Arc::clone(&captured),
             },
             4096,
             Arc::clone(&shutdown),
@@ -4096,23 +4097,35 @@ required_args = ["tenant_id"]
             "write timeout must poison ShutdownAwareStdio"
         );
 
-        release.store(true, Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(30));
-        let writes_after_first = writes.load(Ordering::SeqCst);
-
         let err2 = stdio_w
-            .write_message(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+            .write_message(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ghost_write" }))
             .expect_err("write after timeout must immediately fail closed with BrokenPipe");
         assert_eq!(err2.kind(), io::ErrorKind::BrokenPipe);
         let err_r = stdio_w
             .read_message()
             .expect_err("read after write timeout must immediately fail closed with BrokenPipe");
         assert_eq!(err_r.kind(), io::ErrorKind::BrokenPipe);
-        thread::sleep(Duration::from_millis(30));
-        assert_eq!(
-            writes.load(Ordering::SeqCst),
-            writes_after_first,
-            "poisoned ShutdownAwareStdio must NEVER queue ghost writes behind a timed-out write"
+
+        // Unblock the writer thread and drop stdio_w so any queued ghost write would have flushed.
+        release.store(true, Ordering::SeqCst);
+        drop(stdio_w);
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline {
+            let has_newline = captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&b'\n');
+            if has_newline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let written_text =
+            String::from_utf8_lossy(&captured.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_owned();
+        assert!(
+            !written_text.contains("ghost_write"),
+            "poisoned ShutdownAwareStdio must NEVER queue ghost writes behind a timed-out write: {written_text}"
         );
 
         // 2. After read timeout, ShutdownAwareStdio sets broken=true and subsequent calls return BrokenPipe
