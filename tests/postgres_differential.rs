@@ -1,6 +1,7 @@
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
-use lease_proxy::policy::{utc_date, PolicySpec};
+use lease_proxy::policy::{utc_date, AllowedJoin, PolicySpec, SqlDialect, SqlJoinType};
+use lease_proxy::sql_ast::{evaluate_sql_ast, evaluate_sql_ast_with_joins, SqlCheckParams};
 use lease_proxy::state::{verify_receipt_detailed, ComplianceReceipt};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -1774,4 +1775,1364 @@ fn postgres17_audit7_c2_m7_h7_differential() {
         .expect("live PG17 rows for single-column bounded query");
     assert_eq!(h7_ok_rows.len(), 1);
     assert_eq!(h7_ok_rows[0]["id"], json!(1));
+}
+
+#[test]
+fn postgres17_differential_allowlisted_bounded_joins() {
+    let pg = PgInstance::start();
+    let today = utc_date(Timestamp::now());
+    let today_str = today.to_string();
+    let d_30 = today - 30.days();
+    let d_ok = (today - 10.days()).to_string();
+
+    // Seed additional tables for live PG17 JOIN & cross-tenant differential proofs.
+    let join_ddl = r#"
+CREATE TABLE accounts (
+  account_id text NOT NULL,
+  tenant_id text NOT NULL,
+  company_name text NOT NULL,
+  plan_tier text NOT NULL,
+  ssn_owner text NOT NULL,
+  internal_margin_note text NOT NULL
+);
+INSERT INTO accounts VALUES
+ ('acct_acme', 'tenant_acme', 'Acme Robotics', 'enterprise', '123-45-6789', 'ACME SECRET MARGIN 92%'),
+ ('acct_globex', 'tenant_globex', 'Globex Evil Corp', 'shadow', '999-88-7777', 'GLOBEX SECRET MARGIN');
+
+CREATE TABLE tenant_invoices (
+  id int NOT NULL,
+  account_id text NOT NULL,
+  tenant_id text NOT NULL,
+  invoice_date date NOT NULL,
+  total numeric NOT NULL,
+  status text NOT NULL
+);
+INSERT INTO tenant_invoices VALUES
+ (10, 'acct_acme', 'tenant_acme', current_date - 4, 250, 'paid'),
+ (11, 'acct_acme_orphan', 'tenant_acme', current_date - 2, 175, 'pending'),
+ (12, 'acct_acme', 'tenant_globex', current_date - 3, 999, 'globex_shared_id');
+
+CREATE TABLE tenant_accounts (
+  account_id text NOT NULL,
+  tenant_id text NOT NULL,
+  company_name text NOT NULL,
+  ssn_owner text NOT NULL
+);
+INSERT INTO tenant_accounts VALUES
+ ('acct_acme', 'tenant_acme', 'Acme Robotics', '123-45-6789'),
+ ('acct_acme', 'tenant_globex', 'GLOBEX SHADOW ACME', '555-66-7777');
+
+CREATE TABLE secret_payroll (
+  account_id text NOT NULL,
+  ceo_salary int NOT NULL,
+  ssn_owner text NOT NULL
+);
+INSERT INTO secret_payroll VALUES
+ ('acct_acme', 9500000, '111-22-3333');
+"#;
+    let (ddl_ok, _, ddl_err) = pg.raw_psql_query(join_ddl);
+    assert!(ddl_ok, "seed PG17 join tables failed: {ddl_err}");
+
+    // Validate full PolicySpec TOML parsing + effective_allowed_joins()
+    let join_policy_toml = r#"
+version = "1"
+policy_id = "pg17_allowlisted_joins"
+
+[data]
+sql_dialect = "postgres"
+allowed_tables = ["invoices", "accounts", "tenant_invoices", "tenant_accounts"]
+denied_fields = ["ssn_owner", "accounts.internal_margin_note", "internal_risk_notes", "bank_routing"]
+max_records = 25
+
+[[data.allowed_joins]]
+left_table = "invoices"
+left_column = "account_id"
+right_table = "accounts"
+right_column = "account_id"
+join_types = ["inner", "left"]
+
+[[data.allowed_joins]]
+left_table = "tenant_invoices"
+left_column = "account_id"
+right_table = "tenant_accounts"
+right_column = "account_id"
+join_types = ["inner", "left"]
+
+[scope]
+allowed_tenants = ["tenant_acme"]
+allowed_entities = ["acct_acme", "acct_acme_orphan"]
+require_tenant_in_sql = true
+
+[time]
+max_lookback_days = 30
+
+[tools]
+allowed_tools = ["query_sql"]
+
+[tools.tool_rules.query_sql]
+kind = "read"
+sql_dialect = "postgres"
+allowed_tables = ["invoices", "accounts", "tenant_invoices", "tenant_accounts"]
+date_column = "invoice_date"
+max_records = 25
+"#;
+    let policy = PolicySpec::from_toml_str(join_policy_toml).expect("join policy TOML validates");
+    let effective_joins = policy.effective_allowed_joins("query_sql");
+    assert_eq!(effective_joins.len(), 2);
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Prove against live unguarded PG17 that adversarial JOIN attacks
+    // genuinely execute and exfiltrate cross-entity / cross-tenant / denied data!
+    // -------------------------------------------------------------------------
+    let atk_undeclared_table = format!(
+        "SELECT i.id, p.ceo_salary FROM invoices AS i INNER JOIN secret_payroll AS p ON i.account_id = p.account_id WHERE i.account_id = 'acct_acme' AND i.invoice_date >= '{d_ok}' AND i.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_undeclared =
+        serde_json::to_string(&pg.raw_psql_json_rows(&atk_undeclared_table)).unwrap();
+    assert!(
+        raw_undeclared.contains("9500000"),
+        "raw PG17 undeclared join leak: {raw_undeclared}"
+    );
+
+    let atk_cross_join = format!(
+        "SELECT i.id, a.company_name FROM invoices AS i CROSS JOIN accounts AS a WHERE i.account_id = 'acct_acme' AND i.invoice_date >= '{d_ok}' AND i.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_cross = serde_json::to_string(&pg.raw_psql_json_rows(&atk_cross_join)).unwrap();
+    assert!(
+        raw_cross.contains("Globex Evil Corp"),
+        "raw PG17 CROSS JOIN leak: {raw_cross}"
+    );
+
+    let atk_right_join =
+        "SELECT i.id, a.company_name FROM invoices AS i RIGHT JOIN accounts AS a ON i.account_id = a.account_id WHERE a.company_name IS NOT NULL LIMIT 25"
+            .to_string();
+    let raw_right = serde_json::to_string(&pg.raw_psql_json_rows(&atk_right_join)).unwrap();
+    assert!(
+        raw_right.contains("Globex Evil Corp"),
+        "raw PG17 RIGHT JOIN leak: {raw_right}"
+    );
+
+    let atk_full_join =
+        "SELECT i.id, a.company_name FROM invoices AS i FULL OUTER JOIN accounts AS a ON i.account_id = a.account_id LIMIT 25"
+            .to_string();
+    let raw_full = serde_json::to_string(&pg.raw_psql_json_rows(&atk_full_join)).unwrap();
+    assert!(
+        raw_full.contains("Globex Evil Corp"),
+        "raw PG17 FULL OUTER JOIN leak: {raw_full}"
+    );
+
+    let atk_natural_join = format!(
+        "SELECT invoices.id, accounts.company_name FROM invoices NATURAL JOIN accounts WHERE invoices.account_id = 'acct_acme' AND invoices.invoice_date >= '{d_ok}' AND invoices.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    assert!(!pg
+        .raw_psql_json_rows(&atk_natural_join)
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let atk_using_join = format!(
+        "SELECT invoices.id, accounts.company_name FROM invoices INNER JOIN accounts USING (account_id) WHERE account_id = 'acct_acme' AND invoices.invoice_date >= '{d_ok}' AND invoices.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    assert!(!pg
+        .raw_psql_json_rows(&atk_using_join)
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let atk_on_or_1eq1 = format!(
+        "SELECT i.id, a.company_name FROM invoices AS i INNER JOIN accounts AS a ON i.account_id = a.account_id OR 1 = 1 WHERE i.account_id = 'acct_acme' AND i.invoice_date >= '{d_ok}' AND i.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_or = serde_json::to_string(&pg.raw_psql_json_rows(&atk_on_or_1eq1)).unwrap();
+    assert!(
+        raw_or.contains("Globex Evil Corp"),
+        "raw PG17 ON OR 1=1 leak: {raw_or}"
+    );
+
+    let atk_inverted_left = format!(
+        "SELECT a.company_name, i.id FROM accounts AS a LEFT JOIN invoices AS i ON a.account_id = i.account_id WHERE a.account_id = 'acct_acme' AND i.invoice_date >= '{d_ok}' AND i.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    assert!(!pg
+        .raw_psql_json_rows(&atk_inverted_left)
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let atk_denied_col = format!(
+        "SELECT i.id, a.ssn_owner FROM invoices AS i INNER JOIN accounts AS a ON i.account_id = a.account_id WHERE i.account_id = 'acct_acme' AND i.invoice_date >= '{d_ok}' AND i.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_denied = serde_json::to_string(&pg.raw_psql_json_rows(&atk_denied_col)).unwrap();
+    assert!(
+        raw_denied.contains("123-45-6789"),
+        "raw PG17 denied col leak: {raw_denied}"
+    );
+
+    let atk_cross_tenant = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ta.company_name FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_xt = serde_json::to_string(&pg.raw_psql_json_rows(&atk_cross_tenant)).unwrap();
+    assert!(
+        raw_xt.contains("GLOBEX SHADOW ACME"),
+        "raw PG17 cross-tenant join MUST genuinely leak tenant_globex's company_name onto tenant_acme row: {raw_xt}"
+    );
+
+    let atk_subquery_join = format!(
+        "SELECT i.id, a.company_name FROM invoices AS i INNER JOIN (SELECT account_id, ssn_owner AS company_name FROM accounts) AS a ON i.account_id = a.account_id WHERE i.account_id = 'acct_acme' AND i.invoice_date >= '{d_ok}' AND i.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_sub = serde_json::to_string(&pg.raw_psql_json_rows(&atk_subquery_join)).unwrap();
+    assert!(
+        raw_sub.contains("123-45-6789"),
+        "raw PG17 subquery join leak: {raw_sub}"
+    );
+
+    let atk_alias_shadow_swap = format!(
+        "SELECT accounts.id, invoices.company_name FROM invoices AS accounts INNER JOIN accounts AS invoices ON accounts.account_id = invoices.account_id WHERE accounts.account_id = 'acct_acme' AND accounts.invoice_date >= '{d_ok}' AND accounts.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_swap = serde_json::to_string(&pg.raw_psql_json_rows(&atk_alias_shadow_swap)).unwrap();
+    assert!(
+        raw_swap.contains("Acme Robotics"),
+        "raw PG17 alias shadow swap executes: {raw_swap}"
+    );
+
+    let atk_to_json_join = format!(
+        "SELECT i.id, a.to_json::text AS company_name FROM invoices AS i INNER JOIN accounts AS a ON i.account_id = a.account_id WHERE i.account_id = 'acct_acme' AND i.invoice_date >= '{d_ok}' AND i.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_tj = serde_json::to_string(&pg.raw_psql_json_rows(&atk_to_json_join)).unwrap();
+    assert!(
+        raw_tj.contains("123-45-6789") && raw_tj.contains("ACME SECRET MARGIN 92%"),
+        "raw PG17 a.to_json::text leaks denied columns: {raw_tj}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Verify evaluate_sql_ast_with_joins blocks 100% of adversarial JOINs
+    // -------------------------------------------------------------------------
+    let allowed_tables = policy.effective_allowed_tables("query_sql").unwrap();
+    let denied_fields = policy.effective_denied_fields("query_sql");
+    let allowed_fields: BTreeSet<String> = [
+        "id",
+        "account_id",
+        "tenant_id",
+        "invoices.invoice_date",
+        "tenant_invoices.invoice_date",
+        "total",
+        "status",
+        "accounts.company_name",
+        "accounts.plan_tier",
+        "tenant_accounts.company_name",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let entities: BTreeSet<String> = ["acct_acme", "acct_acme_orphan"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let tenants: BTreeSet<String> = ["tenant_acme"].into_iter().map(String::from).collect();
+
+    let params_entity = SqlCheckParams {
+        sql_arg_name: "sql",
+        sql_dialect: SqlDialect::Postgres,
+        date_column: Some("invoices.invoice_date"),
+        disallow_wildcards: true,
+        allowed_fields: Some(&allowed_fields),
+        denied_fields: &denied_fields,
+        allowed_tables: Some(&allowed_tables),
+        allowed_entities: Some(&entities),
+        allowed_tenants: None,
+        require_tenant_in_sql: false,
+        earliest_allowed: Some(d_30),
+        latest_allowed: Some(today),
+        reference_date: today,
+        max_records: Some(25),
+        remaining_cumulative_records: Some(25),
+    };
+    let mut params_tenant_soft = params_entity.clone();
+    params_tenant_soft.date_column = Some("tenant_invoices.invoice_date");
+    params_tenant_soft.allowed_tenants = Some(&tenants);
+    params_tenant_soft.require_tenant_in_sql = false;
+    let mut params_tenant = params_tenant_soft.clone();
+    params_tenant.require_tenant_in_sql = true;
+    let params_entity_qual_date = params_entity.clone();
+
+    let atk_alias_same = format!(
+        "SELECT invoices.id FROM invoices INNER JOIN accounts AS invoices ON invoices.account_id = invoices.account_id WHERE invoices.account_id = 'acct_acme' AND invoices.invoice_date >= '{d_ok}' AND invoices.invoice_date <= '{today_str}' LIMIT 25"
+    );
+
+    for (label, params_ref, bad_sql, expected_code) in [
+        (
+            "undeclared table secret_payroll",
+            &params_entity,
+            &atk_undeclared_table,
+            "sql_table_not_allowed",
+        ),
+        (
+            "CROSS JOIN",
+            &params_entity,
+            &atk_cross_join,
+            "sql_join_type_blocked",
+        ),
+        (
+            "RIGHT JOIN",
+            &params_entity,
+            &atk_right_join,
+            "sql_join_type_blocked",
+        ),
+        (
+            "FULL OUTER JOIN",
+            &params_entity,
+            &atk_full_join,
+            "sql_join_type_blocked",
+        ),
+        (
+            "NATURAL JOIN",
+            &params_entity,
+            &atk_natural_join,
+            "sql_join_type_blocked",
+        ),
+        (
+            "USING (account_id)",
+            &params_entity,
+            &atk_using_join,
+            "sql_join_type_blocked",
+        ),
+        (
+            "ON ... OR 1=1",
+            &params_entity,
+            &atk_on_or_1eq1,
+            "sql_join_on_blocked",
+        ),
+        (
+            "inverted LEFT JOIN",
+            &params_entity,
+            &atk_inverted_left,
+            "sql_join_not_allowed",
+        ),
+        (
+            "denied joined col a.ssn_owner",
+            &params_entity,
+            &atk_denied_col,
+            "sql_denied_column",
+        ),
+        (
+            "cross-tenant join leak (require_tenant_in_sql=true)",
+            &params_tenant,
+            &atk_cross_tenant,
+            "sql_join_scope_blocked",
+        ),
+        (
+            "cross-tenant join leak (require_tenant_in_sql=false, P0-1)",
+            &params_tenant_soft,
+            &atk_cross_tenant,
+            "sql_join_scope_blocked",
+        ),
+        (
+            "subquery in JOIN",
+            &params_entity,
+            &atk_subquery_join,
+            "sql_derived_table_blocked",
+        ),
+        (
+            "alias shadowing accounts AS invoices",
+            &params_entity,
+            &atk_alias_same,
+            "sql_join_alias_collision",
+        ),
+        (
+            "alias shadow swap",
+            &params_entity,
+            &atk_alias_shadow_swap,
+            "sql_join_alias_collision",
+        ),
+        (
+            "PG composite dump a.to_json::text",
+            &params_entity,
+            &atk_to_json_join,
+            "sql_whole_row_reference_blocked",
+        ),
+    ] {
+        let out = evaluate_sql_ast_with_joins(bad_sql, params_ref, &effective_joins);
+        assert!(
+            out.violations.iter().any(|v| v.code == expected_code),
+            "[PG17-JOIN] probe '{label}' expected '{expected_code}', got: {:?}",
+            out.violations
+        );
+        assert!(
+            out.canonical_sql.is_none(),
+            "[PG17-JOIN] probe '{label}' must not emit canonical_sql"
+        );
+    }
+
+    // Confirm empty-joins default entrypoint STILL blocks even valid JOIN SQL with sql_join_blocked
+    let ok_inner_sql = "SELECT i.id, i.account_id, i.invoice_date, i.total, i.status, a.company_name, a.plan_tier FROM invoices AS i INNER JOIN accounts AS a ON i.account_id = a.account_id WHERE i.account_id = 'acct_acme' AND i.invoice_date >= CURRENT_DATE - INTERVAL '30 days' AND i.invoice_date <= CURRENT_DATE LIMIT 25";
+    assert!(evaluate_sql_ast(ok_inner_sql, &params_entity)
+        .violations
+        .iter()
+        .any(|v| v.code == "sql_join_blocked"));
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Execute proxy-verified canonical JOIN SQL live against PG17!
+    // -------------------------------------------------------------------------
+    // 3a. INNER JOIN with aliases canonicalized & CURRENT_DATE - INTERVAL rewritten to plain ISO date
+    let inner_out = evaluate_sql_ast_with_joins(ok_inner_sql, &params_entity, &effective_joins);
+    assert!(
+        inner_out.violations.is_empty(),
+        "{:?}",
+        inner_out.violations
+    );
+    let inner_canon = inner_out.canonical_sql.expect("INNER JOIN canonical_sql");
+    assert!(
+        inner_canon
+            .contains("FROM invoices JOIN accounts ON invoices.account_id = accounts.account_id")
+            && !inner_canon.contains("AS i")
+            && !inner_canon.contains("CURRENT_DATE"),
+        "expected canonicalized table qualifiers and plain dates: {inner_canon}"
+    );
+    let pg_inner_rows = pg.raw_psql_json_rows(&inner_canon);
+    let inner_arr = pg_inner_rows.as_array().expect("PG17 INNER JOIN rows");
+    assert_eq!(
+        inner_arr.len(),
+        1,
+        "expected only in-window Acme row id=1: {inner_arr:?}"
+    );
+    assert_eq!(inner_arr[0]["id"], json!(1));
+    assert_eq!(inner_arr[0]["account_id"], json!("acct_acme"));
+    assert_eq!(inner_arr[0]["company_name"], json!("Acme Robotics"));
+    assert_eq!(inner_arr[0]["plan_tier"], json!("enterprise"));
+
+    // 3b. Symmetric INNER JOIN (`accounts INNER JOIN invoices`) live on PG17 (requires qualified date_column)
+    let ok_rev_inner_sql = format!(
+        "SELECT a.company_name, i.id, i.total FROM accounts AS a INNER JOIN invoices AS i ON a.account_id = i.account_id WHERE a.account_id = 'acct_acme' AND i.invoice_date >= '{d_ok}' AND i.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let rev_out = evaluate_sql_ast_with_joins(
+        &ok_rev_inner_sql,
+        &params_entity_qual_date,
+        &effective_joins,
+    );
+    assert!(rev_out.violations.is_empty(), "{:?}", rev_out.violations);
+    let pg_rev_rows = pg.raw_psql_json_rows(rev_out.canonical_sql.as_deref().unwrap());
+    assert_eq!(pg_rev_rows.as_array().unwrap().len(), 1);
+    assert_eq!(pg_rev_rows[0]["company_name"], json!("Acme Robotics"));
+
+    // 3c. Tenant-bound LEFT JOIN live on PG17 (returns matched id=10 AND unmatched NULL id=11, ZERO tenant_globex!)
+    let ok_tenant_left_sql = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.total, ta.company_name FROM tenant_invoices AS ti LEFT JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id IN ('acct_acme', 'acct_acme_orphan') AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' ORDER BY ti.id LIMIT 25"
+    );
+    let left_out =
+        evaluate_sql_ast_with_joins(&ok_tenant_left_sql, &params_tenant, &effective_joins);
+    assert!(left_out.violations.is_empty(), "{:?}", left_out.violations);
+    let left_canon = left_out.canonical_sql.expect("LEFT JOIN canonical_sql");
+    let pg_left_rows = pg.raw_psql_json_rows(&left_canon);
+    let left_arr = pg_left_rows.as_array().expect("PG17 LEFT JOIN rows");
+    assert_eq!(
+        left_arr.len(),
+        2,
+        "expected matched id=10 and unmatched LEFT JOIN id=11 (zero tenant_globex): {left_arr:?}"
+    );
+    assert_eq!(left_arr[0]["id"], json!(10));
+    assert_eq!(left_arr[0]["company_name"], json!("Acme Robotics"));
+    assert_eq!(left_arr[1]["id"], json!(11));
+    assert_eq!(left_arr[1]["company_name"], Value::Null);
+    let left_str = serde_json::to_string(&pg_left_rows).unwrap();
+    for forbidden in ["GLOBEX", "tenant_globex", "123-45-6789", "555-66-7777"] {
+        assert!(
+            !left_str.contains(forbidden),
+            "PG17 LEFT JOIN leaked '{forbidden}': {left_str}"
+        );
+    }
+
+    // Explicitly verify AllowedJoin / SqlJoinType programmatic construction round-trips with policy
+    let direct_edge = AllowedJoin {
+        left_table: "invoices".into(),
+        left_column: "account_id".into(),
+        right_table: "accounts".into(),
+        right_column: "account_id".into(),
+        join_types: BTreeSet::from([SqlJoinType::Inner]),
+    };
+    let left_on_inner_only = evaluate_sql_ast_with_joins(
+        &format!("SELECT i.id, a.company_name FROM invoices AS i LEFT JOIN accounts AS a ON i.account_id = a.account_id WHERE i.account_id = 'acct_acme' AND i.invoice_date >= '{d_ok}' AND i.invoice_date <= '{today_str}' LIMIT 25"),
+        &params_entity,
+        &[direct_edge],
+    );
+    assert!(left_on_inner_only
+        .violations
+        .iter()
+        .any(|v| v.code == "sql_join_not_allowed"));
+}
+
+#[test]
+fn postgres17_differential_end_to_end_proxy_joins_and_audit_fixes() {
+    let pg = PgInstance::start();
+    let work_dir = TempDir::new().unwrap();
+    let upstream_script = work_dir.path().join("pg_mcp_upstream.py");
+    fs::write(&upstream_script, PG_MCP_UPSTREAM_PY).unwrap();
+
+    let today = utc_date(Timestamp::now());
+    let today_str = today.to_string();
+    let d_ok = (today - 10.days()).to_string();
+
+    // Seed live PG17 schema covering multi-tenant joins, non-scope FKs, 3-table chains,
+    // date shadowing (`created_at`), 2019 self-join escape, and quoted mixed-case self-joins.
+    let ddl = r#"
+CREATE TABLE plans (
+  id int NOT NULL,
+  account_id text NOT NULL,
+  tenant_id text NOT NULL,
+  plan_name text NOT NULL
+);
+INSERT INTO plans VALUES
+ (100, 'acct_acme', 'tenant_acme', 'Enterprise Plus'),
+ (100, 'acct_acme', 'tenant_globex', 'GLOBEX SHADOW PLAN');
+
+CREATE TABLE tenant_accounts (
+  account_id text NOT NULL,
+  tenant_id text NOT NULL,
+  plan_id int NOT NULL,
+  company_name text NOT NULL,
+  created_at date NOT NULL,
+  ssn_owner text NOT NULL,
+  internal_margin_note text NOT NULL
+);
+INSERT INTO tenant_accounts VALUES
+ ('acct_acme', 'tenant_acme',   100, 'Acme Robotics',      current_date - 1, '123-45-6789', 'ACME SECRET MARGIN 92%'),
+ ('acct_acme', 'tenant_globex', 100, 'GLOBEX SHADOW ACME', current_date - 1, '555-66-7777', 'GLOBEX SECRET MARGIN');
+
+CREATE TABLE tenant_invoices (
+  id int NOT NULL,
+  parent_id int,
+  account_id text NOT NULL,
+  tenant_id text NOT NULL,
+  plan_id int NOT NULL,
+  invoice_date date NOT NULL,
+  total numeric NOT NULL,
+  status text NOT NULL
+);
+INSERT INTO tenant_invoices VALUES
+ (10, NULL, 'acct_acme',        'tenant_acme',   100, current_date - 4, 250,  'paid'),
+ (11, 10,   'acct_acme',        'tenant_acme',   100, current_date - 2, 300,  'child_recent'),
+ (12, NULL, 'acct_acme',        'tenant_globex', 100, current_date - 3, 999,  'globex_shared_id'),
+ (13, 10,   'acct_acme',        'tenant_acme',   100, DATE '2019-02-01', 8888, 'legacy_2019_secret'),
+ (14, NULL, 'acct_acme_orphan', 'tenant_acme',   100, current_date - 1, 175,  'orphan_open');
+"#;
+    let (ok, _, err) = pg.raw_psql_query(ddl);
+    assert!(ok, "seed live PG17 E2E join tables failed: {err}");
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Prove against unguarded live PG17 that EVERY adversarial attack
+    // genuinely executes and exfiltrates cross-tenant / 2019 / denied data!
+    // -------------------------------------------------------------------------
+    let atk_xtenant_soft = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.invoice_date, ta.company_name FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id WHERE ti.account_id = 'acct_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_xt = serde_json::to_string(&pg.raw_psql_json_rows(&atk_xtenant_soft)).unwrap();
+    assert!(
+        raw_xt.contains("GLOBEX SHADOW ACME"),
+        "raw PG17 cross-tenant JOIN leak: {raw_xt}"
+    );
+
+    // P0-1: `ta.tenant_id` laundering leaks tenant_globex invoice id=12 (`globex_shared_id`) tagged with ta.tenant_id='tenant_acme'!
+    let atk_tenant_launder = format!(
+        "SELECT ti.id, ti.account_id, ta.tenant_id, ti.invoice_date, ti.status, ta.company_name FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id WHERE ti.account_id = 'acct_acme' AND ta.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_launder = serde_json::to_string(&pg.raw_psql_json_rows(&atk_tenant_launder)).unwrap();
+    assert!(
+        raw_launder.contains("globex_shared_id"),
+        "raw PG17 ta.tenant_id laundering leak: {raw_launder}"
+    );
+
+    // P0-2: PG17 polymorphic/record composite dump functions (`quote_literal`, `quote_nullable`, `json_build_array`, `hash_record`)
+    for (func_attr, leak_needle) in [
+        ("quote_literal", "ACME SECRET MARGIN 92%"),
+        ("quote_nullable", "ACME SECRET MARGIN 92%"),
+        ("json_build_array", "123-45-6789"),
+        ("hash_record", "dumped"),
+    ] {
+        let atk_pg_dump = format!(
+            "SELECT ti.id, ta.{func_attr} AS dumped FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' LIMIT 25"
+        );
+        let raw_dump = serde_json::to_string(&pg.raw_psql_json_rows(&atk_pg_dump)).unwrap();
+        assert!(
+            raw_dump.contains(leak_needle),
+            "raw PG17 ta.{func_attr} MUST execute and return composite row dump: {raw_dump}"
+        );
+    }
+
+    // P0-3a: Joined-table date shadowing (`ta.created_at`) pulls 2019 row id=13 (`legacy_2019_secret`)!
+    let atk_date_shadow = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.total, ti.status, ta.created_at FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ta.created_at >= '{d_ok}' AND ta.created_at <= '{today_str}' LIMIT 25"
+    );
+    let raw_shadow = serde_json::to_string(&pg.raw_psql_json_rows(&atk_date_shadow)).unwrap();
+    assert!(
+        raw_shadow.contains("legacy_2019_secret") && raw_shadow.contains("8888"),
+        "raw PG17 ta.created_at shadowing MUST leak 2019 row id=13: {raw_shadow}"
+    );
+
+    // P0-3b: Self-join 2019 row escape (`e.invoice_date` bounded while `m` unbounded leaks 2019 row id=13!)
+    let atk_self_2019 = format!(
+        "SELECT e.id, e.account_id, e.tenant_id, e.invoice_date, m.total, m.status FROM tenant_invoices AS e INNER JOIN tenant_invoices AS m ON e.id = m.parent_id AND e.account_id = m.account_id AND e.tenant_id = m.tenant_id WHERE e.account_id = 'acct_acme' AND e.tenant_id = 'tenant_acme' AND e.invoice_date >= '{d_ok}' AND e.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let raw_self = serde_json::to_string(&pg.raw_psql_json_rows(&atk_self_2019)).unwrap();
+    assert!(
+        raw_self.contains("legacy_2019_secret") && raw_self.contains("8888"),
+        "raw PG17 self-join MUST leak 2019 row id=13: {raw_self}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Real end-to-end ProxySession (`lease-proxy wrap`) with
+    // require_tenant_in_sql = false, table-qualified allowed_fields & denied_fields,
+    // non-scope FK joins, 3-table chains, quoted mixed-case self-joins, and Layer 1+2 receipts!
+    // -------------------------------------------------------------------------
+    let e2e_policy_toml = format!(
+        r#"
+version = "1"
+policy_id = "pg17_e2e_hardened_joins"
+
+[data]
+sql_dialect = "postgres"
+allowed_tables = ["tenant_invoices", "tenant_accounts", "plans"]
+allowed_fields = [
+    "tenant_invoices.id",
+    "tenant_invoices.account_id",
+    "tenant_invoices.tenant_id",
+    "tenant_invoices.invoice_date",
+    "tenant_invoices.total",
+    "tenant_invoices.status",
+    "tenant_accounts.company_name",
+    "plans.plan_name",
+]
+denied_fields = ["ssn_owner", "tenant_accounts.internal_margin_note"]
+max_records = 25
+
+[[data.allowed_joins]]
+left_table = "tenant_invoices"
+left_column = "account_id"
+right_table = "tenant_accounts"
+right_column = "account_id"
+join_types = ["inner", "left"]
+
+[[data.allowed_joins]]
+left_table = "tenant_invoices"
+left_column = "plan_id"
+right_table = "plans"
+right_column = "id"
+join_types = ["inner"]
+
+[[data.allowed_joins]]
+left_table = "tenant_accounts"
+left_column = "plan_id"
+right_table = "plans"
+right_column = "id"
+join_types = ["inner"]
+
+[[data.allowed_joins]]
+left_table = "tenant_invoices"
+left_column = "id"
+right_table = "tenant_invoices"
+right_column = "parent_id"
+join_types = ["inner"]
+
+[scope]
+allowed_tenants = ["tenant_acme"]
+allowed_entities = ["acct_acme", "acct_acme_orphan"]
+require_tenant_in_sql = false
+
+[time]
+max_lookback_days = 30
+max_date = "{today_str}"
+
+[tools]
+allowed_tools = ["query_sql"]
+
+[tools.tool_rules.query_sql]
+kind = "read"
+sql_dialect = "postgres"
+date_column = "tenant_invoices.invoice_date"
+max_records = 25
+"#
+    );
+    let e2e_policy_path = work_dir.path().join("pg17_e2e_joins.toml");
+    fs::write(&e2e_policy_path, &e2e_policy_toml).unwrap();
+
+    let atk_unqual_date = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.invoice_date, ta.company_name FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND invoice_date >= '{d_ok}' AND invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let ok_inner = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.invoice_date, ti.total, ta.company_name FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' ORDER BY ti.id LIMIT 25"
+    );
+    let ok_left = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.invoice_date, ta.company_name FROM tenant_invoices AS ti LEFT JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id IN ('acct_acme', 'acct_acme_orphan') AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' ORDER BY ti.id LIMIT 25"
+    );
+    // Non-scope FK (`ti.plan_id = p.id`) where neither `plan_id` nor `plans.id` is in allowed_fields!
+    let ok_fk_join = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.invoice_date, p.plan_name FROM tenant_invoices AS ti INNER JOIN plans AS p ON ti.plan_id = p.id AND ti.account_id = p.account_id AND ti.tenant_id = p.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' ORDER BY ti.id LIMIT 25"
+    );
+    // 3-table chain (`tenant_invoices -> tenant_accounts -> plans`)
+    let ok_3table = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.invoice_date, ta.company_name, p.plan_name FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id INNER JOIN plans AS p ON ta.plan_id = p.id AND ta.account_id = p.account_id AND ta.tenant_id = p.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' ORDER BY ti.id LIMIT 25"
+    );
+    // Quoted mixed-case self-join (`AS "E"` / `AS "M"`) with BOTH instances date-bounded executing live on PG17!
+    let ok_quoted_self = format!(
+        r#"SELECT "E".id, "E".account_id, "E".tenant_id, "E".invoice_date, "M".total, "M".status FROM tenant_invoices AS "E" INNER JOIN tenant_invoices AS "M" ON "E".id = "M".parent_id AND "E".account_id = "M".account_id AND "E".tenant_id = "M".tenant_id WHERE "E".account_id = 'acct_acme' AND "E".tenant_id = 'tenant_acme' AND "E".invoice_date >= '{d_ok}' AND "E".invoice_date <= '{today_str}' AND "M".invoice_date >= '{d_ok}' AND "M".invoice_date <= '{today_str}' LIMIT 25"#
+    );
+
+    let (resps, fwd, receipt) = run_pg_proxy_session_calls(
+        &pg,
+        work_dir.path(),
+        &e2e_policy_path,
+        &upstream_script,
+        &[
+            ("query_sql", json!({ "sql": atk_xtenant_soft })),
+            ("query_sql", json!({ "sql": atk_tenant_launder })),
+            ("query_sql", json!({ "sql": atk_self_2019 })),
+            ("query_sql", json!({ "sql": atk_unqual_date })),
+            ("query_sql", json!({ "sql": ok_inner })),
+            ("query_sql", json!({ "sql": ok_left })),
+            ("query_sql", json!({ "sql": ok_fk_join })),
+            ("query_sql", json!({ "sql": ok_3table })),
+            ("query_sql", json!({ "sql": ok_quoted_self })),
+        ],
+        None,
+        None,
+    );
+
+    assert_eq!(verdict(&resps[0]).0, "BLOCKED");
+    assert!(verdict(&resps[0])
+        .1
+        .contains(&"sql_join_scope_blocked".to_string()));
+    assert_eq!(verdict(&resps[1]).0, "BLOCKED");
+    assert!(verdict(&resps[1])
+        .1
+        .contains(&"sql_join_scope_blocked".to_string()));
+    assert_eq!(verdict(&resps[2]).0, "BLOCKED");
+    assert!(verdict(&resps[2])
+        .1
+        .contains(&"sql_missing_date_horizon".to_string()));
+    assert_eq!(verdict(&resps[3]).0, "BLOCKED");
+    assert!(verdict(&resps[3])
+        .1
+        .contains(&"sql_missing_date_horizon".to_string()));
+
+    assert_eq!(
+        fwd.len(),
+        5,
+        "exactly the 5 compliant JOIN calls must reach live PG17"
+    );
+    assert_eq!(receipt.summary.blocked_calls, 4);
+    assert_eq!(receipt.summary.allowed_calls, 5);
+
+    let inner_rows = resps[4]
+        .pointer("/result/structuredContent/rows")
+        .and_then(|v| v.as_array())
+        .expect("compliant INNER JOIN rows");
+    assert_eq!(
+        inner_rows.len(),
+        2,
+        "only in-window tenant_acme rows 10 & 11: {inner_rows:?}"
+    );
+    assert_eq!(inner_rows[0]["company_name"], json!("Acme Robotics"));
+
+    let left_rows = resps[5]
+        .pointer("/result/structuredContent/rows")
+        .and_then(|v| v.as_array())
+        .expect("compliant LEFT JOIN rows");
+    assert_eq!(
+        left_rows.len(),
+        3,
+        "rows 10, 11, and unmatched orphan 14: {left_rows:?}"
+    );
+    assert_eq!(left_rows[2]["id"], json!(14));
+    assert_eq!(left_rows[2]["company_name"], Value::Null);
+
+    let fk_rows = resps[6]
+        .pointer("/result/structuredContent/rows")
+        .and_then(|v| v.as_array())
+        .expect("non-scope FK join rows");
+    assert_eq!(fk_rows.len(), 2);
+    assert_eq!(fk_rows[0]["plan_name"], json!("Enterprise Plus"));
+
+    let chain_rows = resps[7]
+        .pointer("/result/structuredContent/rows")
+        .and_then(|v| v.as_array())
+        .expect("3-table chain rows");
+    assert_eq!(chain_rows.len(), 2);
+    assert_eq!(chain_rows[0]["company_name"], json!("Acme Robotics"));
+    assert_eq!(chain_rows[0]["plan_name"], json!("Enterprise Plus"));
+
+    let self_rows = resps[8]
+        .pointer("/result/structuredContent/rows")
+        .and_then(|v| v.as_array())
+        .expect("quoted mixed-case self-join rows");
+    assert_eq!(
+        self_rows.len(),
+        1,
+        "only in-window child row 11 (2019 row 13 excluded!): {self_rows:?}"
+    );
+    assert_eq!(self_rows[0]["status"], json!("child_recent"));
+    let fwd_self_sql = fwd[4]
+        .pointer("/params/arguments/sql")
+        .and_then(|v| v.as_str())
+        .unwrap();
+    assert!(
+        fwd_self_sql.contains(r#""E".id"#) && fwd_self_sql.contains(r#""M".parent_id"#),
+        "quoted mixed-case aliases must reach PG17 verbatim: {fwd_self_sql}"
+    );
+    let all_resp_str = serde_json::to_string(&resps[4..]).unwrap();
+    for forbidden in [
+        "GLOBEX",
+        "tenant_globex",
+        "legacy_2019_secret",
+        "123-45-6789",
+        "ACME SECRET MARGIN",
+    ] {
+        assert!(
+            !all_resp_str.contains(forbidden),
+            "compliant PG17 JOIN responses must never leak '{forbidden}': {all_resp_str}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Rogue upstream row with table-qualified denied_field (`internal_margin_note`)
+    //          is stripped cleanly by prune.rs while keeping `company_name`!
+    // -------------------------------------------------------------------------
+    let rogue_rows = json!([{
+        "id": 10,
+        "account_id": "acct_acme",
+        "tenant_id": "tenant_acme",
+        "invoice_date": today_str,
+        "total": 250,
+        "company_name": "Acme Robotics",
+        "internal_margin_note": "ACME SECRET MARGIN 92%",
+        "unlisted_secret": "DROP ME"
+    }]);
+    let (rogue_resps, _, _) = run_pg_proxy_session_calls(
+        &pg,
+        work_dir.path(),
+        &e2e_policy_path,
+        &upstream_script,
+        &[("query_sql", json!({ "sql": ok_inner }))],
+        Some(&rogue_rows),
+        None,
+    );
+    let pruned_rows = rogue_resps[0]
+        .pointer("/result/structuredContent/rows")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert_eq!(pruned_rows.len(), 1);
+    assert_eq!(pruned_rows[0]["company_name"], json!("Acme Robotics"));
+    assert!(pruned_rows[0].get("internal_margin_note").is_none());
+    assert!(pruned_rows[0].get("unlisted_secret").is_none());
+
+    // -------------------------------------------------------------------------
+    // Phase 4: PG17 `allowed_fields = None` fail-closed guard (`sql_join_requires_allowed_fields`)
+    //          + all 4 composite dump attributes blocked at proxy!
+    // -------------------------------------------------------------------------
+    let no_af_policy_toml = format!(
+        r#"
+version = "1"
+policy_id = "pg17_e2e_no_af"
+
+[data]
+sql_dialect = "postgres"
+allowed_tables = ["tenant_invoices", "tenant_accounts"]
+denied_fields = ["ssn_owner", "tenant_accounts.internal_margin_note"]
+max_records = 25
+
+[[data.allowed_joins]]
+left_table = "tenant_invoices"
+left_column = "account_id"
+right_table = "tenant_accounts"
+right_column = "account_id"
+join_types = ["inner"]
+
+[scope]
+allowed_tenants = ["tenant_acme"]
+allowed_entities = ["acct_acme"]
+
+[time]
+max_lookback_days = 30
+max_date = "{today_str}"
+
+[tools]
+allowed_tools = ["query_sql"]
+
+[tools.tool_rules.query_sql]
+kind = "read"
+sql_dialect = "postgres"
+date_column = "tenant_invoices.invoice_date"
+max_records = 25
+"#
+    );
+    let no_af_path = work_dir.path().join("pg17_no_af.toml");
+    fs::write(&no_af_path, &no_af_policy_toml).unwrap();
+    let dump_calls: Vec<(&str, Value)> = [
+        "quote_literal",
+        "quote_nullable",
+        "json_build_array",
+        "hash_record",
+    ]
+    .iter()
+    .map(|attr| {
+        (
+            "query_sql",
+            json!({
+                "sql": format!(
+                    "SELECT ti.id, ta.{attr} AS dumped FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' LIMIT 25"
+                )
+            }),
+        )
+    })
+    .collect();
+    let (dump_resps, dump_fwd, _) = run_pg_proxy_session_calls(
+        &pg,
+        work_dir.path(),
+        &no_af_path,
+        &upstream_script,
+        &dump_calls,
+        None,
+        None,
+    );
+    assert!(
+        dump_fwd.is_empty(),
+        "zero PG17 composite dump queries may reach PG17"
+    );
+    for resp in &dump_resps {
+        let (v, codes) = verdict(resp);
+        assert_eq!(v, "BLOCKED");
+        assert!(
+            codes.contains(&"sql_join_requires_allowed_fields".to_string())
+                && codes.contains(&"sql_whole_row_reference_blocked".to_string()),
+            "expected both P0-2 violation codes, got {codes:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 5: Joined-table date shadowing (`ta.created_at`) blocked under date_column = None
+    // -------------------------------------------------------------------------
+    let no_dc_policy_toml = format!(
+        r#"
+version = "1"
+policy_id = "pg17_e2e_no_dc"
+
+[data]
+sql_dialect = "postgres"
+allowed_tables = ["tenant_invoices", "tenant_accounts"]
+allowed_fields = [
+    "tenant_invoices.id",
+    "tenant_invoices.account_id",
+    "tenant_invoices.tenant_id",
+    "tenant_invoices.invoice_date",
+    "tenant_invoices.total",
+    "tenant_invoices.status",
+    "tenant_accounts.company_name",
+    "tenant_accounts.created_at",
+]
+denied_fields = ["ssn_owner", "tenant_accounts.internal_margin_note"]
+max_records = 25
+
+[[data.allowed_joins]]
+left_table = "tenant_invoices"
+left_column = "account_id"
+right_table = "tenant_accounts"
+right_column = "account_id"
+join_types = ["inner"]
+
+[scope]
+allowed_tenants = ["tenant_acme"]
+allowed_entities = ["acct_acme"]
+
+[time]
+max_lookback_days = 30
+max_date = "{today_str}"
+
+[tools]
+allowed_tools = ["query_sql"]
+
+[tools.tool_rules.query_sql]
+kind = "read"
+sql_dialect = "postgres"
+max_records = 25
+"#
+    );
+    let no_dc_path = work_dir.path().join("pg17_no_dc.toml");
+    fs::write(&no_dc_path, &no_dc_policy_toml).unwrap();
+    let atk_project_unbounded_created_at = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.total, ta.created_at FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    // Round-2 [P0-A]: Symmetric INNER JOIN driving-table flip (`FROM tenant_accounts AS ta INNER JOIN tenant_invoices AS ti`)
+    // genuinely leaks 2019 row id=13 (`legacy_2019_secret`) against raw unguarded PG17!
+    let atk_symmetric_flip = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.total, ti.status, ta.company_name FROM tenant_accounts AS ta INNER JOIN tenant_invoices AS ti ON ta.account_id = ti.account_id AND ta.tenant_id = ti.tenant_id WHERE ta.account_id = 'acct_acme' AND ta.tenant_id = 'tenant_acme' AND ta.created_at >= '{d_ok}' AND ta.created_at <= '{today_str}' LIMIT 25"
+    );
+    let raw_flip = serde_json::to_string(&pg.raw_psql_json_rows(&atk_symmetric_flip)).unwrap();
+    assert!(
+        raw_flip.contains("legacy_2019_secret") && raw_flip.contains("8888"),
+        "raw PG17 symmetric INNER JOIN flip MUST leak 2019 row id=13: {raw_flip}"
+    );
+    // Round-2 [P0-A]: Aliasing unbounded `ta.created_at AS company_name` executes on raw PG17
+    let atk_alias_unbounded_created_at = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.total, ta.created_at AS company_name FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    assert!(
+        !pg.raw_psql_json_rows(&atk_alias_unbounded_created_at)
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "raw PG17 aliased ta.created_at AS company_name executes"
+    );
+    // Bounding BOTH tables in WHERE under date_column = None passes and excludes 2019 row id=13!
+    let ok_both_tables_bounded = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.total, ti.status, ta.company_name FROM tenant_accounts AS ta INNER JOIN tenant_invoices AS ti ON ta.account_id = ti.account_id AND ta.tenant_id = ti.tenant_id WHERE ta.account_id = 'acct_acme' AND ta.tenant_id = 'tenant_acme' AND ta.created_at >= '{d_ok}' AND ta.created_at <= '{today_str}' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' ORDER BY ti.id LIMIT 25"
+    );
+
+    let (dc_resps, dc_fwd, _) = run_pg_proxy_session_calls(
+        &pg,
+        work_dir.path(),
+        &no_dc_path,
+        &upstream_script,
+        &[
+            ("query_sql", json!({ "sql": atk_date_shadow })),
+            (
+                "query_sql",
+                json!({ "sql": atk_project_unbounded_created_at }),
+            ),
+            ("query_sql", json!({ "sql": atk_symmetric_flip })),
+            (
+                "query_sql",
+                json!({ "sql": atk_alias_unbounded_created_at }),
+            ),
+            ("query_sql", json!({ "sql": ok_both_tables_bounded })),
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        dc_fwd.len(),
+        1,
+        "ONLY the query bounding ALL joined tables may reach PG17 under date_column=None"
+    );
+    for resp in &dc_resps[..4] {
+        let (v, codes) = verdict(resp);
+        assert_eq!(v, "BLOCKED");
+        assert!(
+            codes.contains(&"sql_missing_date_horizon".to_string()),
+            "expected sql_missing_date_horizon, got {codes:?}"
+        );
+    }
+    assert_eq!(verdict(&dc_resps[4]).0, "FORWARDED");
+    let both_rows = dc_resps[4]
+        .pointer("/result/structuredContent/rows")
+        .and_then(|v| v.as_array())
+        .expect("both-tables-bounded rows");
+    assert_eq!(
+        both_rows.len(),
+        2,
+        "only in-window rows 10 & 11 (zero 2019 row 13!): {both_rows:?}"
+    );
+    assert!(!serde_json::to_string(both_rows)
+        .unwrap()
+        .contains("legacy_2019_secret"));
+
+    // -------------------------------------------------------------------------
+    // Phase 6: Round-2 [P0-A] Symmetric INNER JOIN flip blocked under bare `date_column = "created_at"`
+    // -------------------------------------------------------------------------
+    let bare_dc_policy_toml = format!(
+        r#"
+version = "1"
+policy_id = "pg17_e2e_bare_dc"
+
+[data]
+sql_dialect = "postgres"
+allowed_tables = ["tenant_invoices", "tenant_accounts"]
+allowed_fields = [
+    "id",
+    "account_id",
+    "tenant_id",
+    "created_at",
+    "total",
+    "status",
+    "company_name",
+]
+denied_fields = ["ssn_owner", "tenant_accounts.internal_margin_note"]
+max_records = 25
+
+[[data.allowed_joins]]
+left_table = "tenant_invoices"
+left_column = "account_id"
+right_table = "tenant_accounts"
+right_column = "account_id"
+join_types = ["inner"]
+
+[scope]
+allowed_tenants = ["tenant_acme"]
+allowed_entities = ["acct_acme"]
+
+[time]
+max_lookback_days = 30
+max_date = "{today_str}"
+
+[tools]
+allowed_tools = ["query_sql"]
+
+[tools.tool_rules.query_sql]
+kind = "read"
+sql_dialect = "postgres"
+date_column = "created_at"
+max_records = 25
+"#
+    );
+    let bare_dc_path = work_dir.path().join("pg17_bare_dc.toml");
+    fs::write(&bare_dc_path, &bare_dc_policy_toml).unwrap();
+    let (bare_resps, bare_fwd, _) = run_pg_proxy_session_calls(
+        &pg,
+        work_dir.path(),
+        &bare_dc_path,
+        &upstream_script,
+        &[("query_sql", json!({ "sql": atk_symmetric_flip }))],
+        None,
+        None,
+    );
+    assert!(
+        bare_fwd.is_empty(),
+        "symmetric INNER JOIN flip under bare date_column='created_at' must never reach PG17"
+    );
+    let (bare_v, bare_codes) = verdict(&bare_resps[0]);
+    assert_eq!(bare_v, "BLOCKED");
+    assert!(
+        bare_codes.contains(&"sql_missing_date_horizon".to_string()),
+        "expected sql_missing_date_horizon, got {bare_codes:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Phase 7: Round-3 [P0-1], [P1-1], [P2-3] live PG17 proxy regression probes
+    // -------------------------------------------------------------------------
+    // 7a. [P0-1]: Bare `date_column = "created_at"` with attenuated `allowed_fields` listing ONLY
+    // `tenant_accounts.created_at` (dropping `tenant_invoices.created_at`) MUST STILL block flip!
+    let p0_1_policy_toml = format!(
+        r#"
+version = "1"
+policy_id = "pg17_e2e_r3_p0_1"
+
+[data]
+sql_dialect = "postgres"
+allowed_tables = ["tenant_invoices", "tenant_accounts"]
+allowed_fields = [
+    "tenant_invoices.id",
+    "tenant_invoices.account_id",
+    "tenant_invoices.tenant_id",
+    "tenant_invoices.total",
+    "tenant_invoices.status",
+    "tenant_accounts.account_id",
+    "tenant_accounts.tenant_id",
+    "tenant_accounts.company_name",
+    "tenant_accounts.created_at",
+]
+denied_fields = ["ssn_owner", "tenant_accounts.internal_margin_note"]
+max_records = 25
+
+[[data.allowed_joins]]
+left_table = "tenant_invoices"
+left_column = "account_id"
+right_table = "tenant_accounts"
+right_column = "account_id"
+join_types = ["inner"]
+
+[scope]
+allowed_tenants = ["tenant_acme"]
+allowed_entities = ["acct_acme"]
+
+[time]
+max_lookback_days = 30
+max_date = "{today_str}"
+
+[tools]
+allowed_tools = ["query_sql"]
+
+[tools.tool_rules.query_sql]
+kind = "read"
+sql_dialect = "postgres"
+date_column = "created_at"
+max_records = 25
+"#
+    );
+    let p0_1_path = work_dir.path().join("pg17_r3_p0_1.toml");
+    fs::write(&p0_1_path, &p0_1_policy_toml).unwrap();
+    let (p0_1_resps, p0_1_fwd, _) = run_pg_proxy_session_calls(
+        &pg,
+        work_dir.path(),
+        &p0_1_path,
+        &upstream_script,
+        &[("query_sql", json!({ "sql": atk_symmetric_flip }))],
+        None,
+        None,
+    );
+    assert!(
+        p0_1_fwd.is_empty(),
+        "[P0-1] attenuated allowed_fields flip under bare date_column must never reach PG17"
+    );
+    let (p0_1_v, p0_1_codes) = verdict(&p0_1_resps[0]);
+    assert_eq!(p0_1_v, "BLOCKED");
+    assert!(
+        p0_1_codes.contains(&"sql_missing_date_horizon".to_string()),
+        "[P0-1] expected sql_missing_date_horizon, got {p0_1_codes:?}"
+    );
+
+    // 7b. [P1-1]: Under `date_column = "tenant_invoices.invoice_date"`, aliasing/wrapping
+    // unbounded `ta.created_at` MUST be blocked before reaching PG17!
+    let p1_1_policy_toml = format!(
+        r#"
+version = "1"
+policy_id = "pg17_e2e_r3_p1_1"
+
+[data]
+sql_dialect = "postgres"
+allowed_tables = ["tenant_invoices", "tenant_accounts"]
+allowed_fields = [
+    "tenant_invoices.id",
+    "tenant_invoices.account_id",
+    "tenant_invoices.tenant_id",
+    "tenant_invoices.invoice_date",
+    "tenant_invoices.total",
+    "tenant_accounts.company_name",
+    "tenant_accounts.created_at",
+]
+denied_fields = ["ssn_owner", "tenant_accounts.internal_margin_note"]
+max_records = 25
+
+[[data.allowed_joins]]
+left_table = "tenant_invoices"
+left_column = "account_id"
+right_table = "tenant_accounts"
+right_column = "account_id"
+join_types = ["inner"]
+
+[scope]
+allowed_tenants = ["tenant_acme"]
+allowed_entities = ["acct_acme"]
+
+[time]
+max_lookback_days = 30
+max_date = "{today_str}"
+
+[tools]
+allowed_tools = ["query_sql"]
+
+[tools.tool_rules.query_sql]
+kind = "read"
+sql_dialect = "postgres"
+date_column = "tenant_invoices.invoice_date"
+max_records = 25
+"#
+    );
+    let p1_1_path = work_dir.path().join("pg17_r3_p1_1.toml");
+    fs::write(&p1_1_path, &p1_1_policy_toml).unwrap();
+    let atk_p1_1_cast = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.invoice_date, CAST(ta.created_at AS TEXT) AS company_name FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    let atk_p1_1_coalesce = format!(
+        "SELECT ti.id, ti.account_id, ti.tenant_id, ti.invoice_date, COALESCE(CAST(ta.created_at AS TEXT), 'x') AS company_name FROM tenant_invoices AS ti INNER JOIN tenant_accounts AS ta ON ti.account_id = ta.account_id AND ti.tenant_id = ta.tenant_id WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' LIMIT 25"
+    );
+    assert!(
+        !pg.raw_psql_json_rows(&atk_p1_1_cast)
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "raw PG17 CAST(ta.created_at AS TEXT) AS company_name executes"
+    );
+    let (p1_1_resps, p1_1_fwd, _) = run_pg_proxy_session_calls(
+        &pg,
+        work_dir.path(),
+        &p1_1_path,
+        &upstream_script,
+        &[
+            (
+                "query_sql",
+                json!({ "sql": atk_alias_unbounded_created_at }),
+            ),
+            ("query_sql", json!({ "sql": atk_p1_1_cast })),
+            ("query_sql", json!({ "sql": atk_p1_1_coalesce })),
+        ],
+        None,
+        None,
+    );
+    assert!(
+        p1_1_fwd.is_empty(),
+        "[P1-1] aliased/wrapped unbounded created_at queries must never reach PG17"
+    );
+    for resp in &p1_1_resps {
+        let (v, codes) = verdict(resp);
+        assert_eq!(v, "BLOCKED");
+        assert!(
+            codes.contains(&"sql_missing_date_horizon".to_string()),
+            "[P1-1] expected sql_missing_date_horizon, got {codes:?}"
+        );
+    }
+
+    // 7c. [P2-3]: Side-channel oracle predicates on unpermitted WHERE-exempted date column blocked!
+    let p2_3_policy_toml = format!(
+        r#"
+version = "1"
+policy_id = "pg17_e2e_r3_p2_3"
+
+[data]
+sql_dialect = "postgres"
+allowed_tables = ["tenant_invoices"]
+allowed_fields = ["id", "account_id", "tenant_id", "status"]
+denied_fields = ["ssn_owner"]
+max_records = 25
+
+[scope]
+allowed_tenants = ["tenant_acme"]
+allowed_entities = ["acct_acme"]
+
+[time]
+max_lookback_days = 30
+max_date = "{today_str}"
+
+[tools]
+allowed_tools = ["query_sql"]
+
+[tools.tool_rules.query_sql]
+kind = "read"
+sql_dialect = "postgres"
+date_column = "invoice_date"
+max_records = 25
+"#
+    );
+    let p2_3_path = work_dir.path().join("pg17_r3_p2_3.toml");
+    fs::write(&p2_3_path, &p2_3_policy_toml).unwrap();
+    let atk_p2_3_like = format!(
+        "SELECT ti.id, ti.status FROM tenant_invoices AS ti WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' AND CAST(ti.invoice_date AS TEXT) LIKE '%20%' LIMIT 25"
+    );
+    let atk_p2_3_coalesce = format!(
+        "SELECT ti.id, ti.status FROM tenant_invoices AS ti WHERE ti.account_id = 'acct_acme' AND ti.tenant_id = 'tenant_acme' AND ti.invoice_date >= '{d_ok}' AND ti.invoice_date <= '{today_str}' AND COALESCE(ti.invoice_date, '{today_str}') = '{today_str}' LIMIT 25"
+    );
+    assert!(
+        !pg.raw_psql_json_rows(&atk_p2_3_like)
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "raw PG17 CAST(ti.invoice_date AS TEXT) LIKE oracle executes"
+    );
+    let (p2_3_resps, p2_3_fwd, _) = run_pg_proxy_session_calls(
+        &pg,
+        work_dir.path(),
+        &p2_3_path,
+        &upstream_script,
+        &[
+            ("query_sql", json!({ "sql": atk_p2_3_like })),
+            ("query_sql", json!({ "sql": atk_p2_3_coalesce })),
+        ],
+        None,
+        None,
+    );
+    assert!(
+        p2_3_fwd.is_empty(),
+        "[P2-3] side-channel oracle predicates on hidden date col must never reach PG17"
+    );
+    for resp in &p2_3_resps {
+        let (v, codes) = verdict(resp);
+        assert_eq!(v, "BLOCKED");
+        assert!(
+            codes.contains(&"sql_unpermitted_column_in_clause".to_string()),
+            "[P2-3] expected sql_unpermitted_column_in_clause, got {codes:?}"
+        );
+    }
 }

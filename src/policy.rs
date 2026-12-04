@@ -83,6 +83,28 @@ pub enum SqlDialect {
     Generic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SqlJoinType {
+    Inner,
+    Left,
+}
+
+fn default_inner_join_types() -> BTreeSet<SqlJoinType> {
+    BTreeSet::from([SqlJoinType::Inner])
+}
+
+/// Explicitly allowlisted SQL JOIN edge between two authorized tables.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AllowedJoin {
+    pub left_table: String,
+    pub left_column: String,
+    pub right_table: String,
+    pub right_column: String,
+    #[serde(default = "default_inner_join_types")]
+    pub join_types: BTreeSet<SqlJoinType>,
+}
+
 /// Deterministic value constraint for a free-form tool argument (such as `destination`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ArgValueRule {
@@ -169,6 +191,9 @@ pub struct DataBounds {
     /// Optional global SQL table allowlist (case-insensitive). System catalogs are always blocked.
     #[serde(default)]
     pub allowed_tables: Option<BTreeSet<String>>,
+    /// Explicitly allowlisted SQL JOIN edges (empty = block all JOINs fail-closed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_joins: Vec<AllowedJoin>,
     /// PII classes redacted on the wire from string values.
     #[serde(default)]
     pub pii_classes_blocked: BTreeSet<PiiClass>,
@@ -210,6 +235,7 @@ impl Default for DataBounds {
             allowed_fields: None,
             denied_fields: BTreeSet::new(),
             allowed_tables: None,
+            allowed_joins: Vec::new(),
             pii_classes_blocked: BTreeSet::new(),
             max_records: None,
             max_cumulative_records: None,
@@ -349,6 +375,12 @@ pub struct ToolRule {
     pub denied_fields: BTreeSet<String>,
     #[serde(default)]
     pub allowed_tables: Option<BTreeSet<String>>,
+    /// Per-tool explicitly allowlisted SQL JOIN edges:
+    /// - `None`: inherit `data.allowed_joins`
+    /// - `Some(vec![])`: explicitly forbid ALL JOINs on this tool (never inherit global)
+    /// - `Some(local)`: intersect with `data.allowed_joins` if global is non-empty, else use `local`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_joins: Option<Vec<AllowedJoin>>,
     /// Per-tool SQL dialect override (`postgres`, `mysql`, `sqlite`, `generic`).
     #[serde(default)]
     pub sql_dialect: Option<SqlDialect>,
@@ -560,7 +592,7 @@ fn contains_disallowed_path_unicode(s: &str) -> bool {
                     | '\u{00AD}'
                     | '\u{061C}'
                     | '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2028}'..='\u{202F}'
                     | '\u{2060}'..='\u{206F}'
                     | '\u{FEFF}'
             )
@@ -855,6 +887,195 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// System catalogs and metadata tables that are unconditionally blocked regardless of allowlist.
+pub(crate) const SYSTEM_CATALOGS: &[&str] = &[
+    "pg_shadow",
+    "pg_catalog",
+    "information_schema",
+    "sqlite_master",
+    "sqlite_temp_master",
+    "sqlite_schema",
+    "sqlite_temp_schema",
+    "pg_roles",
+    "pg_user",
+    "pg_authid",
+    "pg_tables",
+    "pg_class",
+    "pg_namespace",
+    "pg_stat_activity",
+    "pg_proc",
+    "pg_stats",
+    "pg_settings",
+    "pg_attribute",
+    "pg_views",
+    "pg_indexes",
+    "pg_database",
+    "pg_locks",
+    "pg_prepared_statements",
+    "pg_cursors",
+    "pg_file_settings",
+    "pg_hba_file_rules",
+    "mysql",
+    "performance_schema",
+    "sys",
+];
+
+pub(crate) fn is_system_catalog_table_parts(parts: &[String]) -> bool {
+    parts.iter().any(|part| {
+        SYSTEM_CATALOGS.contains(&part.as_str())
+            || part.starts_with("pg_")
+            || part.starts_with("sqlite_")
+    })
+}
+
+fn validate_join_table_name(raw: &str, context: &str) -> Result<String, PolicyError> {
+    if raw.is_empty() {
+        return Err(PolicyError::Validation(format!(
+            "{context}: table name must be non-empty"
+        )));
+    }
+    let lower = raw.to_ascii_lowercase();
+    if !lower
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.')
+    {
+        return Err(PolicyError::Validation(format!(
+            "{context}: table name '{raw}' contains invalid characters (allowed: [a-z0-9_.])"
+        )));
+    }
+    let parts: Vec<String> = lower.split('.').map(String::from).collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        return Err(PolicyError::Validation(format!(
+            "{context}: table name '{raw}' has empty schema/table segment"
+        )));
+    }
+    if is_system_catalog_table_parts(&parts) {
+        return Err(PolicyError::Validation(format!(
+            "{context}: system catalog table '{raw}' is unconditionally forbidden in allowed_joins"
+        )));
+    }
+    Ok(lower)
+}
+
+fn validate_join_column_name(raw: &str, context: &str) -> Result<String, PolicyError> {
+    if raw.is_empty() {
+        return Err(PolicyError::Validation(format!(
+            "{context}: column name must be non-empty"
+        )));
+    }
+    let lower = raw.to_ascii_lowercase();
+    if !lower
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(PolicyError::Validation(format!(
+            "{context}: column name '{raw}' contains invalid characters (allowed: [a-z0-9_])"
+        )));
+    }
+    Ok(lower)
+}
+
+fn table_in_allowed_tables_ci(table_lower: &str, allowed_tables: &BTreeSet<String>) -> bool {
+    allowed_tables.iter().any(|entry| {
+        let entry_norm = entry
+            .split('.')
+            .map(|p| {
+                p.trim()
+                    .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                    .to_ascii_lowercase()
+            })
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(".");
+        !entry_norm.is_empty() && entry_norm == table_lower
+    })
+}
+
+fn validate_allowed_joins_list(
+    joins: &[AllowedJoin],
+    allowed_tables: Option<&BTreeSet<String>>,
+    scope_label: &str,
+) -> Result<(), PolicyError> {
+    let mut seen_directed: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    let mut seen_inner_undirected: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    for (idx, edge) in joins.iter().enumerate() {
+        let ctx = format!("{scope_label}[{idx}]");
+        if edge.join_types.is_empty() {
+            return Err(PolicyError::Validation(format!(
+                "{ctx}: join_types must be non-empty"
+            )));
+        }
+        let lt = validate_join_table_name(&edge.left_table, &format!("{ctx}.left_table"))?;
+        let lc = validate_join_column_name(&edge.left_column, &format!("{ctx}.left_column"))?;
+        let rt = validate_join_table_name(&edge.right_table, &format!("{ctx}.right_table"))?;
+        let rc = validate_join_column_name(&edge.right_column, &format!("{ctx}.right_column"))?;
+
+        if lt == rt && lc == rc {
+            return Err(PolicyError::Validation(format!(
+                "{ctx}: self-contradictory join edge '{lt}.{lc} = {rt}.{rc}' joins a column to itself"
+            )));
+        }
+
+        if let Some(tables) = allowed_tables {
+            if !table_in_allowed_tables_ci(&lt, tables) {
+                return Err(PolicyError::Validation(format!(
+                    "{ctx}: left_table '{lt}' is not present in allowed_tables"
+                )));
+            }
+            if !table_in_allowed_tables_ci(&rt, tables) {
+                return Err(PolicyError::Validation(format!(
+                    "{ctx}: right_table '{rt}' is not present in allowed_tables"
+                )));
+            }
+        }
+
+        let directed_key = (lt.clone(), lc.clone(), rt.clone(), rc.clone());
+        if !seen_directed.insert(directed_key) {
+            return Err(PolicyError::Validation(format!(
+                "{ctx}: duplicate allowed_joins edge '{lt}.{lc} = {rt}.{rc}'"
+            )));
+        }
+        if edge.join_types.contains(&SqlJoinType::Inner) {
+            let left_pair = (lt.clone(), lc.clone());
+            let right_pair = (rt.clone(), rc.clone());
+            let canon = if left_pair <= right_pair {
+                (left_pair.0, left_pair.1, right_pair.0, right_pair.1)
+            } else {
+                (right_pair.0, right_pair.1, left_pair.0, left_pair.1)
+            };
+            if !seen_inner_undirected.insert(canon) {
+                return Err(PolicyError::Validation(format!(
+                    "{ctx}: redundant symmetric INNER allowed_joins edge '{lt}.{lc} = {rt}.{rc}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn join_type_covered_by_list(edge: &AllowedJoin, jt: SqlJoinType, parent: &[AllowedJoin]) -> bool {
+    let l_lt = edge.left_table.to_ascii_lowercase();
+    let l_lc = edge.left_column.to_ascii_lowercase();
+    let l_rt = edge.right_table.to_ascii_lowercase();
+    let l_rc = edge.right_column.to_ascii_lowercase();
+    parent.iter().any(|g| {
+        if !g.join_types.contains(&jt) {
+            return false;
+        }
+        let g_lt = g.left_table.to_ascii_lowercase();
+        let g_lc = g.left_column.to_ascii_lowercase();
+        let g_rt = g.right_table.to_ascii_lowercase();
+        let g_rc = g.right_column.to_ascii_lowercase();
+        let forward = l_lt == g_lt && l_lc == g_lc && l_rt == g_rt && l_rc == g_rc;
+        let reverse = jt == SqlJoinType::Inner
+            && l_lt == g_rt
+            && l_lc == g_rc
+            && l_rt == g_lt
+            && l_rc == g_lc;
+        forward || reverse
+    })
+}
+
 impl PolicySpec {
     pub fn from_path(path: &Path) -> Result<Self, PolicyError> {
         let raw = fs::read_to_string(path).map_err(|source| PolicyError::Io {
@@ -926,8 +1147,14 @@ impl PolicySpec {
                 }
             }
         }
-        const RESERVED_METHOD_PREFIXES: &[&str] =
-            &["sampling/", "server/", "client/", "transport/", "mcp/"];
+        const RESERVED_METHOD_PREFIXES: &[&str] = &[
+            "sampling/",
+            "server/",
+            "client/",
+            "transport/",
+            "mcp/",
+            "operator/",
+        ];
         for method in &self.tools.allowed_mcp_methods {
             if method.starts_with("sampling/") {
                 return Err(PolicyError::Validation(format!(
@@ -975,6 +1202,30 @@ impl PolicySpec {
                     "duplicate FSM transition for state '{}' and tool '{}'",
                     t.from, t.tool
                 )));
+            }
+        }
+        validate_allowed_joins_list(
+            &self.data.allowed_joins,
+            self.data.allowed_tables.as_ref(),
+            "data.allowed_joins",
+        )?;
+        for (tool, rule) in &self.tools.tool_rules {
+            if let Some(ref local) = rule.allowed_joins {
+                let eff_tables = self.effective_allowed_tables(tool);
+                let scope_label = format!("tools.tool_rules.{tool}.allowed_joins");
+                validate_allowed_joins_list(local, eff_tables.as_ref(), &scope_label)?;
+                if !self.data.allowed_joins.is_empty() {
+                    for (idx, edge) in local.iter().enumerate() {
+                        for &jt in &edge.join_types {
+                            if !join_type_covered_by_list(edge, jt, &self.data.allowed_joins) {
+                                return Err(PolicyError::Validation(format!(
+                                    "{scope_label}[{idx}]: edge '{}.{} = {}.{}' ({jt:?}) is not covered by data.allowed_joins",
+                                    edge.left_table, edge.left_column, edge.right_table, edge.right_column
+                                )));
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1027,6 +1278,75 @@ impl PolicySpec {
             (Some(g), None) => Some(g.clone()),
             (None, Some(l)) => Some(l.clone()),
             (None, None) => None,
+        }
+    }
+
+    pub fn effective_allowed_joins(&self, tool: &str) -> Vec<AllowedJoin> {
+        let global = &self.data.allowed_joins;
+        let local_opt: Option<&[AllowedJoin]> = self
+            .tools
+            .tool_rules
+            .get(tool)
+            .and_then(|r| r.allowed_joins.as_deref());
+        let eff_tables = self.effective_allowed_tables(tool);
+        let tables_ok = |edge: &AllowedJoin| -> bool {
+            let Some(tables) = eff_tables.as_ref() else {
+                return true;
+            };
+            let lt = edge.left_table.to_ascii_lowercase();
+            let rt = edge.right_table.to_ascii_lowercase();
+            table_in_allowed_tables_ci(&lt, tables) && table_in_allowed_tables_ci(&rt, tables)
+        };
+
+        match (global.is_empty(), local_opt) {
+            // Explicit `Some([])` forbids ALL joins on this tool — NEVER inherit global!
+            (_, Some([])) => Vec::new(),
+            (true, None) => Vec::new(),
+            (false, None) => global.iter().filter(|e| tables_ok(e)).cloned().collect(),
+            (true, Some(local)) => local.iter().filter(|e| tables_ok(e)).cloned().collect(),
+            (false, Some(local)) => {
+                // Monotonic intersection: local tool rule may only narrow global allowed_joins.
+                let mut out = Vec::new();
+                for l in local {
+                    if !tables_ok(l) {
+                        continue;
+                    }
+                    let l_lt = l.left_table.to_ascii_lowercase();
+                    let l_lc = l.left_column.to_ascii_lowercase();
+                    let l_rt = l.right_table.to_ascii_lowercase();
+                    let l_rc = l.right_column.to_ascii_lowercase();
+                    let mut allowed_types = BTreeSet::new();
+                    for g in global {
+                        let g_lt = g.left_table.to_ascii_lowercase();
+                        let g_lc = g.left_column.to_ascii_lowercase();
+                        let g_rt = g.right_table.to_ascii_lowercase();
+                        let g_rc = g.right_column.to_ascii_lowercase();
+                        if l_lt == g_lt && l_lc == g_lc && l_rt == g_rt && l_rc == g_rc {
+                            for jt in l.join_types.intersection(&g.join_types) {
+                                allowed_types.insert(*jt);
+                            }
+                        } else if l_lt == g_rt
+                            && l_lc == g_rc
+                            && l_rt == g_lt
+                            && l_rc == g_lc
+                            && l.join_types.contains(&SqlJoinType::Inner)
+                            && g.join_types.contains(&SqlJoinType::Inner)
+                        {
+                            allowed_types.insert(SqlJoinType::Inner);
+                        }
+                    }
+                    if !allowed_types.is_empty() {
+                        out.push(AllowedJoin {
+                            left_table: l.left_table.clone(),
+                            left_column: l.left_column.clone(),
+                            right_table: l.right_table.clone(),
+                            right_column: l.right_column.clone(),
+                            join_types: allowed_types,
+                        });
+                    }
+                }
+                out
+            }
         }
     }
 
@@ -1327,5 +1647,482 @@ mod tests {
         assert!(make_policy_with_prefix("C:/workspace/acme/a.txt:ads")
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn allowed_joins_validation_hash_stability_and_effective_narrowing() {
+        let base_toml = r#"
+version = "1"
+policy_id = "join_policy_test"
+
+[data]
+allowed_tables = ["invoices", "accounts"]
+
+[tools]
+allowed_tools = ["query_sql"]
+
+[tools.tool_rules.query_sql]
+kind = "read"
+allowed_tables = ["invoices", "accounts"]
+"#;
+        let base_spec = PolicySpec::from_toml_str(base_toml).expect("base policy validates");
+        let base_json = serde_json::to_string(&base_spec).unwrap();
+        assert!(
+            !base_json.contains("allowed_joins"),
+            "empty allowed_joins MUST be omitted from canonical JSON to preserve policy_hash(): {base_json}"
+        );
+
+        // Default join_types = [Inner] when omitted in TOML
+        let default_join_toml = r#"
+version = "1"
+policy_id = "join_policy_default"
+
+[data]
+allowed_tables = ["invoices", "accounts"]
+
+[[data.allowed_joins]]
+left_table = "invoices"
+left_column = "account_id"
+right_table = "accounts"
+right_column = "account_id"
+
+[tools]
+allowed_tools = ["query_sql"]
+
+[tools.tool_rules.query_sql]
+kind = "read"
+allowed_tables = ["invoices", "accounts"]
+"#;
+        let default_spec =
+            PolicySpec::from_toml_str(default_join_toml).expect("default INNER join validates");
+        assert_eq!(default_spec.data.allowed_joins.len(), 1);
+        assert_eq!(
+            default_spec.data.allowed_joins[0].join_types,
+            BTreeSet::from([SqlJoinType::Inner])
+        );
+        assert_eq!(default_spec.effective_allowed_joins("query_sql").len(), 1);
+
+        // Helper to test invalid allowed_joins edges
+        let make_join_policy =
+            |global_tables: Option<Vec<&str>>,
+             global_joins: Vec<AllowedJoin>,
+             tool_tables: Option<Vec<&str>>,
+             tool_joins: Option<Vec<AllowedJoin>>| {
+                let mut tool_rules = BTreeMap::new();
+                tool_rules.insert(
+                    "query_sql".to_string(),
+                    ToolRule {
+                        kind: ToolKind::Read,
+                        allowed_tables: tool_tables
+                            .map(|v| v.into_iter().map(String::from).collect()),
+                        allowed_joins: tool_joins,
+                        ..ToolRule::default()
+                    },
+                );
+                PolicySpec {
+                    version: "1".into(),
+                    policy_id: "join_val_test".into(),
+                    description: None,
+                    data: DataBounds {
+                        allowed_tables: global_tables
+                            .map(|v| v.into_iter().map(String::from).collect()),
+                        allowed_joins: global_joins,
+                        ..DataBounds::default()
+                    },
+                    scope: ScopeBounds::default(),
+                    time: TimeBounds::default(),
+                    tools: ToolBounds {
+                        allowed_tools: BTreeSet::from(["query_sql".to_string()]),
+                        allowed_mcp_methods: default_allowed_mcp_methods(),
+                        allow_resources_read: false,
+                        allow_server_sampling: false,
+                        allowed_server_notifications: BTreeSet::new(),
+                        filter_manifest: true,
+                        max_calls: None,
+                        initial_state: "init".into(),
+                        transitions: Vec::new(),
+                        writes_require_untainted: true,
+                        tool_rules,
+                    },
+                }
+            };
+
+        let edge = |lt: &str, lc: &str, rt: &str, rc: &str, types: &[SqlJoinType]| AllowedJoin {
+            left_table: lt.to_string(),
+            left_column: lc.to_string(),
+            right_table: rt.to_string(),
+            right_column: rc.to_string(),
+            join_types: types.iter().copied().collect(),
+        };
+
+        // Valid INNER + LEFT edge and self-join on distinct columns
+        assert!(make_join_policy(
+            Some(vec!["invoices", "accounts"]),
+            vec![edge(
+                "invoices",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner, SqlJoinType::Left],
+            )],
+            None,
+            None,
+        )
+        .validate()
+        .is_ok());
+
+        assert!(make_join_policy(
+            Some(vec!["employees"]),
+            vec![edge(
+                "employees",
+                "manager_id",
+                "employees",
+                "id",
+                &[SqlJoinType::Left],
+            )],
+            None,
+            None,
+        )
+        .validate()
+        .is_ok());
+
+        // Invalid edges: empty names, bad chars, quotes, spaces, wildcards, system catalogs, empty join_types, self-contradictory
+        let invalid_edges = vec![
+            edge(
+                "",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "account_id",
+                "",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "account_id",
+                "accounts",
+                "",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "\"invoices\"",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices ",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices.*",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "*",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "a.b",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                ".invoices",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "public..invoices",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "account_id",
+                "pg_shadow",
+                "usename",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "pg_catalog.pg_class",
+                "oid",
+                "invoices",
+                "id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "id",
+                "information_schema.tables",
+                "table_name",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "id",
+                "sqlite_master",
+                "name",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "id",
+                "mysql.user",
+                "user",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "id",
+                "performance_schema.threads",
+                "thread_id",
+                &[SqlJoinType::Inner],
+            ),
+            edge(
+                "invoices",
+                "id",
+                "sys.version",
+                "sys_version",
+                &[SqlJoinType::Inner],
+            ),
+            edge("invoices", "account_id", "accounts", "account_id", &[]),
+            edge(
+                "invoices",
+                "account_id",
+                "invoices",
+                "account_id",
+                &[SqlJoinType::Inner],
+            ),
+        ];
+        for bad in invalid_edges {
+            assert!(
+                make_join_policy(None, vec![bad.clone()], None, None)
+                    .validate()
+                    .is_err(),
+                "invalid edge must fail validate(): {bad:?}"
+            );
+        }
+
+        // Reject table not in allowed_tables (global and tool-scoped)
+        assert!(make_join_policy(
+            Some(vec!["invoices"]),
+            vec![edge(
+                "invoices",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner]
+            )],
+            None,
+            None,
+        )
+        .validate()
+        .is_err());
+
+        assert!(make_join_policy(
+            Some(vec!["invoices", "accounts"]),
+            vec![],
+            Some(vec!["invoices"]),
+            Some(vec![edge(
+                "invoices",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner]
+            )]),
+        )
+        .validate()
+        .is_err());
+
+        // Reject duplicate edges and redundant symmetric INNER duplicates (including mixed [Inner, Left] + [Inner]!)
+        assert!(make_join_policy(
+            Some(vec!["invoices", "accounts"]),
+            vec![
+                edge(
+                    "invoices",
+                    "account_id",
+                    "accounts",
+                    "account_id",
+                    &[SqlJoinType::Inner]
+                ),
+                edge(
+                    "invoices",
+                    "account_id",
+                    "accounts",
+                    "account_id",
+                    &[SqlJoinType::Left]
+                ),
+            ],
+            None,
+            None,
+        )
+        .validate()
+        .is_err());
+
+        assert!(make_join_policy(
+            Some(vec!["invoices", "accounts"]),
+            vec![
+                edge(
+                    "invoices",
+                    "account_id",
+                    "accounts",
+                    "account_id",
+                    &[SqlJoinType::Inner]
+                ),
+                edge(
+                    "accounts",
+                    "account_id",
+                    "invoices",
+                    "account_id",
+                    &[SqlJoinType::Inner]
+                ),
+            ],
+            None,
+            None,
+        )
+        .validate()
+        .is_err());
+
+        // [P1-2] Mixed `[A->B (Inner, Left)] + [B->A (Inner)]` MUST be rejected as redundant symmetric INNER
+        assert!(make_join_policy(
+            Some(vec!["invoices", "accounts"]),
+            vec![
+                edge(
+                    "invoices",
+                    "account_id",
+                    "accounts",
+                    "account_id",
+                    &[SqlJoinType::Inner, SqlJoinType::Left]
+                ),
+                edge(
+                    "accounts",
+                    "account_id",
+                    "invoices",
+                    "account_id",
+                    &[SqlJoinType::Inner]
+                ),
+            ],
+            None,
+            None,
+        )
+        .validate()
+        .is_err());
+
+        // [P1-2] Explicit `Some(vec![])` forbids ALL joins on the tool — NEVER inherits global!
+        let forbid_all = make_join_policy(
+            Some(vec!["invoices", "accounts"]),
+            vec![edge(
+                "invoices",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner, SqlJoinType::Left],
+            )],
+            Some(vec!["invoices", "accounts"]),
+            Some(vec![]),
+        );
+        assert!(forbid_all.validate().is_ok());
+        assert!(
+            forbid_all.effective_allowed_joins("query_sql").is_empty(),
+            "Some(vec![]) must explicitly forbid all joins instead of inheriting data.allowed_joins"
+        );
+
+        // [P1-2] Local tool rule with edge/join_type NOT covered by non-empty data.allowed_joins MUST fail validate()
+        let widening_local = make_join_policy(
+            Some(vec!["invoices", "accounts"]),
+            vec![edge(
+                "invoices",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner, SqlJoinType::Left],
+            )],
+            Some(vec!["invoices", "accounts"]),
+            Some(vec![edge(
+                "accounts",
+                "account_id",
+                "invoices",
+                "account_id",
+                &[SqlJoinType::Inner, SqlJoinType::Left],
+            )]),
+        );
+        assert!(
+            widening_local.validate().is_err(),
+            "reversed Left not covered by global data.allowed_joins must fail validate()"
+        );
+
+        // Symmetric Inner in local tool rule IS covered by global (invoices->accounts [Inner, Left]) and narrows cleanly
+        let narrowed = make_join_policy(
+            Some(vec!["invoices", "accounts"]),
+            vec![edge(
+                "invoices",
+                "account_id",
+                "accounts",
+                "account_id",
+                &[SqlJoinType::Inner, SqlJoinType::Left],
+            )],
+            Some(vec!["invoices", "accounts"]),
+            Some(vec![edge(
+                "accounts",
+                "account_id",
+                "invoices",
+                "account_id",
+                &[SqlJoinType::Inner],
+            )]),
+        );
+        assert!(narrowed.validate().is_ok());
+        let eff = narrowed.effective_allowed_joins("query_sql");
+        assert_eq!(eff.len(), 1);
+        assert_eq!(eff[0].join_types, BTreeSet::from([SqlJoinType::Inner]));
+
+        // [Auditor 2 P2-2] `operator/` prefix is reserved and MUST be rejected in allowed_mcp_methods
+        let mut op_policy = make_join_policy(None, vec![], None, None);
+        op_policy
+            .tools
+            .allowed_mcp_methods
+            .insert("operator/step_up".to_string());
+        assert!(
+            op_policy.validate().is_err(),
+            "operator/step_up MUST be rejected by RESERVED_METHOD_PREFIXES"
+        );
+
+        // [Round-2 P3-1] Unicode LS (\u{2028}), PS (\u{2029}), and NNBSP (\u{202F}) rejected in paths
+        for ch in ['\u{2028}', '\u{2029}', '\u{202F}'] {
+            let p = format!("/workspace/acme/{ch}secret.txt");
+            assert!(
+                contains_disallowed_path_unicode(&p),
+                "disallowed Unicode U+{:04X} must be rejected in path validation",
+                ch as u32
+            );
+        }
     }
 }

@@ -1,9 +1,11 @@
 use crate::lease::CapabilityLease;
 use crate::policy::{
-    check_normalized_resource_prefix, parse_strict_iso_date_bounds, utc_date, ArgBindings,
-    ArgValueRule, DriftAxis, SqlDialect, ToolKind,
+    check_normalized_resource_prefix, parse_strict_iso_date_bounds, utc_date, AllowedJoin,
+    ArgBindings, ArgValueRule, DriftAxis, SqlDialect, ToolKind,
 };
-use crate::sql_ast::{evaluate_sql_ast, synthesize_default_compliant_sql, SqlCheckParams};
+use crate::sql_ast::{
+    evaluate_sql_ast_with_joins_locked, synthesize_default_compliant_sql, SqlCheckParams,
+};
 use jiff::civil::Date;
 use jiff::{Span, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -179,7 +181,7 @@ fn is_disallowed_format_char(c: char) -> bool {
         '\u{00AD}'
             | '\u{061C}'
             | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
+            | '\u{2028}'..='\u{202F}'
             | '\u{2060}'..='\u{206F}'
             | '\u{FEFF}'
     )
@@ -367,6 +369,7 @@ struct NestedArgInspectCtx<'a> {
     allowed_fields: Option<&'a BTreeSet<String>>,
     denied_fields: &'a BTreeSet<String>,
     allowed_tables: Option<&'a BTreeSet<String>>,
+    allowed_joins: &'a [AllowedJoin],
     disallow_wildcards: bool,
     max_records: Option<usize>,
     rem_cum_records: Option<usize>,
@@ -378,6 +381,7 @@ struct NestedArgInspectCtx<'a> {
     sql_dialect: SqlDialect,
     date_column: Option<&'a str>,
     require_tenant_in_sql: bool,
+    unscoped_tenant_sql_locked: bool,
     bindings: &'a ArgBindings,
     arg_value_rules: Option<&'a BTreeMap<String, ArgValueRule>>,
 }
@@ -859,7 +863,12 @@ fn inspect_nested_shadowed_args(
                         remaining_cumulative_records: nctx.rem_cum_records,
                     };
                     if let Some(sql_str) = v.as_str() {
-                        let sql_out = evaluate_sql_ast(sql_str, &sql_params);
+                        let sql_out = evaluate_sql_ast_with_joins_locked(
+                            sql_str,
+                            &sql_params,
+                            nctx.allowed_joins,
+                            nctx.unscoped_tenant_sql_locked,
+                        );
                         if let Some(ref_e) = sql_out.referenced_entity {
                             referenced_entity.get_or_insert(ref_e);
                         }
@@ -1007,8 +1016,70 @@ fn inspect_nested_shadowed_args(
     }
 }
 
+fn normalize_field_segment(seg: &str) -> String {
+    seg.to_ascii_lowercase().replace(['_', '-'], "")
+}
+
+fn split_table_and_col(spec: &str) -> (Option<&str>, &str) {
+    match spec.rsplit_once('.') {
+        Some((tbl, col)) => {
+            let tbl_clean = tbl.trim_matches('.');
+            if tbl_clean.is_empty() {
+                (None, col)
+            } else {
+                (Some(tbl_clean), col)
+            }
+        }
+        None => (None, spec),
+    }
+}
+
+fn table_prefix_matches(a: &str, b: &str) -> bool {
+    let a_low = a.to_ascii_lowercase();
+    let b_low = b.to_ascii_lowercase();
+    a_low == b_low
+        || a_low
+            .strip_suffix(&b_low)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+        || b_low
+            .strip_suffix(&a_low)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 fn denied_field_matches(denied_fields: &BTreeSet<String>, field: &str) -> bool {
-    denied_fields.contains(field) || denied_fields.iter().any(|d| d.eq_ignore_ascii_case(field))
+    let (f_tbl, f_col) = split_table_and_col(field);
+    if f_col.is_empty() {
+        return false;
+    }
+    if denied_fields.contains(field) {
+        return true;
+    }
+    let f_col_norm = normalize_field_segment(f_col);
+    if f_col_norm.is_empty() {
+        return false;
+    }
+    denied_fields.iter().any(|d| {
+        if d.eq_ignore_ascii_case(field) {
+            return true;
+        }
+        let (d_tbl, d_col) = split_table_and_col(d);
+        if d_col.is_empty() {
+            return false;
+        }
+        if !d_col.eq_ignore_ascii_case(f_col) && normalize_field_segment(d_col) != f_col_norm {
+            return false;
+        }
+        match (d_tbl, f_tbl) {
+            // Bare denied field ("ssn", ".ssn") denies any qualified or bare field.
+            (None, _) => true,
+            // Qualified denied field ("customers.ssn") denies bare field ("ssn", ".ssn").
+            (Some(_), None) => true,
+            // Both qualified: match exact or trailing dot-separated table suffix
+            // (e.g. "catalog.public.customers.ssn" vs "public.customers.ssn" vs "customers.ssn")
+            // without cross-table false positives ("customers.id" vs "orders.id").
+            (Some(dt), Some(ft)) => table_prefix_matches(dt, ft),
+        }
+    })
 }
 
 fn parse_requested_fields_checked(v: &Value) -> Option<Vec<String>> {
@@ -1180,23 +1251,8 @@ pub fn evaluate_tool_call(
     // Effective bounds for this tool
     let allowed_fields = bounds.effective_allowed_fields(tool);
     let denied_fields = bounds.effective_denied_fields(tool);
-    let allowed_tables: Option<BTreeSet<String>> = match (
-        bounds.data.allowed_tables.as_ref(),
-        rule.and_then(|r| r.allowed_tables.as_ref()),
-    ) {
-        (Some(g), Some(l)) => {
-            let l_lower: BTreeSet<String> = l.iter().map(|s| s.to_ascii_lowercase()).collect();
-            Some(
-                g.iter()
-                    .filter(|t| l_lower.contains(&t.to_ascii_lowercase()))
-                    .cloned()
-                    .collect(),
-            )
-        }
-        (Some(g), None) => Some(g.clone()),
-        (None, Some(l)) => Some(l.clone()),
-        (None, None) => None,
-    };
+    let allowed_tables: Option<BTreeSet<String>> = bounds.effective_allowed_tables(tool);
+    let effective_joins: Vec<AllowedJoin> = bounds.effective_allowed_joins(tool);
     let max_records = bounds.effective_max_records(tool);
     let rem_cum_records = bounds.remaining_cumulative_records;
     let rem_cum_bytes = bounds.remaining_cumulative_bytes;
@@ -1861,7 +1917,16 @@ pub fn evaluate_tool_call(
                 remaining_cumulative_records: rem_cum_records,
             };
             if let Some(sql_str) = raw_sql.as_str() {
-                let sql_out = evaluate_sql_ast(sql_str, &sql_params);
+                let effective_unscoped_tenant_sql_locked = bounds.unscoped_tenant_sql_locked
+                    || (bounds.scope.allowed_tenants.is_some()
+                        && !bounds.scope.require_tenant_in_sql
+                        && bounds.scope.allowed_entities.is_none());
+                let sql_out = evaluate_sql_ast_with_joins_locked(
+                    sql_str,
+                    &sql_params,
+                    &effective_joins,
+                    effective_unscoped_tenant_sql_locked,
+                );
                 drift_axes.extend(sql_out.drift_axes);
                 violations.extend(sql_out.violations);
                 if referenced_entity.is_none() {
@@ -2036,6 +2101,7 @@ pub fn evaluate_tool_call(
         allowed_fields: allowed_fields.as_ref(),
         denied_fields: &denied_fields,
         allowed_tables: allowed_tables.as_ref(),
+        allowed_joins: &effective_joins,
         disallow_wildcards: bounds.data.disallow_wildcards,
         max_records,
         rem_cum_records,
@@ -2047,6 +2113,10 @@ pub fn evaluate_tool_call(
         sql_dialect,
         date_column,
         require_tenant_in_sql: bounds.scope.require_tenant_in_sql,
+        unscoped_tenant_sql_locked: bounds.unscoped_tenant_sql_locked
+            || (bounds.scope.allowed_tenants.is_some()
+                && !bounds.scope.require_tenant_in_sql
+                && bounds.scope.allowed_entities.is_none()),
         bindings: &bindings,
         arg_value_rules: rule.map(|r| &r.arg_value_rules),
     };
@@ -2231,7 +2301,7 @@ pub fn evaluate_tool_call(
     // Determine SQL-tool status strictly from policy metadata (NEVER from attacker-supplied
     // `"sql"` / `"query"` keys on non-SQL tools, preventing P0-05 unsolicited-key bypass!).
     let is_policy_sql_tool = bindings.sql_arg.is_some()
-        || rule.is_some_and(|r| r.allowed_tables.is_some())
+        || rule.is_some_and(|r| r.allowed_tables.is_some() || r.allowed_joins.is_some())
         || tool.to_ascii_lowercase().contains("sql");
 
     if bounds.scope.require_explicit_scope_args {
@@ -3230,6 +3300,376 @@ mod tests {
         assert!(
             rejection_bytes < 4096,
             "bounded rejection must stay tiny (<4 KiB, zero 2.02x amplification), got {rejection_bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn wave2_enforce_sql_allows_allowlisted_inner_join_and_blocks_undeclared_join() {
+        use crate::policy::SqlJoinType;
+
+        let edge_inv_acct = AllowedJoin {
+            left_table: "invoices".into(),
+            left_column: "account_id".into(),
+            right_table: "accounts".into(),
+            right_column: "account_id".into(),
+            join_types: BTreeSet::from([SqlJoinType::Inner]),
+        };
+        let edge_inv_line = AllowedJoin {
+            left_table: "invoices".into(),
+            left_column: "id".into(),
+            right_table: "line_items".into(),
+            right_column: "invoice_id".into(),
+            join_types: BTreeSet::from([SqlJoinType::Inner]),
+        };
+
+        let mut policy = base_policy();
+        policy.data.allowed_fields = Some(BTreeSet::from([
+            "id".to_string(),
+            "account_id".to_string(),
+            "amount".to_string(),
+            "name".to_string(),
+            "invoice_date".to_string(),
+        ]));
+        policy.data.allowed_tables = Some(BTreeSet::from([
+            "invoices".to_string(),
+            "accounts".to_string(),
+            "line_items".to_string(),
+        ]));
+        policy.data.allowed_joins = vec![edge_inv_acct.clone(), edge_inv_line.clone()];
+        policy.data.max_records = Some(25);
+        policy.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
+        policy.time.max_lookback_days = Some(30);
+        policy.tools.tool_rules.insert(
+            "query_sql".into(),
+            ToolRule {
+                arg_bindings: ArgBindings {
+                    sql_arg: Some("sql".into()),
+                    ..Default::default()
+                },
+                date_column: Some("invoices.invoice_date".into()),
+                // Tool rule narrows global joins strictly to ONLY invoices <-> accounts
+                allowed_joins: Some(vec![edge_inv_acct]),
+                ..Default::default()
+            },
+        );
+        policy
+            .tools
+            .allowed_tools
+            .insert("query_sql_no_joins".into());
+        policy.tools.tool_rules.insert(
+            "query_sql_no_joins".into(),
+            ToolRule {
+                arg_bindings: ArgBindings {
+                    sql_arg: Some("sql".into()),
+                    ..Default::default()
+                },
+                date_column: Some("invoices.invoice_date".into()),
+                // Explicit `Some(vec![])` MUST forbid ALL joins even when data.allowed_joins is non-empty!
+                allowed_joins: Some(Vec::new()),
+                ..Default::default()
+            },
+        );
+        policy.validate().expect("join policy must validate");
+
+        let chain = LeaseChain::new_deterministic(
+            &policy,
+            "traj_enforce_joins".into(),
+            fixed_now(),
+            [9u8; 32],
+        );
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+
+        // 1. Allowlisted INNER JOIN passes and produces canonical rewritten SQL
+        let good_sql = "SELECT i.id, i.amount, a.name FROM invoices AS i INNER JOIN accounts AS a ON i.account_id = a.account_id WHERE i.account_id = 'acct_acme' AND i.invoice_date >= '2026-11-01' AND i.invoice_date <= '2026-11-25' LIMIT 10";
+        let args_ok = json!({ "sql": good_sql }).as_object().unwrap().clone();
+        let eval_ok = evaluate_tool_call(chain.active(), "query_sql", &args_ok, &ctx);
+        assert!(
+            eval_ok.allowed,
+            "allowlisted INNER JOIN must pass; violations={:?}",
+            eval_ok.violations
+        );
+        let canon_sql = eval_ok
+            .canonical_arguments
+            .get("sql")
+            .and_then(|v| v.as_str())
+            .expect("allowed JOIN must produce canonical_arguments['sql']");
+        assert!(
+            canon_sql.to_ascii_uppercase().contains("JOIN"),
+            "canonical SQL must retain JOIN clause: {canon_sql}"
+        );
+
+        // 2. Undeclared / narrowed-out join (invoices -> line_items is in global but NOT in tool_rule) MUST BLOCK
+        let narrowed_out_sql = "SELECT i.id, l.id FROM invoices AS i INNER JOIN line_items AS l ON i.id = l.invoice_id WHERE i.account_id = 'acct_acme' AND i.invoice_date >= '2026-11-01' AND i.invoice_date <= '2026-11-25' LIMIT 10";
+        let args_narrow = json!({ "sql": narrowed_out_sql })
+            .as_object()
+            .unwrap()
+            .clone();
+        let eval_narrow = evaluate_tool_call(chain.active(), "query_sql", &args_narrow, &ctx);
+        assert!(
+            !eval_narrow.allowed,
+            "join excluded by per-tool intersection must be blocked"
+        );
+        assert!(
+            eval_narrow
+                .violations
+                .iter()
+                .any(|v| v.code.contains("join")),
+            "expected join violation code, got {:?}",
+            eval_narrow.violations
+        );
+
+        // 3. Completely undeclared table/edge join MUST BLOCK
+        let bad_sql = "SELECT i.id, u.name FROM invoices AS i INNER JOIN users AS u ON i.account_id = u.id WHERE i.account_id = 'acct_acme' AND i.invoice_date >= '2026-11-01' AND i.invoice_date <= '2026-11-25' LIMIT 10";
+        let args_bad = json!({ "sql": bad_sql }).as_object().unwrap().clone();
+        let eval_bad = evaluate_tool_call(chain.active(), "query_sql", &args_bad, &ctx);
+        assert!(!eval_bad.allowed, "undeclared join must be blocked");
+
+        // 4. Tool with explicit `allowed_joins: Some(vec![])` MUST forbid ALL joins (no global inheritance!)
+        let eval_forbid = evaluate_tool_call(chain.active(), "query_sql_no_joins", &args_ok, &ctx);
+        assert!(
+            !eval_forbid.allowed
+                && eval_forbid
+                    .violations
+                    .iter()
+                    .any(|v| v.code == "sql_join_blocked"),
+            "explicit Some(vec![]) must block all JOINs with sql_join_blocked: {:?}",
+            eval_forbid.violations
+        );
+    }
+
+    #[test]
+    fn round2_audit_remediation_p1a_sql_tool_and_p2b_denied_field_parity() {
+        // [P1-A] Custom non-"sql" tool (`billing_fetch`) whose `allowed_joins` narrowed to
+        // `Some(vec![])` MUST stay recognized as a SQL tool and enforce mandatory SQL args!
+        let mut policy = base_policy();
+        policy.tools.allowed_tools = BTreeSet::from(["billing_fetch".to_string()]);
+        policy.scope.require_explicit_scope_args = true;
+        policy.tools.tool_rules.insert(
+            "billing_fetch".into(),
+            ToolRule {
+                allowed_joins: Some(Vec::new()),
+                ..Default::default()
+            },
+        );
+        let chain = LeaseChain::new_deterministic(
+            &policy,
+            "traj_p1a_enforce".into(),
+            fixed_now(),
+            [11u8; 32],
+        );
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+        let empty_args = json!({}).as_object().unwrap().clone();
+        let eval_empty = evaluate_tool_call(chain.active(), "billing_fetch", &empty_args, &ctx);
+        assert!(
+            !eval_empty.allowed
+                && eval_empty
+                    .violations
+                    .iter()
+                    .any(|v| v.code == "missing_required_arg"),
+            "[P1-A] custom tool with allowed_joins=Some(vec![]) must still enforce SQL tool mandatory sql arg: {:?}",
+            eval_empty.violations
+        );
+
+        // [P2-B] denied_field_matches table-qualified <-> bare parity without cross-table over-blocking
+        let denied_qual = BTreeSet::from(["customers.ssn".to_string(), "customers.id".to_string()]);
+        assert!(denied_field_matches(&denied_qual, "ssn"));
+        assert!(denied_field_matches(&denied_qual, "SSN"));
+        assert!(denied_field_matches(&denied_qual, "customers.ssn"));
+        assert!(denied_field_matches(&denied_qual, "public.customers.ssn"));
+        assert!(
+            !denied_field_matches(&denied_qual, "orders.id"),
+            "customers.id must not falsely block orders.id"
+        );
+
+        let denied_bare = BTreeSet::from(["ssn".to_string()]);
+        assert!(denied_field_matches(&denied_bare, "customers.ssn"));
+        assert!(denied_field_matches(&denied_bare, "public.customers.SSN"));
+        assert!(!denied_field_matches(&denied_bare, "customers."));
+
+        let denied_malformed = BTreeSet::from(["customers.".to_string()]);
+        assert!(!denied_field_matches(&denied_malformed, ""));
+    }
+
+    #[test]
+    fn round3_audit_remediation_p2_1_denied_field_parity_and_p0_1_sublease_monotonicity() {
+        use crate::lease::AttenuationDelta;
+        use crate::policy::SqlJoinType;
+
+        // [P2-1] `denied_field_matches` camelCase/kebab-case normalization, leading-dot bare
+        // handling, and multi-segment catalog.schema.table suffix matching without cross-table FPs.
+        let denied_bare_snake = BTreeSet::from(["bank_routing".to_string()]);
+        assert!(denied_field_matches(&denied_bare_snake, "bankRouting"));
+        assert!(denied_field_matches(&denied_bare_snake, "bank-routing"));
+        assert!(denied_field_matches(
+            &denied_bare_snake,
+            "customers.bankRouting"
+        ));
+        assert!(denied_field_matches(&denied_bare_snake, ".bankRouting"));
+
+        let denied_qual_snake = BTreeSet::from([
+            "customers.ssn_owner".to_string(),
+            "customers.id".to_string(),
+            "catalog.public.customers.ssn".to_string(),
+        ]);
+        assert!(denied_field_matches(&denied_qual_snake, "ssnOwner"));
+        assert!(denied_field_matches(
+            &denied_qual_snake,
+            "customers.ssnOwner"
+        ));
+        assert!(denied_field_matches(
+            &denied_qual_snake,
+            "customers.ssn-owner"
+        ));
+        assert!(denied_field_matches(&denied_qual_snake, ".ssn"));
+        assert!(denied_field_matches(&denied_qual_snake, "..ssn"));
+        assert!(denied_field_matches(
+            &denied_qual_snake,
+            "public.customers.ssn"
+        ));
+        assert!(denied_field_matches(&denied_qual_snake, "customers.ssn"));
+        assert!(
+            !denied_field_matches(&denied_qual_snake, "orders.id"),
+            "customers.id must not block orders.id"
+        );
+        assert!(
+            !denied_field_matches(&denied_qual_snake, "orders.ssnOwner"),
+            "customers.ssn_owner must not block orders.ssnOwner"
+        );
+        assert!(
+            !denied_field_matches(&denied_qual_snake, "my_customers.ssn"),
+            "customers.ssn must not match partial table name my_customers.ssn"
+        );
+
+        let denied_schema_only = BTreeSet::from(["public.customers.ssn".to_string()]);
+        assert!(denied_field_matches(
+            &denied_schema_only,
+            "catalog.public.customers.ssn"
+        ));
+        assert!(!denied_field_matches(
+            &denied_schema_only,
+            "other.customers.ssn"
+        ));
+
+        let denied_leading_dot = BTreeSet::from([".ssn".to_string()]);
+        assert!(denied_field_matches(&denied_leading_dot, "customers.ssn"));
+        assert!(denied_field_matches(&denied_leading_dot, "ssn"));
+
+        // [P0-1] End-to-end LeaseChain::apply_untrusted_sublease_proposal monotonicity:
+        // Under bare `date_column = "created_at"`, attenuating `allowed_fields` to drop
+        // `"tenant_invoices.created_at"` MUST NOT drop `tenant_invoices` from required date tables!
+        let join_edge = AllowedJoin {
+            left_table: "tenant_invoices".into(),
+            left_column: "account_id".into(),
+            right_table: "tenant_accounts".into(),
+            right_column: "account_id".into(),
+            join_types: BTreeSet::from([SqlJoinType::Inner]),
+        };
+        let mut policy = base_policy();
+        policy.data.allowed_tables = Some(BTreeSet::from([
+            "tenant_invoices".to_string(),
+            "tenant_accounts".to_string(),
+        ]));
+        policy.data.allowed_fields = Some(BTreeSet::from([
+            "tenant_invoices.id".to_string(),
+            "tenant_invoices.account_id".to_string(),
+            "tenant_invoices.tenant_id".to_string(),
+            "tenant_invoices.created_at".to_string(),
+            "tenant_invoices.total".to_string(),
+            "tenant_accounts.account_id".to_string(),
+            "tenant_accounts.tenant_id".to_string(),
+            "tenant_accounts.company_name".to_string(),
+            "tenant_accounts.created_at".to_string(),
+        ]));
+        policy.data.allowed_joins = vec![join_edge.clone()];
+        policy.data.max_records = Some(25);
+        policy.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
+        policy.scope.allowed_tenants = Some(BTreeSet::from(["tenant_acme".to_string()]));
+        policy.time.max_lookback_days = Some(30);
+        policy.time.max_date = Some(Date::new(2026, 11, 25).unwrap());
+        policy.tools.allowed_tools = BTreeSet::from(["query_sql".to_string()]);
+        policy.tools.tool_rules.insert(
+            "query_sql".into(),
+            ToolRule {
+                arg_bindings: ArgBindings {
+                    sql_arg: Some("sql".into()),
+                    ..Default::default()
+                },
+                date_column: Some("created_at".into()),
+                allowed_joins: Some(vec![join_edge]),
+                ..Default::default()
+            },
+        );
+        policy
+            .validate()
+            .expect("bare date_column join policy validates");
+
+        let mut chain = LeaseChain::new_deterministic(
+            &policy,
+            "traj_p0_1_sublease".into(),
+            fixed_now(),
+            [17u8; 32],
+        );
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+        let flip_sql = "SELECT ti.id, ti.total, ta.company_name FROM tenant_accounts AS ta INNER JOIN tenant_invoices AS ti ON ta.account_id = ti.account_id AND ta.tenant_id = ti.tenant_id WHERE ta.account_id = 'acct_acme' AND ta.tenant_id = 'tenant_acme' AND ta.created_at >= '2026-10-26' AND ta.created_at <= '2026-11-25' LIMIT 10";
+        let flip_args = json!({ "sql": flip_sql }).as_object().unwrap().clone();
+
+        // Blocked on parent lease
+        let eval_parent = evaluate_tool_call(chain.active(), "query_sql", &flip_args, &ctx);
+        assert!(
+            !eval_parent.allowed
+                && eval_parent
+                    .violations
+                    .iter()
+                    .any(|v| v.code == "sql_missing_date_horizon"),
+            "[P0-1] parent lease must block symmetric INNER JOIN flip: {:?}",
+            eval_parent.violations
+        );
+
+        // Untrusted sublease narrows allowed_fields by dropping `tenant_invoices.created_at`
+        chain
+            .apply_untrusted_sublease_proposal(
+                AttenuationDelta {
+                    allowed_fields: Some(BTreeSet::from([
+                        "tenant_invoices.id".to_string(),
+                        "tenant_invoices.account_id".to_string(),
+                        "tenant_invoices.tenant_id".to_string(),
+                        "tenant_invoices.total".to_string(),
+                        "tenant_accounts.account_id".to_string(),
+                        "tenant_accounts.tenant_id".to_string(),
+                        "tenant_accounts.company_name".to_string(),
+                        "tenant_accounts.created_at".to_string(),
+                    ])),
+                    ..Default::default()
+                },
+                fixed_now(),
+            )
+            .expect("narrowing allowed_fields via untrusted sublease proposal must succeed");
+
+        // MUST STILL BE BLOCKED after attenuation!
+        let eval_child = evaluate_tool_call(chain.active(), "query_sql", &flip_args, &ctx);
+        assert!(
+            !eval_child.allowed
+                && eval_child
+                    .violations
+                    .iter()
+                    .any(|v| v.code == "sql_missing_date_horizon"),
+            "[P0-1] attenuated sublease MUST STILL block symmetric INNER JOIN flip: {:?}",
+            eval_child.violations
         );
     }
 }

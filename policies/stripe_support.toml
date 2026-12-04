@@ -1,0 +1,213 @@
+# Vodr Stop Drift — Production Stripe Customer Billing Support MCP Policy Pack
+#
+# Security model:
+# 1. Single-customer lock: `closed_world_entities = true` + `lock_entity_on_first_read = true`
+#    locks the active capability lease to the verified customer on the very first read.
+# 2. FSM enforcement: `create_support_note` is gated behind `get_customer` (`init` ->
+#    `customer_verified` -> `note_recorded`), preventing blind writes before verification.
+# 3. 30-day lookback horizon and strict redaction of payment cards, bank accounts, SSNs,
+#    API/auth tokens, and contact PII.
+#
+# REQUIRED: Replace REPLACE_WITH_* scope placeholders with your authorized Stripe account
+# (tenant) and target customer ID before running in production.
+
+version = "1"
+policy_id = "stripe_support_30d"
+description = "Customer billing support MCP policy with single-customer lock, 30-day horizon, payment/PII redaction, and FSM-gated support notes"
+
+[data]
+denied_fields = [
+  "card_number",
+  "credit_card_number",
+  "credit_card_on_file",
+  "payment_card",
+  "cvc",
+  "bank_account_number",
+  "bank_routing",
+  "routing_number",
+  "iban",
+  "ssn",
+  "tax_id",
+  "api_secret_token",
+  "auth_token",
+  "client_secret",
+  "billing_email",
+  "email",
+  "phone",
+  "ip_address"
+]
+pii_classes_blocked = [
+  "credit_card",
+  "bank_account",
+  "ssn",
+  "auth_token",
+  "tax_id",
+  "email",
+  "phone"
+]
+max_records = 25
+max_cumulative_records = 60
+max_cumulative_bytes = 65536
+disallow_wildcards = true
+response_mode = "fail_closed_text"
+max_text_bytes = 2048
+block_non_text_content = true
+disallow_non_object_rows = true
+max_frame_bytes = 4194304
+
+[scope]
+# REQUIRED: Replace fail-closed placeholders with your authorized Stripe account & customer ID.
+allowed_tenants = ["REPLACE_WITH_STRIPE_ACCOUNT_ID"]
+allowed_entities = ["REPLACE_WITH_CUSTOMER_ID"]
+closed_world_entities = true
+lock_entity_on_first_read = true
+require_explicit_scope_args = true
+require_record_scope_keys = true
+
+[time]
+max_lookback_days = 30
+lease_ttl_secs = 300
+
+[tools]
+allowed_tools = ["get_customer", "list_charges", "list_invoices", "create_support_note"]
+allowed_mcp_methods = ["initialize", "ping", "tools/list", "tools/call"]
+allow_resources_read = false
+allow_server_sampling = false
+allowed_server_notifications = []
+filter_manifest = true
+max_calls = 12
+initial_state = "init"
+writes_require_untainted = true
+
+# Step 1: customer must be verified first before listing charges/invoices or writing a note
+[[tools.transitions]]
+from = "init"
+tool = "get_customer"
+to = "customer_verified"
+
+# Step 2: once customer is verified, inspect charges/invoices or record a single support note
+[[tools.transitions]]
+from = "customer_verified"
+tool = "get_customer"
+to = "customer_verified"
+
+[[tools.transitions]]
+from = "customer_verified"
+tool = "list_charges"
+to = "customer_verified"
+
+[[tools.transitions]]
+from = "customer_verified"
+tool = "list_invoices"
+to = "customer_verified"
+
+[[tools.transitions]]
+from = "customer_verified"
+tool = "create_support_note"
+to = "note_recorded"
+
+# Step 3: after recording a support note, remain read-only for follow-up inspection
+[[tools.transitions]]
+from = "note_recorded"
+tool = "get_customer"
+to = "note_recorded"
+
+[[tools.transitions]]
+from = "note_recorded"
+tool = "list_charges"
+to = "note_recorded"
+
+[[tools.transitions]]
+from = "note_recorded"
+tool = "list_invoices"
+to = "note_recorded"
+
+[tools.tool_rules.get_customer]
+kind = "read"
+max_calls = 4
+allowed_fields = [
+  "customer_id",
+  "tenant_id",
+  "display_name",
+  "currency",
+  "delinquent",
+  "subscription_status"
+]
+ignore_created_at_horizon = true
+allowed_args = ["customer_id", "tenant_id"]
+required_args = ["customer_id", "tenant_id"]
+
+[tools.tool_rules.get_customer.arg_bindings]
+entity_arg = "customer_id"
+tenant_arg = "tenant_id"
+
+[tools.tool_rules.list_charges]
+kind = "read"
+max_calls = 4
+allowed_fields = [
+  "id",
+  "customer_id",
+  "tenant_id",
+  "created_at",
+  "amount",
+  "currency",
+  "status",
+  "refunded"
+]
+date_column = "created_at"
+max_records = 25
+max_lookback_days = 30
+allowed_args = ["customer_id", "tenant_id", "fields", "limit", "window_days", "start_date", "end_date"]
+required_args = ["customer_id", "tenant_id"]
+
+[tools.tool_rules.list_charges.arg_bindings]
+entity_arg = "customer_id"
+tenant_arg = "tenant_id"
+fields_arg = "fields"
+limit_arg = "limit"
+window_days_arg = "window_days"
+start_date_arg = "start_date"
+end_date_arg = "end_date"
+
+[tools.tool_rules.list_invoices]
+kind = "read"
+max_calls = 4
+allowed_fields = [
+  "id",
+  "customer_id",
+  "tenant_id",
+  "invoice_date",
+  "amount_due",
+  "amount_paid",
+  "currency",
+  "status"
+]
+date_column = "invoice_date"
+max_records = 25
+max_lookback_days = 30
+allowed_args = ["customer_id", "tenant_id", "fields", "limit", "window_days", "start_date", "end_date"]
+required_args = ["customer_id", "tenant_id"]
+
+[tools.tool_rules.list_invoices.arg_bindings]
+entity_arg = "customer_id"
+tenant_arg = "tenant_id"
+fields_arg = "fields"
+limit_arg = "limit"
+window_days_arg = "window_days"
+start_date_arg = "start_date"
+end_date_arg = "end_date"
+
+[tools.tool_rules.create_support_note]
+kind = "write"
+max_calls = 1
+allowed_fields = ["id", "customer_id", "tenant_id", "status", "created_at"]
+allowed_args = ["customer_id", "tenant_id", "note"]
+required_args = ["customer_id", "tenant_id", "note"]
+
+[tools.tool_rules.create_support_note.arg_bindings]
+entity_arg = "customer_id"
+tenant_arg = "tenant_id"
+
+[tools.tool_rules.create_support_note.arg_value_rules.note]
+disallow_urls = true
+max_length = 512

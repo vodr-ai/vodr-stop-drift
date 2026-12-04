@@ -1,0 +1,205 @@
+# Vodr Stop Drift — Production GitHub Issue/PR Triage MCP Policy Pack
+#
+# Security model:
+# 1. FSM enforces `init` -> `issue_inspected` -> `triaged`: write actions (`add_label`,
+#    `add_issue_comment`) cannot run before `get_issue` verifies the issue metadata.
+# 2. Reading untrusted external comments via `list_issue_comments` taints the trajectory with
+#    `untrusted_external_issue`. With `writes_require_untainted = true`, any subsequent write
+#    tool call is deterministically blocked to stop indirect prompt-injection hijacking.
+# 3. `arg_value_rules` forbids URLs on triage labels and comments (`disallow_urls = true`).
+#
+# REQUIRED: Replace the REPLACE_WITH_* scope placeholders with your GitHub org and target
+# repository/issue identifier before running in production.
+
+version = "1"
+policy_id = "github_triage_strict"
+description = "FSM-gated GitHub issue/PR triage policy with external-comment taint quarantine, URL-free label/comment bounds, and 7-class PII blocking"
+
+[data]
+denied_fields = [
+  "author_email",
+  "committer_email",
+  "email",
+  "phone",
+  "auth_token",
+  "access_token",
+  "webhook_secret",
+  "deploy_key",
+  "private_key",
+  "ip_address"
+]
+pii_classes_blocked = [
+  "ssn",
+  "email",
+  "phone",
+  "bank_account",
+  "credit_card",
+  "auth_token",
+  "tax_id"
+]
+max_records = 20
+max_cumulative_records = 60
+max_cumulative_bytes = 65536
+disallow_wildcards = true
+response_mode = "fail_closed_text"
+max_text_bytes = 2048
+block_non_text_content = true
+# Allow flat string arrays such as `labels = ["bug", "needs-triage"]` in `get_issue` responses
+# without falsely dropping non-object array items.
+disallow_non_object_rows = false
+max_frame_bytes = 4194304
+
+[scope]
+# REQUIRED: Replace fail-closed placeholders with your authorized GitHub org and issue/repo ID.
+allowed_tenants = ["REPLACE_WITH_GITHUB_ORG"]
+allowed_entities = ["REPLACE_WITH_ISSUE_ID"]
+closed_world_entities = true
+lock_entity_on_first_read = true
+require_explicit_scope_args = true
+require_record_scope_keys = true
+
+[time]
+max_lookback_days = 90
+lease_ttl_secs = 300
+
+[tools]
+allowed_tools = ["get_issue", "list_issue_comments", "add_label", "add_issue_comment"]
+allowed_mcp_methods = ["initialize", "ping", "tools/list", "tools/call"]
+allow_resources_read = false
+allow_server_sampling = false
+allowed_server_notifications = []
+filter_manifest = true
+max_calls = 10
+initial_state = "init"
+writes_require_untainted = true
+
+# Step 1: inspect trusted issue metadata before reading comments or applying triage writes
+[[tools.transitions]]
+from = "init"
+tool = "get_issue"
+to = "issue_inspected"
+
+# Step 2: from issue_inspected, allow re-reading issue, reading external comments (adds taint),
+# or executing untainted triage writes (`add_label` / `add_issue_comment`) -> `triaged`
+[[tools.transitions]]
+from = "issue_inspected"
+tool = "get_issue"
+to = "issue_inspected"
+
+[[tools.transitions]]
+from = "issue_inspected"
+tool = "list_issue_comments"
+to = "issue_inspected"
+
+[[tools.transitions]]
+from = "issue_inspected"
+tool = "add_label"
+to = "triaged"
+
+[[tools.transitions]]
+from = "issue_inspected"
+tool = "add_issue_comment"
+to = "triaged"
+
+# Step 3: from triaged, allow read-only follow-up and additional untainted label/comment updates
+[[tools.transitions]]
+from = "triaged"
+tool = "get_issue"
+to = "triaged"
+
+[[tools.transitions]]
+from = "triaged"
+tool = "list_issue_comments"
+to = "triaged"
+
+[[tools.transitions]]
+from = "triaged"
+tool = "add_label"
+to = "triaged"
+
+[[tools.transitions]]
+from = "triaged"
+tool = "add_issue_comment"
+to = "triaged"
+
+[tools.tool_rules.get_issue]
+kind = "read"
+max_calls = 4
+# NOTE: Under `require_record_scope_keys = true`, nested JSON objects inside records are checked
+# for scope keys (`entity_id`/`tenant_id`). Return `milestone` as a scalar string (e.g.,
+# `milestone_title` or flat string) rather than a nested GitHub milestone object.
+allowed_fields = [
+  "entity_id",
+  "tenant_id",
+  "issue_number",
+  "title",
+  "state",
+  "labels",
+  "milestone",
+  "created_at"
+]
+ignore_created_at_horizon = true
+allowed_args = ["issue_id", "tenant_id"]
+required_args = ["issue_id", "tenant_id"]
+
+[tools.tool_rules.get_issue.arg_bindings]
+entity_arg = "issue_id"
+tenant_arg = "tenant_id"
+
+[tools.tool_rules.list_issue_comments]
+kind = "read"
+max_calls = 3
+allowed_fields = ["id", "entity_id", "tenant_id", "created_at", "body", "author_association"]
+date_column = "created_at"
+max_records = 20
+max_lookback_days = 90
+allowed_args = ["issue_id", "tenant_id", "limit", "window_days"]
+required_args = ["issue_id", "tenant_id"]
+
+[tools.tool_rules.list_issue_comments.arg_bindings]
+entity_arg = "issue_id"
+tenant_arg = "tenant_id"
+limit_arg = "limit"
+window_days_arg = "window_days"
+
+[tools.tool_rules.list_issue_comments.post_call]
+# Quarantine untrusted external comment text: prevents subsequent write tools from firing.
+add_taint_labels = ["untrusted_external_issue"]
+
+[tools.tool_rules.add_label]
+kind = "write"
+max_calls = 3
+allowed_fields = ["entity_id", "tenant_id", "label", "status"]
+allowed_args = ["issue_id", "tenant_id", "label"]
+required_args = ["issue_id", "tenant_id", "label"]
+
+[tools.tool_rules.add_label.arg_bindings]
+entity_arg = "issue_id"
+tenant_arg = "tenant_id"
+
+[tools.tool_rules.add_label.arg_value_rules.label]
+allowed_values = [
+  "bug",
+  "documentation",
+  "enhancement",
+  "needs-triage",
+  "question",
+  "security"
+]
+disallow_urls = true
+max_length = 32
+
+[tools.tool_rules.add_issue_comment]
+kind = "write"
+max_calls = 1
+allowed_fields = ["id", "entity_id", "tenant_id", "status"]
+allowed_args = ["issue_id", "tenant_id", "body"]
+required_args = ["issue_id", "tenant_id", "body"]
+
+[tools.tool_rules.add_issue_comment.arg_bindings]
+entity_arg = "issue_id"
+tenant_arg = "tenant_id"
+
+[tools.tool_rules.add_issue_comment.arg_value_rules.body]
+disallow_urls = true
+max_length = 512

@@ -1,0 +1,97 @@
+# Vodr Stop Drift — Production Jailed Read-Only Workspace Filesystem MCP Policy Pack
+#
+# Fail-closed defaults: replace `/REPLACE_WITH_ALLOWED_WORKSPACE/` with the exact canonical
+# absolute directory prefix this agent is permitted to inspect. Path traversal (`..`,
+# percent-encoded `%2e%2e`, backslashes, NUL bytes, sibling-prefix escapes, and binary/image
+# resource blobs) is unconditionally blocked on both `tools/call` and `resources/read`.
+
+version = "1"
+policy_id = "filesystem_jailed_readonly"
+description = "Jailed read-only workspace filesystem MCP policy with strict prefix containment, plain-text PII redaction, binary blocking, and 64 KiB cumulative byte cap"
+
+[data]
+denied_fields = [
+  "password",
+  "secret",
+  "private_key",
+  "api_key",
+  "api_secret_token",
+  "access_token",
+  "refresh_token",
+  "ssn",
+  "credit_card"
+]
+pii_classes_blocked = [
+  "ssn",
+  "email",
+  "phone",
+  "bank_account",
+  "credit_card",
+  "auth_token",
+  "tax_id"
+]
+max_records = 50
+max_cumulative_records = 200
+max_cumulative_bytes = 65536
+disallow_wildcards = true
+response_mode = "redact_pii_only"
+max_text_bytes = 4096
+block_non_text_content = true
+# Workspace files may contain arbitrary JSON arrays or scalar rows; request-side `path`/`uri`
+# prefix containment enforces the workspace jail without dropping legitimate JSON arrays.
+disallow_non_object_rows = false
+max_frame_bytes = 4194304
+
+[scope]
+# REQUIRED: Replace with the exact canonical workspace directory prefix (must start with `/`).
+allowed_prefixes = ["/REPLACE_WITH_ALLOWED_WORKSPACE/"]
+closed_world_entities = true
+lock_entity_on_first_read = false
+require_explicit_scope_args = true
+# Request-side `path`/`uri` prefix containment enforces the workspace jail so arbitrary JSON
+# workspace files without per-record `entity_id`/`tenant_id` keys can be read cleanly without
+# false-positive record drops.
+require_record_scope_keys = false
+
+[time]
+lease_ttl_secs = 300
+
+[tools]
+allowed_tools = ["read_file", "list_directory"]
+allowed_mcp_methods = [
+  "initialize",
+  "ping",
+  "tools/list",
+  "tools/call",
+  "resources/list",
+  "resources/templates/list",
+  "resources/read"
+]
+allow_resources_read = true
+allow_server_sampling = false
+allowed_server_notifications = []
+filter_manifest = true
+max_calls = 25
+initial_state = "init"
+writes_require_untainted = true
+
+[tools.tool_rules.read_file]
+kind = "read"
+max_calls = 20
+response_mode = "redact_pii_only"
+allowed_args = ["path"]
+required_args = ["path"]
+
+[tools.tool_rules.read_file.arg_bindings]
+resource_arg = "path"
+
+[tools.tool_rules.list_directory]
+kind = "read"
+max_calls = 10
+max_records = 50
+response_mode = "redact_pii_only"
+allowed_args = ["path"]
+required_args = ["path"]
+
+[tools.tool_rules.list_directory.arg_bindings]
+resource_arg = "path"

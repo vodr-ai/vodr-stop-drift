@@ -1,10 +1,16 @@
 pub mod bench;
 pub mod enforce;
+pub mod eval_harness;
+pub mod http_transport;
+pub mod inspect;
 pub mod lease;
 pub mod mock_server;
+pub mod multi_server;
+pub mod observe;
 pub mod policy;
 pub mod proxy;
 pub mod prune;
 pub mod sql_ast;
 pub mod state;
+pub mod telemetry;
 pub mod transport;

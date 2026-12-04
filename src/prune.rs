@@ -51,6 +51,13 @@ fn normalize_key_id(k: &str) -> String {
     k.to_ascii_lowercase().replace(['_', '-'], "")
 }
 
+fn bare_column_key(k: &str) -> &str {
+    k.rsplit_once('.')
+        .map(|(_, col)| col)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(k)
+}
+
 struct PruneCtx<'a> {
     allowed_fields: Option<&'a BTreeSet<String>>,
     denied_lower: &'a BTreeSet<String>,
@@ -73,9 +80,51 @@ impl<'a> PruneCtx<'a> {
     }
 }
 
+fn build_denied_key_sets(denied_fields: &BTreeSet<String>) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut denied_lower = BTreeSet::new();
+    let mut denied_norm = BTreeSet::new();
+    for f in denied_fields {
+        denied_lower.insert(f.to_ascii_lowercase());
+        denied_norm.insert(normalize_key_id(f));
+        if let Some((_, bare)) = f.rsplit_once('.') {
+            if !bare.is_empty() {
+                denied_lower.insert(bare.to_ascii_lowercase());
+                denied_norm.insert(normalize_key_id(bare));
+            }
+        }
+    }
+    (denied_lower, denied_norm)
+}
+
 fn is_denied_key(ctx: &PruneCtx<'_>, k: &str) -> bool {
-    ctx.denied_lower.contains(&k.to_ascii_lowercase())
+    if ctx.denied_lower.contains(&k.to_ascii_lowercase())
         || ctx.denied_norm.contains(&normalize_key_id(k))
+    {
+        return true;
+    }
+    if let Some((_, col)) = k.rsplit_once('.') {
+        if !col.is_empty()
+            && (ctx.denied_lower.contains(&col.to_ascii_lowercase())
+                || ctx.denied_norm.contains(&normalize_key_id(col)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn key_in_allowed_fields(set: &BTreeSet<String>, k: &str) -> bool {
+    set.contains(k)
+        || (!k.is_empty()
+            && set.iter().any(|entry| {
+                entry
+                    .rsplit_once('.')
+                    .is_some_and(|(_, col)| !col.is_empty() && col == k)
+            }))
+}
+
+fn date_column_bare_suffix(col: &str) -> &str {
+    col.rsplit('.').next().unwrap_or(col)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,11 +525,7 @@ pub fn prune_mcp_tool_result_with_observed(
 
     let allowed_fields = bounds.effective_allowed_fields(tool);
     let denied_fields = bounds.effective_denied_fields(tool);
-    let denied_lower: BTreeSet<String> = denied_fields
-        .iter()
-        .map(|f| f.to_ascii_lowercase())
-        .collect();
-    let denied_norm: BTreeSet<String> = denied_fields.iter().map(|f| normalize_key_id(f)).collect();
+    let (denied_lower, denied_norm) = build_denied_key_sets(&denied_fields);
     // Strict 0-overrun wire cap: min(per-call max_records, remaining cumulative record budget)
     let max_records = match (
         bounds.effective_max_records(tool),
@@ -1043,11 +1088,7 @@ pub fn prune_mcp_resource_result_with_observed(
 
     let allowed_fields = bounds.effective_allowed_fields("resources/read");
     let denied_fields = bounds.effective_denied_fields("resources/read");
-    let denied_lower: BTreeSet<String> = denied_fields
-        .iter()
-        .map(|f| f.to_ascii_lowercase())
-        .collect();
-    let denied_norm: BTreeSet<String> = denied_fields.iter().map(|f| normalize_key_id(f)).collect();
+    let (denied_lower, denied_norm) = build_denied_key_sets(&denied_fields);
     let max_records = match (
         bounds.effective_max_records("resources/read"),
         bounds.remaining_cumulative_records,
@@ -1320,13 +1361,18 @@ fn record_in_scope_inner(
     let mut saw_entity_key = false;
 
     for (k, v) in obj {
-        let k_lower = k.to_ascii_lowercase();
-        let k_norm = normalize_key_id(k);
+        let bare_k = bare_column_key(k);
+        let k_lower = bare_k.to_ascii_lowercase();
+        let k_norm = normalize_key_id(bare_k);
+        let k_full_lower = k.to_ascii_lowercase();
+        let k_full_norm = normalize_key_id(k);
 
         let is_resource_key = RESOURCE_PATH_KEYS.contains(&k_lower.as_str())
             || RESOURCE_PATH_KEYS_NORM.contains(&k_norm.as_str())
             || resource_arg_lower.as_deref() == Some(k_lower.as_str())
-            || resource_arg_norm.as_deref() == Some(k_norm.as_str());
+            || resource_arg_lower.as_deref() == Some(k_full_lower.as_str())
+            || resource_arg_norm.as_deref() == Some(k_norm.as_str())
+            || resource_arg_norm.as_deref() == Some(k_full_norm.as_str());
         if is_resource_key {
             if let Some(val) = v.as_str() {
                 saw_resource_key = true;
@@ -1344,7 +1390,9 @@ fn record_in_scope_inner(
             let is_tenant_key = TENANT_ID_KEYS.contains(&k_lower.as_str())
                 || TENANT_ID_KEYS_NORM.contains(&k_norm.as_str())
                 || tenant_arg_lower.as_deref() == Some(k_lower.as_str())
-                || tenant_arg_norm.as_deref() == Some(k_norm.as_str());
+                || tenant_arg_lower.as_deref() == Some(k_full_lower.as_str())
+                || tenant_arg_norm.as_deref() == Some(k_norm.as_str())
+                || tenant_arg_norm.as_deref() == Some(k_full_norm.as_str());
             if is_tenant_key {
                 match v {
                     Value::String(s) => {
@@ -1368,7 +1416,9 @@ fn record_in_scope_inner(
             let is_entity_key = ENTITY_ID_KEYS.contains(&k_lower.as_str())
                 || ENTITY_ID_KEYS_NORM.contains(&k_norm.as_str())
                 || entity_arg_lower.as_deref() == Some(k_lower.as_str())
-                || entity_arg_norm.as_deref() == Some(k_norm.as_str());
+                || entity_arg_lower.as_deref() == Some(k_full_lower.as_str())
+                || entity_arg_norm.as_deref() == Some(k_norm.as_str())
+                || entity_arg_norm.as_deref() == Some(k_full_norm.as_str());
             if is_entity_key {
                 match v {
                     Value::String(s) => {
@@ -1395,8 +1445,9 @@ fn record_in_scope_inner(
             let expects_entity = entity_arg_lower.is_some()
                 || allowed_fields.is_some_and(|af| {
                     af.iter().any(|f| {
-                        ENTITY_ID_KEYS.contains(&f.to_ascii_lowercase().as_str())
-                            || ENTITY_ID_KEYS_NORM.contains(&normalize_key_id(f).as_str())
+                        let bare = f.rsplit('.').next().unwrap_or(f);
+                        ENTITY_ID_KEYS.contains(&bare.to_ascii_lowercase().as_str())
+                            || ENTITY_ID_KEYS_NORM.contains(&normalize_key_id(bare).as_str())
                     })
                 });
             if expects_entity {
@@ -1407,8 +1458,9 @@ fn record_in_scope_inner(
             let expects_tenant = tenant_arg_lower.is_some()
                 || allowed_fields.is_some_and(|af| {
                     af.iter().any(|f| {
-                        TENANT_ID_KEYS.contains(&f.to_ascii_lowercase().as_str())
-                            || TENANT_ID_KEYS_NORM.contains(&normalize_key_id(f).as_str())
+                        let bare = f.rsplit('.').next().unwrap_or(f);
+                        TENANT_ID_KEYS.contains(&bare.to_ascii_lowercase().as_str())
+                            || TENANT_ID_KEYS_NORM.contains(&normalize_key_id(bare).as_str())
                     })
                 });
             if expects_tenant {
@@ -1419,8 +1471,9 @@ fn record_in_scope_inner(
             let expects_resource = resource_arg_lower.is_some()
                 || allowed_fields.is_some_and(|af| {
                     af.iter().any(|f| {
-                        RESOURCE_PATH_KEYS.contains(&f.to_ascii_lowercase().as_str())
-                            || RESOURCE_PATH_KEYS_NORM.contains(&normalize_key_id(f).as_str())
+                        let bare = f.rsplit('.').next().unwrap_or(f);
+                        RESOURCE_PATH_KEYS.contains(&bare.to_ascii_lowercase().as_str())
+                            || RESOURCE_PATH_KEYS_NORM.contains(&normalize_key_id(bare).as_str())
                     })
                 });
             if expects_resource {
@@ -1497,28 +1550,45 @@ fn record_in_time_horizon_inner(
     }
 
     let rule = bounds.tools.tool_rules.get(tool);
-    let auth_date_col_lower = rule
+    let auth_date_col_full_lower = rule
         .and_then(|r| r.date_column.as_deref())
         .map(str::to_ascii_lowercase);
-    let auth_date_col_norm = auth_date_col_lower.as_deref().map(normalize_key_id);
+    let auth_date_col_bare_lower = rule
+        .and_then(|r| r.date_column.as_deref())
+        .map(|c| date_column_bare_suffix(c).to_ascii_lowercase());
+    let auth_date_col_full_norm = auth_date_col_full_lower.as_deref().map(normalize_key_id);
+    let auth_date_col_bare_norm = auth_date_col_bare_lower.as_deref().map(normalize_key_id);
     let ignore_created_at = rule.is_some_and(|r| r.ignore_created_at_horizon);
 
+    let key_matches_auth_date =
+        |kl_full: &str, kn_full: &str, kl_bare: &str, kn_bare: &str| -> bool {
+            auth_date_col_full_lower.as_deref() == Some(kl_full)
+                || auth_date_col_bare_lower.as_deref() == Some(kl_bare)
+                || auth_date_col_full_norm.as_deref() == Some(kn_full)
+                || auth_date_col_bare_norm.as_deref() == Some(kn_bare)
+        };
+
     let has_primary_date = obj.keys().any(|k| {
-        let kl = k.to_ascii_lowercase();
-        let kn = normalize_key_id(k);
-        matches!(kl.as_str(), "invoice_date" | "date")
-            || matches!(kn.as_str(), "invoicedate" | "date")
-            || auth_date_col_lower.as_deref() == Some(kl.as_str())
-            || auth_date_col_norm.as_deref() == Some(kn.as_str())
+        let bare_k = bare_column_key(k);
+        let kl_full = k.to_ascii_lowercase();
+        let kn_full = normalize_key_id(k);
+        let kl_bare = bare_k.to_ascii_lowercase();
+        let kn_bare = normalize_key_id(bare_k);
+        matches!(kl_bare.as_str(), "invoice_date" | "date")
+            || matches!(kn_bare.as_str(), "invoicedate" | "date")
+            || key_matches_auth_date(&kl_full, &kn_full, &kl_bare, &kn_bare)
     });
 
     let mut saw_auth_date_col = false;
 
     for (k, v) in obj {
-        let k_lower = k.to_ascii_lowercase();
-        let k_norm = normalize_key_id(k);
-        let matches_auth_col = auth_date_col_lower.as_deref() == Some(k_lower.as_str())
-            || auth_date_col_norm.as_deref() == Some(k_norm.as_str());
+        let bare_k = bare_column_key(k);
+        let k_full_lower = k.to_ascii_lowercase();
+        let k_full_norm = normalize_key_id(k);
+        let k_lower = bare_k.to_ascii_lowercase();
+        let k_norm = normalize_key_id(bare_k);
+        let matches_auth_col =
+            key_matches_auth_date(&k_full_lower, &k_full_norm, &k_lower, &k_norm);
         let is_date_key = matches_auth_col
             || RECORD_DATE_KEYS.contains(&k_lower.as_str())
             || RECORD_DATE_KEYS_NORM.contains(&k_norm.as_str());
@@ -1554,7 +1624,7 @@ fn record_in_time_horizon_inner(
     }
 
     // Fail closed when records omit an explicitly configured authoritative date column.
-    !(require_missing_date && auth_date_col_lower.is_some() && !saw_auth_date_col)
+    !(require_missing_date && auth_date_col_bare_lower.is_some() && !saw_auth_date_col)
 }
 
 fn collect_observed_entities(
@@ -1564,12 +1634,17 @@ fn collect_observed_entities(
 ) {
     let entity_arg_norm = entity_arg_lower.map(normalize_key_id);
     for (k, v) in obj {
-        let k_lower = k.to_ascii_lowercase();
-        let k_norm = normalize_key_id(k);
+        let bare_k = bare_column_key(k);
+        let k_lower = bare_k.to_ascii_lowercase();
+        let k_norm = normalize_key_id(bare_k);
+        let k_full_lower = k.to_ascii_lowercase();
+        let k_full_norm = normalize_key_id(k);
         let is_entity = ENTITY_ID_KEYS.contains(&k_lower.as_str())
             || ENTITY_ID_KEYS_NORM.contains(&k_norm.as_str())
             || entity_arg_lower == Some(k_lower.as_str())
-            || entity_arg_norm.as_deref() == Some(k_norm.as_str());
+            || entity_arg_lower == Some(k_full_lower.as_str())
+            || entity_arg_norm.as_deref() == Some(k_norm.as_str())
+            || entity_arg_norm.as_deref() == Some(k_full_norm.as_str());
         if is_entity {
             match v {
                 Value::String(val) => {
@@ -1602,10 +1677,14 @@ fn object_carries_record_data_keys(
         .and_then(|r| r.arg_bindings.resource_arg.as_deref())
         .map(str::to_ascii_lowercase);
     let resource_arg_norm = resource_arg_lower.as_deref().map(normalize_key_id);
-    let auth_date_col_lower = rule
+    let auth_date_col_full_lower = rule
         .and_then(|r| r.date_column.as_deref())
         .map(str::to_ascii_lowercase);
-    let auth_date_col_norm = auth_date_col_lower.as_deref().map(normalize_key_id);
+    let auth_date_col_bare_lower = rule
+        .and_then(|r| r.date_column.as_deref())
+        .map(|c| date_column_bare_suffix(c).to_ascii_lowercase());
+    let auth_date_col_full_norm = auth_date_col_full_lower.as_deref().map(normalize_key_id);
+    let auth_date_col_bare_norm = auth_date_col_bare_lower.as_deref().map(normalize_key_id);
 
     map.iter().any(|(k, v)| {
         if COLLECTION_WRAPPER_KEYS.contains(&k.as_str()) && v.is_array() {
@@ -1614,10 +1693,15 @@ fn object_carries_record_data_keys(
         if k == "count" && v.is_u64() {
             return false;
         }
-        let k_lower = k.to_ascii_lowercase();
-        let k_norm = normalize_key_id(k);
-        let is_allowed_data_field =
-            !is_denied_key(ctx, k) && ctx.allowed_fields.is_some_and(|af| af.contains(k));
+        let bare_k = bare_column_key(k);
+        let k_lower = bare_k.to_ascii_lowercase();
+        let k_norm = normalize_key_id(bare_k);
+        let k_full_lower = k.to_ascii_lowercase();
+        let k_full_norm = normalize_key_id(k);
+        let is_allowed_data_field = !is_denied_key(ctx, k)
+            && ctx
+                .allowed_fields
+                .is_some_and(|af| key_in_allowed_fields(af, k));
         let is_canonical_record_key = matches!(k_lower.as_str(), "id" | "total" | "status")
             || ENTITY_ID_KEYS.contains(&k_lower.as_str())
             || ENTITY_ID_KEYS_NORM.contains(&k_norm.as_str())
@@ -1628,13 +1712,21 @@ fn object_carries_record_data_keys(
             || RECORD_DATE_KEYS.contains(&k_lower.as_str())
             || RECORD_DATE_KEYS_NORM.contains(&k_norm.as_str())
             || entity_arg_lower.as_deref() == Some(k_lower.as_str())
+            || entity_arg_lower.as_deref() == Some(k_full_lower.as_str())
             || entity_arg_norm.as_deref() == Some(k_norm.as_str())
+            || entity_arg_norm.as_deref() == Some(k_full_norm.as_str())
             || tenant_arg_lower.as_deref() == Some(k_lower.as_str())
+            || tenant_arg_lower.as_deref() == Some(k_full_lower.as_str())
             || tenant_arg_norm.as_deref() == Some(k_norm.as_str())
+            || tenant_arg_norm.as_deref() == Some(k_full_norm.as_str())
             || resource_arg_lower.as_deref() == Some(k_lower.as_str())
+            || resource_arg_lower.as_deref() == Some(k_full_lower.as_str())
             || resource_arg_norm.as_deref() == Some(k_norm.as_str())
-            || auth_date_col_lower.as_deref() == Some(k_lower.as_str())
-            || auth_date_col_norm.as_deref() == Some(k_norm.as_str());
+            || resource_arg_norm.as_deref() == Some(k_full_norm.as_str())
+            || auth_date_col_full_lower.as_deref() == Some(k_full_lower.as_str())
+            || auth_date_col_bare_lower.as_deref() == Some(k_lower.as_str())
+            || auth_date_col_full_norm.as_deref() == Some(k_full_norm.as_str())
+            || auth_date_col_bare_norm.as_deref() == Some(k_norm.as_str());
         is_allowed_data_field || is_canonical_record_key
     })
 }
@@ -1743,7 +1835,9 @@ fn prune_json_value(
                     } else if k == "count"
                         && v.is_u64()
                         && !is_denied_key(ctx, k)
-                        && ctx.allowed_fields.is_none_or(|af| af.contains(k))
+                        && ctx
+                            .allowed_fields
+                            .is_none_or(|af| key_in_allowed_fields(af, k))
                     {
                         out.insert(
                             k.clone(),
@@ -1853,7 +1947,9 @@ fn prune_object_fields(
     let mut out = Map::new();
     for (k, v) in map {
         let denied = is_denied_key(ctx, k);
-        let allowed = ctx.allowed_fields.is_none_or(|set| set.contains(k));
+        let allowed = ctx
+            .allowed_fields
+            .is_none_or(|set| key_in_allowed_fields(set, k));
         if denied || !allowed {
             report.fields_stripped.insert(k.clone());
             continue;
@@ -2125,6 +2221,7 @@ mod tests {
                 allowed_fields: None,
                 denied_fields: BTreeSet::new(),
                 allowed_tables: None,
+                allowed_joins: Vec::new(),
                 pii_classes_blocked: pii,
                 max_records: Some(25),
                 max_cumulative_records: Some(100),
@@ -2165,6 +2262,7 @@ mod tests {
             remaining_tool_calls: BTreeMap::new(),
             remaining_cumulative_records: Some(100),
             remaining_cumulative_bytes: Some(65536),
+            unscoped_tenant_sql_locked: false,
         }
     }
 
@@ -2890,5 +2988,221 @@ mod tests {
         );
         assert_eq!(kept[0]["uri"], "/workspace/acme/billing/f1.bin");
         assert_eq!(kept[1]["uri"], "/workspace/acme/billing/f2.bin");
+    }
+
+    #[test]
+    fn table_qualified_allowed_denied_fields_and_date_column_prune_cleanly() {
+        let mut bounds = test_opt_in_bounds();
+        bounds.scope.allowed_prefixes = None;
+        bounds.data.allowed_fields = Some(BTreeSet::from([
+            "invoices.id".to_string(),
+            "invoices.account_id".to_string(),
+            "invoices.invoice_date".to_string(),
+            "accounts.company_name".to_string(),
+            // Deliberately also list internal_margin_note in allowed_fields to prove denied_fields ALWAYS wins!
+            "accounts.internal_margin_note".to_string(),
+        ]));
+        bounds.data.denied_fields = BTreeSet::from([
+            "accounts.internal_margin_note".to_string(),
+            "ssn_owner".to_string(),
+        ]);
+        bounds.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
+        bounds.time.min_date = Some(Date::new(2026, 10, 26).unwrap());
+        bounds.time.max_date = Some(Date::new(2026, 11, 25).unwrap());
+        bounds.tools.tool_rules.insert(
+            "query_sql".to_string(),
+            crate::policy::ToolRule {
+                date_column: Some("invoices.invoice_date".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let mut res = json!({
+            "structuredContent": {
+                "rows": [
+                    {
+                        "id": 1,
+                        "account_id": "acct_acme",
+                        "invoice_date": "2026-11-10",
+                        "company_name": "Acme Robotics",
+                        "internal_margin_note": "TOP SECRET MARGIN 92%",
+                        "unlisted_extra": "DROP ME"
+                    },
+                    {
+                        "id": 2,
+                        "account_id": "acct_acme",
+                        "invoice_date": "2019-01-15",
+                        "company_name": "Acme Robotics"
+                    },
+                    {
+                        "id": 3,
+                        "account_id": "acct_acme",
+                        "company_name": "Missing Auth Date Col"
+                    }
+                ]
+            }
+        });
+
+        let report = prune_mcp_tool_result("query_sql", &mut res, &bounds);
+        assert_eq!(report.records_after, 1);
+        assert_eq!(
+            report.out_of_horizon_records_dropped, 2,
+            "both out-of-horizon 2019 row AND row missing qualified invoices.invoice_date must be dropped"
+        );
+        let rows = res["structuredContent"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["company_name"], json!("Acme Robotics"));
+        assert!(
+            rows[0].get("internal_margin_note").is_none(),
+            "table-qualified denied_fields MUST strip bare JSON key internal_margin_note: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[0].get("unlisted_extra").is_none(),
+            "unlisted field must be stripped"
+        );
+        assert!(report.fields_stripped.contains("internal_margin_note"));
+        assert!(report.fields_kept.contains("company_name"));
+    }
+
+    #[test]
+    fn round2_audit_remediation_p2b_qualified_denied_key_and_empty_suffix() {
+        // [P2-B] Qualified JSON key `"customers.ssn"` MUST be pruned under bare `denied_fields = ["ssn"]`
+        // (even when `allowed_fields = None`), and malformed `"customers."` in `allowed_fields`
+        // MUST NOT match empty JSON key `""`!
+        let mut bounds = test_opt_in_bounds();
+        bounds.scope.allowed_prefixes = None;
+        bounds.scope.allowed_entities = None;
+        bounds.data.allowed_fields = None;
+        bounds.data.denied_fields = BTreeSet::from(["ssn".to_string()]);
+
+        let mut res = json!({
+            "structuredContent": {
+                "rows": [
+                    {
+                        "id": 1,
+                        "customers.ssn": "123-45-6789",
+                        "public.customers.SSN": "999-88-7777",
+                        "company_name": "Acme Robotics"
+                    }
+                ]
+            }
+        });
+        let report = prune_mcp_tool_result("get_customer", &mut res, &bounds);
+        let rows = res["structuredContent"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].get("customers.ssn").is_none(),
+            "[P2-B] qualified JSON key customers.ssn must be stripped under bare denied_fields=['ssn']: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[0].get("public.customers.SSN").is_none(),
+            "[P2-B] schema-qualified JSON key public.customers.SSN must be stripped: {:?}",
+            rows[0]
+        );
+        assert_eq!(rows[0]["company_name"], json!("Acme Robotics"));
+        assert!(report.fields_stripped.contains("customers.ssn"));
+
+        // Malformed "customers." in allowed_fields must NEVER match ""
+        let malformed_af = BTreeSet::from(["customers.".to_string(), "customers.name".to_string()]);
+        assert!(!key_in_allowed_fields(&malformed_af, ""));
+        assert!(key_in_allowed_fields(&malformed_af, "name"));
+        assert!(key_in_allowed_fields(&malformed_af, "customers.name"));
+    }
+
+    #[test]
+    fn round3_audit_remediation_p2_2_dotted_json_scope_and_date_keys() {
+        // 1. Dotted tenant/entity/resource keys MUST drop out-of-scope records even when
+        //    `require_record_scope_keys = false`!
+        let mut bounds_soft = test_opt_in_bounds();
+        bounds_soft.scope.require_record_scope_keys = false;
+        bounds_soft.scope.allowed_tenants = Some(BTreeSet::from(["tenant_acme".to_string()]));
+        bounds_soft.scope.allowed_entities = Some(BTreeSet::from(["acct_acme".to_string()]));
+        bounds_soft.scope.allowed_prefixes = Some(BTreeSet::from(["/workspace/acme/".to_string()]));
+        bounds_soft.data.allowed_fields = None;
+
+        let mut res_bad_tenant = json!({
+            "structuredContent": {
+                "rows": [
+                    { "invoices.id": 1, "invoices.tenant_id": "tenant_globex" },
+                    { "invoices.id": 2, "invoices.account_id": "acct_globex" },
+                    { "docs.id": 3, "docs.file_path": "/etc/passwd" },
+                    { "invoices.id": 4, "invoices.tenant_id": "tenant_acme", "invoices.account_id": "acct_acme" }
+                ]
+            }
+        });
+        let report_soft = prune_mcp_tool_result("query_sql", &mut res_bad_tenant, &bounds_soft);
+        assert_eq!(
+            report_soft.out_of_scope_records_dropped, 3,
+            "[P2-2] dotted foreign tenant_id/account_id/file_path must drop even with require_record_scope_keys=false"
+        );
+        let rows_soft = res_bad_tenant["structuredContent"]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows_soft.len(), 1);
+        assert_eq!(rows_soft[0]["invoices.id"], json!(4));
+
+        // 2. Dotted tenant key satisfies `require_record_scope_keys = true` and keeps in-scope row!
+        let mut bounds_strict = test_opt_in_bounds();
+        bounds_strict.scope.require_record_scope_keys = true;
+        bounds_strict.scope.allowed_tenants = Some(BTreeSet::from(["tenant_acme".to_string()]));
+        bounds_strict.scope.allowed_entities = None;
+        bounds_strict.scope.allowed_prefixes = None;
+        bounds_strict.data.allowed_fields = Some(BTreeSet::from([
+            "invoices.id".to_string(),
+            "invoices.tenant_id".to_string(),
+        ]));
+
+        let mut res_ok_strict = json!({
+            "structuredContent": {
+                "rows": [
+                    { "invoices.id": 1, "invoices.tenant_id": "tenant_acme" },
+                    { "invoices.id": 2, "invoices.tenant_id": "tenant_globex" }
+                ]
+            }
+        });
+        let report_strict = prune_mcp_tool_result("query_sql", &mut res_ok_strict, &bounds_strict);
+        assert_eq!(report_strict.out_of_scope_records_dropped, 1);
+        let rows_strict = res_ok_strict["structuredContent"]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            rows_strict.len(),
+            1,
+            "[P2-2] dotted tenant_acme must be kept when require_record_scope_keys=true: {:?}",
+            rows_strict
+        );
+        assert_eq!(rows_strict[0]["invoices.id"], json!(1));
+        assert_eq!(rows_strict[0]["invoices.tenant_id"], json!("tenant_acme"));
+
+        // 3. Dotted `invoices.invoice_date` MUST enforce time horizon under `date_column = None`!
+        let mut bounds_date = test_opt_in_bounds();
+        bounds_date.scope.allowed_entities = None;
+        bounds_date.scope.allowed_tenants = None;
+        bounds_date.scope.allowed_prefixes = None;
+        bounds_date.data.allowed_fields = None;
+        bounds_date.time.min_date = Some(Date::new(2026, 10, 26).unwrap());
+        bounds_date.time.max_date = Some(Date::new(2026, 11, 25).unwrap());
+        bounds_date.tools.tool_rules.clear();
+
+        let mut res_old_date = json!({
+            "structuredContent": {
+                "rows": [
+                    { "invoices.id": 1, "invoices.invoice_date": "2019-01-01" },
+                    { "invoices.id": 2, "invoices.invoice_date": "2026-11-10" }
+                ]
+            }
+        });
+        let report_date = prune_mcp_tool_result("query_sql", &mut res_old_date, &bounds_date);
+        assert_eq!(
+            report_date.out_of_horizon_records_dropped, 1,
+            "[P2-2] dotted invoices.invoice_date='2019-01-01' must be dropped under date_column=None"
+        );
+        let rows_date = res_old_date["structuredContent"]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows_date.len(), 1);
+        assert_eq!(rows_date[0]["invoices.id"], json!(2));
     }
 }

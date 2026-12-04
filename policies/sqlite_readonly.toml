@@ -1,0 +1,133 @@
+# Vodr Stop Drift — Production Read-Only Local SQLite MCP Policy Pack
+#
+# Fail-closed defaults: replace the REPLACE_WITH_* placeholders below with your actual
+# authorized tenant/entity IDs and adjust `allowed_tables` / `allowed_fields` for your local
+# SQLite schema. SQLite system catalogs (`sqlite_master`, `sqlite_schema`, `sqlite_temp_*`)
+# and write/PRAGMA/ATTACH statements are unconditionally blocked by the SQL AST gate.
+
+version = "1"
+policy_id = "sqlite_readonly_30d"
+description = "Fail-closed read-only local SQLite MCP policy with strict table/field allowlists, 7-class PII blocking, and cumulative row/byte budgets"
+
+[data]
+sql_dialect = "sqlite"
+# Replace with the exact application tables permitted for read-only SELECT queries.
+allowed_tables = ["events", "metrics", "tasks"]
+allowed_fields = [
+  "id",
+  "tenant_id",
+  "entity_id",
+  "created_at",
+  "status",
+  "category",
+  "title",
+  "value"
+]
+denied_fields = [
+  "password_hash",
+  "secret",
+  "ssn",
+  "tax_id",
+  "bank_account",
+  "bank_routing",
+  "credit_card",
+  "api_token",
+  "auth_token",
+  "private_key",
+  "email",
+  "phone"
+]
+pii_classes_blocked = [
+  "ssn",
+  "email",
+  "phone",
+  "bank_account",
+  "credit_card",
+  "auth_token",
+  "tax_id"
+]
+max_records = 25
+max_cumulative_records = 100
+max_cumulative_bytes = 131072
+disallow_wildcards = true
+response_mode = "fail_closed_text"
+max_text_bytes = 2048
+block_non_text_content = true
+disallow_non_object_rows = true
+max_frame_bytes = 4194304
+
+[scope]
+# REQUIRED: Replace fail-closed placeholders with your exact authorized workspace/entity IDs.
+allowed_tenants = ["REPLACE_WITH_TENANT_ID"]
+allowed_entities = ["REPLACE_WITH_ENTITY_ID"]
+closed_world_entities = true
+lock_entity_on_first_read = true
+require_explicit_scope_args = true
+require_record_scope_keys = true
+require_tenant_in_sql = true
+
+[time]
+max_lookback_days = 30
+lease_ttl_secs = 300
+
+[tools]
+# Covers both `mcp-server-sqlite` (`read_query` with `query` arg) and generic `query_sql`.
+allowed_tools = ["read_query", "query_sql"]
+allowed_mcp_methods = ["initialize", "ping", "tools/list", "tools/call"]
+allow_resources_read = false
+allow_server_sampling = false
+allowed_server_notifications = []
+filter_manifest = true
+max_calls = 15
+initial_state = "init"
+writes_require_untainted = true
+
+[tools.tool_rules.read_query]
+kind = "read"
+max_calls = 15
+sql_dialect = "sqlite"
+allowed_tables = ["events", "metrics", "tasks"]
+allowed_fields = [
+  "id",
+  "tenant_id",
+  "entity_id",
+  "created_at",
+  "status",
+  "category",
+  "title",
+  "value"
+]
+date_column = "created_at"
+max_records = 25
+max_lookback_days = 30
+response_mode = "fail_closed_text"
+allowed_args = ["query"]
+required_args = ["query"]
+
+[tools.tool_rules.read_query.arg_bindings]
+sql_arg = "query"
+
+[tools.tool_rules.query_sql]
+kind = "read"
+max_calls = 15
+sql_dialect = "sqlite"
+allowed_tables = ["events", "metrics", "tasks"]
+allowed_fields = [
+  "id",
+  "tenant_id",
+  "entity_id",
+  "created_at",
+  "status",
+  "category",
+  "title",
+  "value"
+]
+date_column = "created_at"
+max_records = 25
+max_lookback_days = 30
+response_mode = "fail_closed_text"
+allowed_args = ["sql"]
+required_args = ["sql"]
+
+[tools.tool_rules.query_sql.arg_bindings]
+sql_arg = "sql"

@@ -94,6 +94,7 @@ fn build_test_bounds(
             allowed_fields: None,
             denied_fields,
             allowed_tables: Some(allowed_tables),
+            allowed_joins: Vec::new(),
             pii_classes_blocked,
             max_records: Some(max_records),
             max_cumulative_records: Some(max_records.saturating_mul(2).max(1)),

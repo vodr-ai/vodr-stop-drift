@@ -1,8 +1,9 @@
 # Continuous Integration for lease-proxy (Vodr Stop Drift).
-# Unix-only (v0.2.0 targets macOS arm64 + Linux x86_64/aarch64; Windows unsupported).
-# Runs supply-chain audit (zero vulnerabilities, zero warnings), clippy,
-# and the full test suite (incl. mandatory live PostgreSQL 17 & bundled SQLite
-# differential tests) plus release benchmark on ubuntu-24.04 and macos-15.
+# Targets Linux x86_64 (ubuntu-24.04), macOS arm64 (macos-15), and Windows x86_64 (windows-latest).
+# Runs supply-chain audit (zero vulnerabilities, zero warnings), formatting, clippy,
+# and test suites (mandatory live PostgreSQL 17 + bundled SQLite differential tests on Linux
+# and macOS; bundled SQLite + all non-PG-daemon suites on Windows) plus release benchmark
+# and offline scripted evaluation.
 name: CI
 
 on:
@@ -78,10 +79,11 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test --all-targets --offline --locked
 
-      - name: Build release binary & verify 42-scenario benchmark
+      - name: Build release binary & verify benchmark + scripted eval
         run: |
           cargo build --release --offline --locked
           ./target/release/lease-proxy bench
+          ./target/release/lease-proxy eval --provider scripted
 
   macos:
     name: macOS (arm64 + PostgreSQL 17 + SQLite)
@@ -113,7 +115,50 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test --all-targets --offline --locked
 
-      - name: Build release binary & verify 42-scenario benchmark
+      - name: Build release binary & verify benchmark + scripted eval
         run: |
           cargo build --release --offline --locked
           ./target/release/lease-proxy bench
+          ./target/release/lease-proxy eval --provider scripted
+
+  windows:
+    name: Windows (x86_64 + SQLite)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Clippy
+        run: cargo clippy --all-targets --offline --locked -- -D warnings
+
+      - name: Run non-PG-daemon test suites (incl. bundled SQLite differential)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: >
+          cargo test --offline --locked
+          --lib --bins
+          --test integration
+          --test security_hardening
+          --test property_fuzz
+          --test external_audit_probes
+          --test sqlite_differential
+          --test v03_integration
+
+      - name: Build release binary & verify benchmark + scripted eval
+        run: |
+          cargo build --release --offline --locked
+          ./target/release/lease-proxy.exe bench
+          ./target/release/lease-proxy.exe eval --provider scripted

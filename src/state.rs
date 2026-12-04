@@ -2,7 +2,8 @@ use crate::enforce::{
     evaluate_tool_call, CompliantNarrowingHint, DriftViolation, EvaluationContext,
 };
 use crate::lease::{
-    verify_lease_chain, AttenuationDelta, CapabilityLease, KeyMode, LeaseChain, LeaseError,
+    verify_lease_chain_with_step_ups, AttenuationDelta, CapabilityLease, KeyMode, LeaseChain,
+    LeaseError, StepUpApproval,
 };
 use crate::policy::{check_normalized_resource_prefix, DriftAxis, MIN_WIRE_FRAME_BYTES};
 use crate::prune::PruningReport;
@@ -52,6 +53,7 @@ pub enum EventDecision {
     Blocked,
     FilteredManifest,
     Attenuated,
+    StepUpApproved,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -199,6 +201,10 @@ fn default_true_flag() -> bool {
     true
 }
 
+fn slice_is_empty<T>(slice: &[T]) -> bool {
+    slice.is_empty()
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct ReceiptCanonicalBody<'a> {
     schema_version: &'a str,
@@ -212,6 +218,8 @@ struct ReceiptCanonicalBody<'a> {
     response_pruning_enabled: bool,
     summary: &'a ReceiptSummary,
     lease_chain: &'a [CapabilityLease],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    step_up_approvals: &'a [StepUpApproval],
     events: &'a [AuditEvent],
 }
 
@@ -230,6 +238,8 @@ pub struct ComplianceReceipt {
     pub response_pruning_enabled: bool,
     pub summary: ReceiptSummary,
     pub lease_chain: Vec<CapabilityLease>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_up_approvals: Vec<StepUpApproval>,
     pub events: Vec<AuditEvent>,
     pub receipt_hash: String,
     pub receipt_signature_hex: String,
@@ -249,6 +259,7 @@ impl ComplianceReceipt {
             response_pruning_enabled: self.response_pruning_enabled,
             summary: &self.summary,
             lease_chain: &self.lease_chain,
+            step_up_approvals: &self.step_up_approvals,
             events: &self.events,
         };
         let bytes = serde_json::to_vec(&body)
@@ -257,13 +268,98 @@ impl ComplianceReceipt {
     }
 
     pub fn write_to_path(&self, path: &Path) -> Result<(), StateError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+        use std::io::Write;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let reject_if_symlink_or_non_regular = |target: &Path| -> Result<(), StateError> {
+            match fs::symlink_metadata(target) {
+                Ok(meta) => {
+                    #[cfg(windows)]
+                    let is_reparse = {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    };
+                    #[cfg(not(windows))]
+                    let is_reparse = false;
+
+                    if meta.file_type().is_symlink() || is_reparse {
+                        return Err(StateError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to write compliance receipt to symlink or reparse point: {}",
+                                target.display()
+                            ),
+                        )));
+                    }
+                    if meta.is_dir() {
+                        return Err(StateError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to write compliance receipt over directory: {}",
+                                target.display()
+                            ),
+                        )));
+                    }
+                    if !meta.file_type().is_file() {
+                        return Err(StateError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing to write compliance receipt to non-regular path: {}",
+                                target.display()
+                            ),
+                        )));
+                    }
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(StateError::Io(e)),
             }
-        }
+        };
+
+        reject_if_symlink_or_non_regular(path)?;
+
+        let parent_dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                fs::create_dir_all(p)?;
+                p
+            }
+            _ => Path::new("."),
+        };
+
         let formatted = serde_json::to_string_pretty(self)?;
-        fs::write(path, formatted)?;
+        let tmp_path = parent_dir.join(format!(
+            ".receipt.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let write_tmp_res: Result<(), std::io::Error> = (|| {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(formatted.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_tmp_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StateError::Io(e));
+        }
+
+        if let Err(e) = reject_if_symlink_or_non_regular(path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StateError::Io(e));
+        }
         Ok(())
     }
 
@@ -283,6 +379,8 @@ pub struct ReceiptVerificationReport {
     pub events_hash_verified: usize,
     pub tool_calls_replayed: usize,
     pub budget_overruns_detected: usize,
+    #[serde(default)]
+    pub step_up_approvals_verified: usize,
 }
 
 /// Trust anchor options for offline receipt verification.
@@ -294,6 +392,8 @@ pub struct VerifyOptions {
     pub allow_ephemeral: bool,
     /// Permit verifying receipts recorded with wire-level response pruning disabled (`--no-response-pruning`).
     pub allow_unpruned: bool,
+    /// Reject any receipt carrying operator-signed step-up approvals even if cryptographically valid.
+    pub deny_step_ups: bool,
 }
 
 /// Convenience wrapper verifying both Layer 1 (cryptographic/structural) and Layer 2 (semantic replay + recount)
@@ -312,6 +412,7 @@ pub fn verify_receipt_detailed(
             trusted_pubkey_hex: None,
             allow_ephemeral: true,
             allow_unpruned: false,
+            deny_step_ups: false,
         },
     )
 }
@@ -354,6 +455,21 @@ pub fn verify_receipt_with_options(
                 .into(),
         ));
     }
+    if !receipt.step_up_approvals.is_empty() {
+        if opts.deny_step_ups {
+            return Err(StateError::ReceiptVerification(
+                "receipt contains operator step-up approvals, which are rejected by --deny-step-ups"
+                    .into(),
+            ));
+        }
+        if receipt.key_mode != KeyMode::OperatorPinned || opts.trusted_pubkey_hex.is_none() {
+            return Err(StateError::ReceiptVerification(format!(
+                "operator step-up approvals require key_mode=operator_pinned and a --trusted-pubkey trust anchor (found key_mode={:?}, trusted_pubkey_present={})",
+                receipt.key_mode,
+                opts.trusted_pubkey_hex.is_some()
+            )));
+        }
+    }
 
     // ------------------------------------------------------------------
     // LAYER 1: STRUCTURAL & CRYPTOGRAPHIC INTEGRITY
@@ -394,8 +510,19 @@ pub fn verify_receipt_with_options(
             StateError::ReceiptVerification(format!("receipt signature verification failed: {e}"))
         })?;
 
-    // 1b. Verify full monotonic Ed25519 lease chain
-    verify_lease_chain(&receipt.lease_chain, &vk)?;
+    // 1b. Verify full monotonic Ed25519 lease chain (and any operator-signed step-up hops)
+    let chain_step_ups = verify_lease_chain_with_step_ups(
+        &receipt.lease_chain,
+        &vk,
+        &receipt.step_up_approvals,
+        opts.trusted_pubkey_hex.as_deref(),
+    )?;
+    if chain_step_ups != receipt.step_up_approvals.len() {
+        return Err(StateError::ReceiptVerification(format!(
+            "step-up approval count mismatch: lease chain verified {chain_step_ups}, receipt carries {}",
+            receipt.step_up_approvals.len()
+        )));
+    }
     let root_lease = receipt
         .lease_chain
         .first()
@@ -457,8 +584,20 @@ pub fn verify_receipt_with_options(
     let mut replayed_entities: BTreeSet<String> = BTreeSet::new();
     let mut prev_timestamp = root_lease.issued_at;
     let mut replayed_initialized = false;
-    let mut expected_hop: u32 = 0;
+    let mut expected_hop: u32 = if receipt.lease_chain.len() >= 2
+        && receipt.lease_chain[0]
+            .reason
+            .starts_with("verified_lease_token:")
+        && receipt.lease_chain[1].reason == "runtime_scope_overrides"
+        && receipt.lease_chain[1].issued_at == receipt.lease_chain[0].issued_at
+    {
+        1
+    } else {
+        0
+    };
     let mut tool_calls_replayed: usize = 0;
+    let mut used_step_up_approvals = vec![false; receipt.step_up_approvals.len()];
+    let mut step_up_approvals_verified: usize = 0;
 
     let mut recount = ReceiptSummary {
         manifest_tools_stripped: 0,
@@ -1207,10 +1346,10 @@ pub fn verify_receipt_with_options(
                         )));
                     }
                 }
-                EventDecision::Attenuated => {
+                EventDecision::Attenuated | EventDecision::StepUpApproved => {
                     return Err(StateError::ReceiptVerification(format!(
-                        "semantic replay seq {}: invalid decision Attenuated for {}",
-                        ev.seq, ev.event_type
+                        "semantic replay seq {}: invalid decision {:?} for {}",
+                        ev.seq, ev.decision, ev.event_type
                     )));
                 }
             }
@@ -1629,6 +1768,81 @@ pub fn verify_receipt_with_options(
             for ax in &ev.drift_axes {
                 *recount.drift_attempts_by_axis.entry(*ax).or_insert(0) += 1;
             }
+        } else if ev.event_type == "operator/step_up" {
+            if opts.deny_step_ups {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: operator/step_up rejected by --deny-step-ups",
+                    ev.seq
+                )));
+            }
+            if ev.decision != EventDecision::StepUpApproved {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: operator/step_up must have StepUpApproved decision (found {:?})",
+                    ev.seq, ev.decision
+                )));
+            }
+            if ev.fsm_state_after != replayed_fsm {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: operator/step_up mutated FSM state '{}' -> '{}'",
+                    ev.seq, replayed_fsm, ev.fsm_state_after
+                )));
+            }
+            if ev.wire_bytes_sent != 0 || ev.wire_reply_blake3.is_some() {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: operator/step_up must send 0 wire bytes with no wire_reply_blake3",
+                    ev.seq
+                )));
+            }
+            if ev.upstream_error_redacted || ev.upstream_tool_error || ev.pruning.is_some() {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: operator/step_up cannot carry upstream error or pruning payload",
+                    ev.seq
+                )));
+            }
+            if ev.lease_hop_index != ev.pre_call_lease_hop.saturating_add(1) {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: operator/step_up must advance lease hop by 1 (pre={}, post={})",
+                    ev.seq, ev.pre_call_lease_hop, ev.lease_hop_index
+                )));
+            }
+            let pre_hop = &receipt.lease_chain[ev.pre_call_lease_hop as usize];
+            let post_hop = &receipt.lease_chain[ev.lease_hop_index as usize];
+            if ev.timestamp != post_hop.issued_at {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: operator/step_up timestamp {} != post_hop.issued_at {}",
+                    ev.seq, ev.timestamp, post_hop.issued_at
+                )));
+            }
+            let Some(approval_idx) =
+                receipt
+                    .step_up_approvals
+                    .iter()
+                    .enumerate()
+                    .position(|(idx, approval)| {
+                        !used_step_up_approvals[idx]
+                            && approval.parent_lease_hash == pre_hop.lease_hash
+                            && post_hop.reason
+                                == format!("operator_step_up:{}", approval.approval_id)
+                            && ev.tool_name.as_deref() == Some(approval.approval_id.as_str())
+                    })
+            else {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: operator/step_up has no matching unused verified StepUpApproval for pre_hop {}",
+                    ev.seq, pre_hop.lease_hash
+                )));
+            };
+            let approval = &receipt.step_up_approvals[approval_idx];
+            used_step_up_approvals[approval_idx] = true;
+            for lbl in &approval.grant.clear_taint_labels {
+                replayed_taints.remove(lbl);
+            }
+            if ev.taint_flags != replayed_taints {
+                return Err(StateError::ReceiptVerification(format!(
+                    "semantic replay seq {}: operator/step_up taint_flags {:?} != replayed {:?}",
+                    ev.seq, ev.taint_flags, replayed_taints
+                )));
+            }
+            step_up_approvals_verified += 1;
         } else {
             // Non-tools/call MCP methods: initialize, ping, tools/list, prompts/get, prompts/list, sampling/*, roots/list, etc.
             let pre_hop = &receipt.lease_chain[ev.pre_call_lease_hop as usize];
@@ -1764,10 +1978,10 @@ pub fn verify_receipt_with_options(
                         }
                     }
                 }
-                EventDecision::Attenuated => {
+                EventDecision::Attenuated | EventDecision::StepUpApproved => {
                     return Err(StateError::ReceiptVerification(format!(
-                        "semantic replay seq {}: unexpected Attenuated decision on '{}'",
-                        ev.seq, ev.event_type
+                        "semantic replay seq {}: unexpected {:?} decision on '{}'",
+                        ev.seq, ev.decision, ev.event_type
                     )));
                 }
             }
@@ -1853,6 +2067,13 @@ pub fn verify_receipt_with_options(
         expected_hop = ev.lease_hop_index;
     }
 
+    if step_up_approvals_verified != receipt.step_up_approvals.len() {
+        return Err(StateError::ReceiptVerification(format!(
+            "semantic replay step-up event mismatch: replayed {step_up_approvals_verified} operator/step_up events, receipt carries {} step_up_approvals",
+            receipt.step_up_approvals.len()
+        )));
+    }
+
     recount.final_fsm_state = replayed_fsm;
     recount.active_taints = replayed_taints;
 
@@ -1871,6 +2092,7 @@ pub fn verify_receipt_with_options(
         events_hash_verified: receipt.events.len(),
         tool_calls_replayed,
         budget_overruns_detected: 0,
+        step_up_approvals_verified,
     })
 }
 
@@ -1905,6 +2127,7 @@ pub struct TrajectoryLedger {
     observed_entities: BTreeSet<String>,
     manifest_tools_stripped: usize,
     response_pruning_enabled: bool,
+    step_up_approvals: Vec<StepUpApproval>,
     events: Vec<AuditEvent>,
     last_event_hash: String,
 }
@@ -1987,6 +2210,17 @@ where
     Ok(())
 }
 
+/// Maximum per-operation SQLite lock wait budget cap preventing `Instant` overflow on `Duration::MAX`.
+const MAX_SQLITE_LOCK_BUDGET: Duration = Duration::from_secs(86_400);
+
+/// Compute a monotonic future deadline from `start + budget` without panicking on `Duration::MAX`.
+fn deadline_after_budget(start: Instant, budget: Duration) -> Instant {
+    start
+        .checked_add(budget.min(MAX_SQLITE_LOCK_BUDGET))
+        .or_else(|| start.checked_add(DEFAULT_SQLITE_LOCK_BUDGET))
+        .unwrap_or(start)
+}
+
 /// Retry transient `SQLITE_BUSY` / `SQLITE_LOCKED` errors within ONE single elapsed-time
 /// `deadline` covering BOTH SQLite's internal `busy_timeout` waits AND jittered retry backoff.
 /// Never multiplies `attempts * busy_timeout` and never sleeps past `deadline`.
@@ -2065,7 +2299,7 @@ impl TrajectoryLedger {
                 fs::create_dir_all(parent)?;
             }
         }
-        let deadline = Instant::now() + lock_budget;
+        let deadline = deadline_after_budget(Instant::now(), lock_budget);
         let mut conn = Connection::open(db_path)?;
         retry_sqlite_with_deadline(&mut conn, deadline, |c| {
             c.pragma_update(None, "journal_mode", "WAL")
@@ -2097,7 +2331,7 @@ impl TrajectoryLedger {
         started_at: Timestamp,
     ) -> Result<Self, StateError> {
         let conn = Connection::open_in_memory()?;
-        let deadline = Instant::now() + DEFAULT_SQLITE_LOCK_BUDGET;
+        let deadline = deadline_after_budget(Instant::now(), DEFAULT_SQLITE_LOCK_BUDGET);
         Self::init(
             conn,
             DEFAULT_SQLITE_LOCK_BUDGET,
@@ -2243,9 +2477,18 @@ impl TrajectoryLedger {
             observed_entities: BTreeSet::new(),
             manifest_tools_stripped: 0,
             response_pruning_enabled: true,
+            step_up_approvals: Vec::new(),
             events: Vec::new(),
             last_event_hash: "GENESIS".to_string(),
         })
+    }
+
+    pub fn step_up_approvals(&self) -> &[StepUpApproval] {
+        &self.step_up_approvals
+    }
+
+    pub fn events(&self) -> &[AuditEvent] {
+        &self.events
     }
 
     pub fn set_response_pruning_enabled(&mut self, enabled: bool) {
@@ -2276,7 +2519,7 @@ impl TrajectoryLedger {
         if !self.observed_entities.contains(entity_id) {
             let seq = (self.events.len() as u64) + 1;
             let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
-            let deadline = Instant::now() + self.lock_budget;
+            let deadline = deadline_after_budget(Instant::now(), self.lock_budget);
             let trajectory_id = self.trajectory_id.clone();
             retry_sqlite_with_deadline(&mut self.conn, deadline, |c| {
                 c.execute(
@@ -2294,7 +2537,7 @@ impl TrajectoryLedger {
         if !self.active_taints.contains(label) {
             let seq = (self.events.len() as u64) + 1;
             let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
-            let deadline = Instant::now() + self.lock_budget;
+            let deadline = deadline_after_budget(Instant::now(), self.lock_budget);
             let trajectory_id = self.trajectory_id.clone();
             retry_sqlite_with_deadline(&mut self.conn, deadline, |c| {
                 c.execute(
@@ -2413,7 +2656,7 @@ impl TrajectoryLedger {
             .transpose()?;
         let taint_flags_json = serde_json::to_string(&ev.taint_flags)?;
 
-        let deadline = Instant::now() + self.lock_budget;
+        let deadline = deadline_after_budget(Instant::now(), self.lock_budget);
         let trajectory_id = self.trajectory_id.clone();
         retry_sqlite_with_deadline(&mut self.conn, deadline, |c| {
             c.execute(
@@ -2491,7 +2734,7 @@ impl TrajectoryLedger {
         FNow: Fn() -> Timestamp,
     {
         let expires_at = lease_chain.active().expires_at;
-        let lock_deadline = Instant::now() + self.lock_budget;
+        let lock_deadline = deadline_after_budget(Instant::now(), self.lock_budget);
 
         let new_entities: Vec<(&str, &str)> = entities
             .iter()
@@ -2729,13 +2972,183 @@ impl TrajectoryLedger {
         }
     }
 
+    /// Atomically apply an operator-signed [`StepUpApproval`] across BOTH SQLite (`taint_ledger`
+    /// deletions + `operator/step_up` audit event) AND the in-memory `lease_chain` and ledger state.
+    ///
+    /// Prepares and cryptographically verifies the child step-up hop BEFORE touching SQLite;
+    /// mutates in-memory `lease_chain`, `active_taints`, `step_up_approvals`, and `events` ONLY
+    /// after SQLite `BEGIN IMMEDIATE` `tx.commit()` succeeds.
+    pub fn apply_operator_step_up(
+        &mut self,
+        lease_chain: &mut LeaseChain,
+        approval: StepUpApproval,
+        trusted_pubkey_hex: &str,
+        now: Timestamp,
+    ) -> Result<&AuditEvent, StateError> {
+        let prepared_hop =
+            lease_chain.prepare_operator_step_up(&approval, trusted_pubkey_hex, now)?;
+        let pre_call_lease_hop = lease_chain.active().hop_index;
+        let post_hop_index = prepared_hop.hop_index();
+        let ev_timestamp = prepared_hop.lease().issued_at;
+
+        let prev_event_ts = self.events.last().map_or(self.started_at, |e| e.timestamp);
+        if ev_timestamp < prev_event_ts {
+            return Err(StateError::Lease(LeaseError::InvalidStepUp(format!(
+                "step-up timestamp {ev_timestamp} predates previous ledger event timestamp {prev_event_ts}"
+            ))));
+        }
+
+        let mut next_taints = self.active_taints.clone();
+        for lbl in &approval.grant.clear_taint_labels {
+            next_taints.remove(lbl);
+        }
+
+        let seq = (self.events.len() as u64) + 1;
+        let fsm_state = self.current_fsm_state.clone();
+        let mut ev = AuditEvent {
+            seq,
+            timestamp: ev_timestamp,
+            eval_timestamp: None,
+            event_type: "operator/step_up".to_string(),
+            tool_name: Some(approval.approval_id.clone()),
+            tool_args: None,
+            fsm_state_before: fsm_state.clone(),
+            fsm_state_after: fsm_state,
+            decision: EventDecision::StepUpApproved,
+            drift_axes: BTreeSet::new(),
+            violations: Vec::new(),
+            args_hash: None,
+            forwarded_args_hash: None,
+            pruning: None,
+            narrowing_hint: None,
+            taint_flags: next_taints.clone(),
+            pre_call_lease_hop,
+            lease_hop_index: post_hop_index,
+            wire_bytes_sent: 0,
+            wire_reply_blake3: None,
+            upstream_error_redacted: false,
+            upstream_tool_error: false,
+            manifest_tools_stripped: 0,
+            prev_event_hash: self.last_event_hash.clone(),
+            event_hash: String::new(),
+        };
+        ev.event_hash = ev.compute_hash();
+
+        let seq_i64 = i64::try_from(ev.seq).unwrap_or(i64::MAX);
+        let ts_str = ev.timestamp.to_string();
+        let decision_json = serde_json::to_string(&ev.decision)?;
+        let drift_axes_json = serde_json::to_string(&ev.drift_axes)?;
+        let violations_json = serde_json::to_string(&ev.violations)?;
+        let taint_flags_json = serde_json::to_string(&ev.taint_flags)?;
+
+        let clear_labels: Vec<String> = approval.grant.clear_taint_labels.iter().cloned().collect();
+        let trajectory_id = self.trajectory_id.clone();
+        let valid_until = approval.valid_until;
+        let step_up_expiry_bound = valid_until.min(prepared_hop.lease().expires_at);
+        let lock_started = Instant::now();
+        let retry_budget = self
+            .lock_budget
+            .min(remaining_lease_duration(ev_timestamp, step_up_expiry_bound));
+        let deadline = deadline_after_budget(lock_started, retry_budget);
+
+        let committed_res = retry_sqlite_with_deadline(&mut self.conn, deadline, |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let commit_now = ev_timestamp
+                .checked_add(
+                    jiff::SignedDuration::try_from(lock_started.elapsed()).unwrap_or_default(),
+                )
+                .unwrap_or(ev_timestamp);
+            if commit_now > step_up_expiry_bound {
+                // Dropping `tx` rolls back the uncommitted transaction cleanly.
+                return Ok(false);
+            }
+            for lbl in &clear_labels {
+                tx.execute(
+                    "DELETE FROM taint_ledger WHERE trajectory_id = ?1 AND label = ?2",
+                    params![trajectory_id, lbl],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO events (
+                    trajectory_id, seq, timestamp, eval_timestamp, event_type, tool_name, tool_args_json,
+                    fsm_state_before, fsm_state_after, decision,
+                    drift_axes_json, violations_json, args_hash, forwarded_args_hash,
+                    pruning_json, narrowing_hint_json, taint_flags_json,
+                    pre_call_lease_hop, lease_hop_index,
+                    wire_bytes_sent, wire_reply_blake3, upstream_error_redacted,
+                    upstream_tool_error, manifest_tools_stripped,
+                    prev_event_hash, event_hash
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+                params![
+                    trajectory_id,
+                    seq_i64,
+                    ts_str,
+                    Option::<String>::None,
+                    ev.event_type,
+                    ev.tool_name,
+                    Option::<String>::None,
+                    ev.fsm_state_before,
+                    ev.fsm_state_after,
+                    decision_json,
+                    drift_axes_json,
+                    violations_json,
+                    ev.args_hash,
+                    ev.forwarded_args_hash,
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    taint_flags_json,
+                    ev.pre_call_lease_hop,
+                    ev.lease_hop_index,
+                    0i64,
+                    Option::<String>::None,
+                    0i64,
+                    0i64,
+                    0i64,
+                    ev.prev_event_hash,
+                    ev.event_hash,
+                ],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        });
+        let committed = match committed_res {
+            Ok(val) => val,
+            Err(err) if is_sqlite_busy_or_locked(&err) => {
+                let after_now = ev_timestamp
+                    .checked_add(
+                        jiff::SignedDuration::try_from(lock_started.elapsed()).unwrap_or_default(),
+                    )
+                    .unwrap_or(ev_timestamp);
+                if after_now >= step_up_expiry_bound {
+                    return Err(StateError::Lease(LeaseError::InvalidStepUp(
+                        "step-up approval or lease expired while waiting for SQLite lock".into(),
+                    )));
+                }
+                return Err(StateError::Sqlite(err));
+            }
+            Err(err) => return Err(StateError::Sqlite(err)),
+        };
+        if !committed {
+            return Err(StateError::Lease(LeaseError::InvalidStepUp(
+                "step-up approval or lease expired while waiting for SQLite lock".into(),
+            )));
+        }
+
+        lease_chain.commit_prepared(prepared_hop)?;
+        self.active_taints = next_taints;
+        self.step_up_approvals.push(approval);
+        self.last_event_hash = ev.event_hash.clone();
+        self.events.push(ev);
+        Ok(self.events.last().unwrap())
+    }
+
     pub fn finalize_receipt(
         &mut self,
         lease_chain: &LeaseChain,
         finished_at: Timestamp,
     ) -> Result<ComplianceReceipt, StateError> {
         let finished_str = finished_at.to_string();
-        let deadline = Instant::now() + self.lock_budget;
+        let deadline = deadline_after_budget(Instant::now(), self.lock_budget);
         let trajectory_id = self.trajectory_id.clone();
         retry_sqlite_with_deadline(&mut self.conn, deadline, |c| {
             c.execute(
@@ -2818,6 +3231,7 @@ impl TrajectoryLedger {
             response_pruning_enabled: self.response_pruning_enabled,
             summary,
             lease_chain: lease_chain.hops().to_vec(),
+            step_up_approvals: self.step_up_approvals.clone(),
             events: self.events.clone(),
             receipt_hash: String::new(),
             receipt_signature_hex: String::new(),
@@ -2973,6 +3387,7 @@ mod tests {
                 trusted_pubkey_hex: Some(expected_vk),
                 allow_ephemeral: false,
                 allow_unpruned: false,
+                deny_step_ups: false,
             },
         )
         .expect("uppercase FILE:// canonicalized to file:// must pass receipt verification");
@@ -3135,6 +3550,7 @@ mod tests {
             trusted_pubkey_hex: Some(chain.verifying_key_hex()),
             allow_ephemeral: false,
             allow_unpruned: false,
+            deny_step_ups: false,
         };
         verify_receipt_detailed(&base).expect("valid baseline receipt must pass detailed check");
         verify_receipt_with_options(&base, &strict_opts)
@@ -3161,6 +3577,7 @@ mod tests {
                 trusted_pubkey_hex: Some(chain.verifying_key_hex()),
                 allow_ephemeral: false,
                 allow_unpruned: true,
+                deny_step_ups: false,
             },
         )
         .expect("explicit allow_unpruned=true must accept valid unpruned receipt");
@@ -3703,5 +4120,709 @@ mod tests {
         assert_eq!(ev_cnt, 0);
         assert_eq!(ent_cnt, 0);
         assert_eq!(taint_cnt, 0);
+    }
+
+    #[test]
+    fn wave2_operator_step_up_atomic_taint_clear_replay_and_fail_closed_gates() {
+        use crate::lease::{mint_step_up_approval, StepUpGrant};
+        use crate::policy::{PostCallAttenuation, ToolKind, ToolRule};
+        use ed25519_dalek::SigningKey;
+        use jiff::SignedDuration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("step_up_atomic.sqlite");
+
+        let t0: Timestamp = "2026-12-04T09:00:00Z".parse().unwrap();
+        let t1 = t0 + SignedDuration::from_secs(5);
+        let t2 = t0 + SignedDuration::from_secs(10);
+        let t3 = t0 + SignedDuration::from_secs(15);
+        let t4 = t0 + SignedDuration::from_secs(20);
+        let t5 = t0 + SignedDuration::from_secs(25);
+
+        let mut tool_rules = BTreeMap::new();
+        tool_rules.insert(
+            "read_records".to_string(),
+            ToolRule {
+                kind: ToolKind::Read,
+                post_call: Some(PostCallAttenuation {
+                    add_taint_labels: BTreeSet::from(["broad_read".to_string()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        tool_rules.insert(
+            "write_summary".to_string(),
+            ToolRule {
+                kind: ToolKind::Write,
+                ..Default::default()
+            },
+        );
+
+        let policy = PolicySpec {
+            version: "1".into(),
+            policy_id: "wave2_step_up_policy".into(),
+            description: None,
+            data: DataBounds::default(),
+            scope: ScopeBounds {
+                require_explicit_scope_args: false,
+                ..ScopeBounds::default()
+            },
+            time: TimeBounds {
+                reference_time: Some(t0),
+                lease_ttl_secs: 60,
+                ..TimeBounds::default()
+            },
+            tools: ToolBounds {
+                allowed_tools: BTreeSet::from([
+                    "read_records".to_string(),
+                    "write_summary".to_string(),
+                ]),
+                allowed_mcp_methods: default_allowed_mcp_methods(),
+                allow_resources_read: false,
+                allow_server_sampling: false,
+                allowed_server_notifications: BTreeSet::new(),
+                filter_manifest: true,
+                max_calls: Some(1),
+                initial_state: "init".into(),
+                transitions: Vec::new(),
+                writes_require_untainted: true,
+                tool_rules,
+            },
+        };
+        policy.validate().unwrap();
+
+        let op_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+        let mut chain = LeaseChain::new_with_signing_key(
+            &policy,
+            "traj_step_up_e2e".into(),
+            t0,
+            SigningKey::from_bytes(&op_sk.to_bytes()),
+            KeyMode::OperatorPinned,
+        );
+        let mut ledger = TrajectoryLedger::open_file_with_budget(
+            &db_path,
+            "traj_step_up_e2e".into(),
+            policy.policy_id.clone(),
+            policy.policy_hash(),
+            &chain.active().lease_hash,
+            &chain.verifying_key_hex(),
+            "init".into(),
+            t0,
+            Duration::from_millis(250),
+        )
+        .unwrap();
+
+        let reply_hash = blake3::hash(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .to_hex()
+            .to_string();
+        let empty_args = Map::new();
+        let empty_args_hash = blake3::hash(&serde_json::to_vec(&empty_args).unwrap())
+            .to_hex()
+            .to_string();
+
+        // 1. read_records succeeds (consumes the 1 global call & applies taint "broad_read")
+        let eval_read = evaluate_tool_call(
+            chain.active(),
+            "read_records",
+            &empty_args,
+            &EvaluationContext {
+                current_fsm_state: ledger.current_fsm_state().to_string(),
+                active_taints: ledger.active_taints().clone(),
+                observed_entities: ledger.observed_entities().clone(),
+                now: t1,
+            },
+        );
+        assert!(eval_read.allowed);
+        let canon_read_hash =
+            blake3::hash(&serde_json::to_vec(&eval_read.canonical_arguments).unwrap())
+                .to_hex()
+                .to_string();
+        ledger
+            .commit_reply_before_expiry(
+                &mut chain,
+                Some((
+                    AttenuationDelta {
+                        decrement_tool_call: Some("read_records".into()),
+                        ..Default::default()
+                    },
+                    "post_call_read_records".into(),
+                )),
+                t1,
+                || t1,
+                &[],
+                &[("broad_read".into(), "read_records".into())],
+                PendingLedgerEvent {
+                    event_type: "tools/call".into(),
+                    tool_name: Some("read_records".into()),
+                    tool_args: Some(empty_args.clone()),
+                    fsm_state_after: eval_read.next_fsm_state,
+                    decision: EventDecision::Allowed,
+                    drift_axes: eval_read.drift_axes,
+                    violations: eval_read.violations,
+                    args_hash: Some(empty_args_hash.clone()),
+                    pruning: Some(PruningReport::default()),
+                    narrowing_hint: None,
+                    pre_call_lease_hop: 0,
+                    wire: WireReplyMeta {
+                        wire_bytes_sent: 40,
+                        wire_reply_blake3: Some(reply_hash.clone()),
+                        forwarded_args_hash: Some(canon_read_hash),
+                        eval_timestamp: Some(t1),
+                        ..WireReplyMeta::default()
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(chain.active().bounds.remaining_global_calls, Some(0));
+        assert!(ledger.active_taints().contains("broad_read"));
+
+        // 2. write_summary BEFORE step-up is blocked due to BOTH call budget=0 AND taint
+        let eval_write_blocked = evaluate_tool_call(
+            chain.active(),
+            "write_summary",
+            &empty_args,
+            &EvaluationContext {
+                current_fsm_state: ledger.current_fsm_state().to_string(),
+                active_taints: ledger.active_taints().clone(),
+                observed_entities: ledger.observed_entities().clone(),
+                now: t2,
+            },
+        );
+        assert!(!eval_write_blocked.allowed);
+        assert!(eval_write_blocked
+            .violations
+            .iter()
+            .any(|v| v.code == "tainted_write_blocked"));
+        assert!(eval_write_blocked
+            .violations
+            .iter()
+            .any(|v| v.code == "global_call_budget_exhausted"));
+        ledger
+            .append_event_with_wire(
+                t2,
+                "tools/call",
+                Some("write_summary".into()),
+                Some(empty_args.clone()),
+                ledger.current_fsm_state().to_string(),
+                EventDecision::Blocked,
+                eval_write_blocked.drift_axes,
+                eval_write_blocked.violations,
+                Some(empty_args_hash.clone()),
+                None,
+                eval_write_blocked.narrowing_hint,
+                chain.active().hop_index,
+                chain.active().hop_index,
+                WireReplyMeta {
+                    eval_timestamp: Some(t2),
+                    ..WireReplyMeta::default()
+                },
+            )
+            .unwrap();
+
+        // 3. Mint operator-signed StepUpApproval
+        let approval = mint_step_up_approval(
+            &op_sk,
+            "traj_step_up_e2e".into(),
+            chain.active().lease_hash.clone(),
+            StepUpGrant {
+                add_global_calls: 2,
+                extend_ttl_secs: 120,
+                clear_taint_labels: BTreeSet::from(["broad_read".to_string()]),
+            },
+            "operator reviewed read output and authorized write_summary",
+            t2,
+            60,
+        )
+        .unwrap();
+
+        // 3a. Atomicity check: under an exclusive SQLite lock, apply_operator_step_up fails
+        //     without mutating lease_chain, active_taints, or step_up_approvals!
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let locked_err = ledger
+            .apply_operator_step_up(&mut chain, approval.clone(), &op_pk_hex, t3)
+            .expect_err("apply_operator_step_up must fail when SQLite is exclusively locked");
+        assert!(matches!(&locked_err, StateError::Sqlite(e) if is_sqlite_busy_or_locked(e)));
+        assert_eq!(chain.hops().len(), 2);
+        assert!(ledger.active_taints().contains("broad_read"));
+        assert!(ledger.step_up_approvals().is_empty());
+        blocker.execute_batch("COMMIT").unwrap();
+        drop(blocker);
+
+        // 3b. Once unlocked, apply_operator_step_up commits atomically
+        let su_ev = ledger
+            .apply_operator_step_up(&mut chain, approval.clone(), &op_pk_hex, t3)
+            .expect("apply_operator_step_up must succeed");
+        assert_eq!(su_ev.event_type, "operator/step_up");
+        assert_eq!(su_ev.decision, EventDecision::StepUpApproved);
+        assert_eq!(su_ev.pre_call_lease_hop, 1);
+        assert_eq!(su_ev.lease_hop_index, 2);
+        assert!(su_ev.taint_flags.is_empty());
+        assert!(ledger.active_taints().is_empty());
+        assert_eq!(chain.active().bounds.remaining_global_calls, Some(2));
+
+        // Verify taint_ledger row was deleted in SQLite inside the same transaction
+        let check_conn = Connection::open(&db_path).unwrap();
+        let remaining_taint_rows: i64 = check_conn
+            .query_row("SELECT COUNT(*) FROM taint_ledger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_taint_rows, 0);
+
+        // 4. Subsequent write_summary now SUCCEEDS after taint cleared + call budget granted
+        let eval_write_ok = evaluate_tool_call(
+            chain.active(),
+            "write_summary",
+            &empty_args,
+            &EvaluationContext {
+                current_fsm_state: ledger.current_fsm_state().to_string(),
+                active_taints: ledger.active_taints().clone(),
+                observed_entities: ledger.observed_entities().clone(),
+                now: t4,
+            },
+        );
+        assert!(eval_write_ok.allowed);
+        let canon_write_hash =
+            blake3::hash(&serde_json::to_vec(&eval_write_ok.canonical_arguments).unwrap())
+                .to_hex()
+                .to_string();
+        ledger
+            .commit_reply_before_expiry(
+                &mut chain,
+                Some((
+                    AttenuationDelta {
+                        decrement_tool_call: Some("write_summary".into()),
+                        ..Default::default()
+                    },
+                    "post_call_write_summary".into(),
+                )),
+                t4,
+                || t4,
+                &[],
+                &[],
+                PendingLedgerEvent {
+                    event_type: "tools/call".into(),
+                    tool_name: Some("write_summary".into()),
+                    tool_args: Some(empty_args.clone()),
+                    fsm_state_after: eval_write_ok.next_fsm_state,
+                    decision: EventDecision::Allowed,
+                    drift_axes: eval_write_ok.drift_axes,
+                    violations: eval_write_ok.violations,
+                    args_hash: Some(empty_args_hash.clone()),
+                    pruning: Some(PruningReport::default()),
+                    narrowing_hint: None,
+                    pre_call_lease_hop: 2,
+                    wire: WireReplyMeta {
+                        wire_bytes_sent: 40,
+                        wire_reply_blake3: Some(reply_hash),
+                        forwarded_args_hash: Some(canon_write_hash),
+                        eval_timestamp: Some(t4),
+                        ..WireReplyMeta::default()
+                    },
+                },
+            )
+            .unwrap();
+
+        let receipt = ledger.finalize_receipt(&chain, t5).unwrap();
+        assert_eq!(receipt.step_up_approvals.len(), 1);
+
+        // 5. Pinned verification PASSES and reports step_up_approvals_verified == 1
+        let pinned_opts = VerifyOptions {
+            trusted_pubkey_hex: Some(op_pk_hex.clone()),
+            allow_ephemeral: false,
+            allow_unpruned: false,
+            deny_step_ups: false,
+        };
+        let report = verify_receipt_with_options(&receipt, &pinned_opts)
+            .expect("pinned verification of valid step-up receipt must pass");
+        assert!(report.layer1_structural_ok);
+        assert!(report.layer2_semantic_replay_ok);
+        assert!(report.layer2_recount_ok);
+        assert_eq!(report.step_up_approvals_verified, 1);
+
+        // 6. --deny-step-ups FAILS CLOSED in Layer 0
+        let deny_opts = VerifyOptions {
+            trusted_pubkey_hex: Some(op_pk_hex.clone()),
+            allow_ephemeral: false,
+            allow_unpruned: false,
+            deny_step_ups: true,
+        };
+        let deny_err = verify_receipt_with_options(&receipt, &deny_opts)
+            .expect_err("deny_step_ups=true must reject receipt containing step-up approvals");
+        assert!(deny_err.to_string().contains("--deny-step-ups"));
+
+        // 7. Unpinned ephemeral verification FAILS CLOSED in Layer 0
+        assert!(verify_receipt_detailed(&receipt).is_err());
+
+        // 8. Ephemeral key_mode claiming step-up FAILS CLOSED even with trusted_pubkey_hex
+        let mut eph_tampered = receipt.clone();
+        eph_tampered.key_mode = KeyMode::Ephemeral;
+        eph_tampered.receipt_hash = eph_tampered.compute_hash();
+        eph_tampered.receipt_signature_hex =
+            hex::encode(op_sk.sign(eph_tampered.receipt_hash.as_bytes()).to_bytes());
+        assert!(verify_receipt_with_options(&eph_tampered, &pinned_opts).is_err());
+
+        // 9. Unapproved widening (dropping step_up_approvals while keeping widened hop) FAILS CLOSED
+        let mut unapproved = receipt.clone();
+        unapproved.step_up_approvals.clear();
+        unapproved.receipt_hash = unapproved.compute_hash();
+        unapproved.receipt_signature_hex =
+            hex::encode(op_sk.sign(unapproved.receipt_hash.as_bytes()).to_bytes());
+        assert!(verify_receipt_with_options(&unapproved, &pinned_opts).is_err());
+
+        // 10. Tightened Layer-2 operator/step_up replay: missing tool_name OR mismatched timestamp MUST FAIL
+        let mut missing_tool_name = receipt.clone();
+        let su_idx = missing_tool_name
+            .events
+            .iter()
+            .position(|e| e.event_type == "operator/step_up")
+            .unwrap();
+        missing_tool_name.events[su_idx].tool_name = None;
+        for i in su_idx..missing_tool_name.events.len() {
+            if i > 0 {
+                missing_tool_name.events[i].prev_event_hash =
+                    missing_tool_name.events[i - 1].event_hash.clone();
+            }
+            missing_tool_name.events[i].event_hash = missing_tool_name.events[i].compute_hash();
+        }
+        missing_tool_name.receipt_hash = missing_tool_name.compute_hash();
+        missing_tool_name.receipt_signature_hex = hex::encode(
+            op_sk
+                .sign(missing_tool_name.receipt_hash.as_bytes())
+                .to_bytes(),
+        );
+        assert!(
+            verify_receipt_with_options(&missing_tool_name, &pinned_opts).is_err(),
+            "operator/step_up event with tool_name=None must be rejected by Layer 2"
+        );
+
+        let mut skewed_ts = receipt.clone();
+        skewed_ts.events[su_idx].timestamp += SignedDuration::from_secs(1);
+        for i in su_idx..skewed_ts.events.len() {
+            if i > 0 {
+                skewed_ts.events[i].prev_event_hash = skewed_ts.events[i - 1].event_hash.clone();
+            }
+            skewed_ts.events[i].event_hash = skewed_ts.events[i].compute_hash();
+        }
+        skewed_ts.receipt_hash = skewed_ts.compute_hash();
+        skewed_ts.receipt_signature_hex =
+            hex::encode(op_sk.sign(skewed_ts.receipt_hash.as_bytes()).to_bytes());
+        assert!(
+            verify_receipt_with_options(&skewed_ts, &pinned_opts).is_err(),
+            "operator/step_up event with timestamp != post_hop.issued_at must be rejected"
+        );
+    }
+
+    #[test]
+    fn wave_b_receipt_write_atomic_refuses_symlinks_and_step_up_lock_expiry_rolls_back() {
+        use crate::lease::{mint_step_up_approval, KeyMode, StepUpGrant};
+        use ed25519_dalek::SigningKey;
+        use jiff::SignedDuration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("lock_expiry.sqlite");
+        let policy_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+        let policy = PolicySpec::from_path(&policy_path).unwrap();
+        let t0: Timestamp = "2026-12-04T09:00:00Z".parse().unwrap();
+
+        let op_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+        let mut chain = LeaseChain::new_with_signing_key(
+            &policy,
+            "traj_lock_expiry".into(),
+            t0,
+            SigningKey::from_bytes(&[0x77u8; 32]),
+            KeyMode::OperatorPinned,
+        );
+        let mut ledger = TrajectoryLedger::open_file(
+            &db_path,
+            "traj_lock_expiry".into(),
+            policy.policy_id.clone(),
+            policy.policy_hash(),
+            &chain.active().lease_hash,
+            &chain.verifying_key_hex(),
+            policy.tools.initial_state.clone(),
+            t0,
+        )
+        .unwrap();
+        ledger.set_lock_budget(Duration::from_millis(800));
+
+        // 1. Hold an exclusive SQLite lock for 120ms while applying a step-up whose valid_until is t0 + 1s,
+        //    calling at `now = t0 + 950ms` so the 120ms lock wait crosses `valid_until` -> MUST roll back!
+        let approval = mint_step_up_approval(
+            &op_sk,
+            "traj_lock_expiry".into(),
+            chain.active().lease_hash.clone(),
+            StepUpGrant {
+                add_global_calls: 2,
+                ..Default::default()
+            },
+            "short validity",
+            t0,
+            1, // valid_until = t0 + 1s
+        )
+        .unwrap();
+        let near_expiry_now = t0 + SignedDuration::from_millis(950);
+
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = blocker.execute_batch("COMMIT");
+        });
+
+        let err = ledger
+            .apply_operator_step_up(&mut chain, approval, &op_pk_hex, near_expiry_now)
+            .expect_err(
+                "step-up crossing valid_until while waiting for SQLite lock must roll back",
+            );
+        release_handle.join().unwrap();
+        assert!(
+            err.to_string()
+                .contains("expired while waiting for SQLite lock"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(chain.hops().len(), 1);
+        assert!(ledger.step_up_approvals().is_empty());
+        assert!(ledger.events().is_empty());
+
+        // Verify SQLite events table is also completely rolled back
+        let check_conn = Connection::open(&db_path).unwrap();
+        let ev_count: i64 = check_conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ev_count, 0);
+
+        // 2. ComplianceReceipt::write_to_path atomic write + symlink refusal
+        let receipt = ledger.finalize_receipt(&chain, t0).unwrap();
+        let good_path = dir.path().join("receipt.json");
+        receipt
+            .write_to_path(&good_path)
+            .expect("atomic receipt write to normal file must succeed");
+        let parsed = ComplianceReceipt::read_from_path(&good_path).unwrap();
+        assert_eq!(parsed.trajectory_id, "traj_lock_expiry");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = fs::metadata(&good_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "receipt file must be written with 0600 mode on Unix"
+            );
+
+            let victim = dir.path().join("victim.txt");
+            fs::write(&victim, "DO_NOT_OVERWRITE").unwrap();
+            let link = dir.path().join("receipt_link.json");
+            symlink(&victim, &link).unwrap();
+
+            let sym_err = receipt
+                .write_to_path(&link)
+                .expect_err("write_to_path must refuse symlink targets");
+            assert!(
+                sym_err.to_string().contains("symlink"),
+                "unexpected symlink error: {sym_err}"
+            );
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "DO_NOT_OVERWRITE");
+
+            // Non-regular FIFO target must also be refused cleanly
+            let fifo = dir.path().join("receipt_fifo.json");
+            let mkfifo_status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo should run on Unix");
+            assert!(mkfifo_status.success());
+            let fifo_err = receipt
+                .write_to_path(&fifo)
+                .expect_err("write_to_path must refuse non-regular FIFO targets");
+            assert!(
+                fifo_err.to_string().contains("non-regular"),
+                "unexpected FIFO error: {fifo_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn round2_step_up_clamps_sqlite_lock_budget_to_remaining_approval_window() {
+        use crate::lease::{mint_step_up_approval, KeyMode, StepUpGrant};
+        use ed25519_dalek::SigningKey;
+        use jiff::SignedDuration;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("step_up_clamp.sqlite");
+        let t0: Timestamp = "2026-12-04T09:00:00Z".parse().unwrap();
+        let policy_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+        let policy = PolicySpec::from_path(&policy_path).unwrap();
+        let op_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+        let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+        let mut chain = LeaseChain::new_with_signing_key(
+            &policy,
+            "traj_clamp".into(),
+            t0,
+            op_sk.clone(),
+            KeyMode::OperatorPinned,
+        );
+        let mut ledger = TrajectoryLedger::open_file(
+            &db_path,
+            "traj_clamp".into(),
+            policy.policy_id.clone(),
+            policy.policy_hash(),
+            &chain.active().lease_hash,
+            &chain.verifying_key_hex(),
+            policy.tools.initial_state.clone(),
+            t0,
+        )
+        .unwrap();
+        // Large lock budget (3s) while approval only has 60ms left: must stop around ~60ms!
+        ledger.set_lock_budget(Duration::from_secs(3));
+
+        let approval = mint_step_up_approval(
+            &op_sk,
+            "traj_clamp".into(),
+            chain.active().lease_hash.clone(),
+            StepUpGrant {
+                add_global_calls: 1,
+                ..Default::default()
+            },
+            "short window",
+            t0,
+            1, // valid_until = t0 + 1s
+        )
+        .unwrap();
+        let near_end = t0 + SignedDuration::from_millis(940);
+
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            let _ = blocker.execute_batch("COMMIT");
+        });
+
+        let started = Instant::now();
+        let err = ledger
+            .apply_operator_step_up(&mut chain, approval, &op_pk_hex, near_end)
+            .expect_err("step-up must fail once valid_until window expires under SQLite lock");
+        let elapsed = started.elapsed();
+        release.join().unwrap();
+        assert!(
+            err.to_string()
+                .contains("expired while waiting for SQLite lock"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "retry deadline must be clamped to remaining approval validity (~60ms), not 3s lock_budget: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn round3_sqlite_lock_budget_max_no_panic_and_step_up_clamps_to_lease_expiry() {
+        use crate::lease::{mint_step_up_approval, KeyMode, LeaseChain, StepUpGrant};
+        use ed25519_dalek::SigningKey;
+        use jiff::SignedDuration;
+        use tempfile::tempdir;
+
+        // 1. Duration::MAX lock_budget must NEVER panic on Instant addition
+        let dir = tempdir().unwrap();
+        let db_max = dir.path().join("max_budget.sqlite");
+        let t0: Timestamp = "2026-12-04T09:00:00Z".parse().unwrap();
+        let policy_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+        let policy = PolicySpec::from_path(&policy_path).unwrap();
+        let op_sk = SigningKey::from_bytes(&[0x66u8; 32]);
+        let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+        let chain0 = LeaseChain::new_with_signing_key(
+            &policy,
+            "traj_max".into(),
+            t0,
+            op_sk.clone(),
+            KeyMode::OperatorPinned,
+        );
+        let mut ledger_max = TrajectoryLedger::open_file_with_budget(
+            &db_max,
+            "traj_max".into(),
+            policy.policy_id.clone(),
+            policy.policy_hash(),
+            &chain0.active().lease_hash,
+            &chain0.verifying_key_hex(),
+            policy.tools.initial_state.clone(),
+            t0,
+            Duration::MAX,
+        )
+        .unwrap();
+        ledger_max.set_lock_budget(Duration::MAX);
+        ledger_max.record_entity("ent_1", "test").unwrap();
+        ledger_max.add_taint("t1", "test").unwrap();
+        let receipt = ledger_max.finalize_receipt(&chain0, t0).unwrap();
+        assert_eq!(receipt.trajectory_id, "traj_max");
+
+        // 2. apply_operator_step_up clamps lock-wait deadline to prepared_hop.lease().expires_at
+        //    even when approval.valid_until is far in the future (+3600s)!
+        let db_clamp = dir.path().join("lease_clamp.sqlite");
+        let mut short_policy = policy;
+        short_policy.time.lease_ttl_secs = 1;
+        let mut chain = LeaseChain::new_with_signing_key(
+            &short_policy,
+            "traj_lease_clamp".into(),
+            t0,
+            op_sk.clone(),
+            KeyMode::OperatorPinned,
+        );
+        let mut ledger = TrajectoryLedger::open_file(
+            &db_clamp,
+            "traj_lease_clamp".into(),
+            short_policy.policy_id.clone(),
+            short_policy.policy_hash(),
+            &chain.active().lease_hash,
+            &chain.verifying_key_hex(),
+            short_policy.tools.initial_state.clone(),
+            t0,
+        )
+        .unwrap();
+        ledger.set_lock_budget(Duration::from_secs(3));
+
+        let approval = mint_step_up_approval(
+            &op_sk,
+            "traj_lease_clamp".into(),
+            chain.active().lease_hash.clone(),
+            StepUpGrant {
+                add_global_calls: 1,
+                ..Default::default()
+            },
+            "long valid_until but short lease TTL",
+            t0,
+            3600, // approval.valid_until = t0 + 3600s, while lease expires at t0 + 1s!
+        )
+        .unwrap();
+        let near_lease_end = t0 + SignedDuration::from_millis(940);
+
+        let blocker = Connection::open(&db_clamp).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            let _ = blocker.execute_batch("COMMIT");
+        });
+
+        let started = Instant::now();
+        let err = ledger
+            .apply_operator_step_up(&mut chain, approval, &op_pk_hex, near_lease_end)
+            .expect_err(
+                "step-up must fail once lease expires under SQLite lock even if valid_until is far",
+            );
+        let elapsed = started.elapsed();
+        release.join().unwrap();
+        assert!(
+            err.to_string()
+                .contains("expired while waiting for SQLite lock"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "retry deadline must be clamped to prepared_hop.lease().expires_at (~60ms), took {elapsed:?}"
+        );
     }
 }

@@ -4156,6 +4156,7 @@ fn audit5_layer1_rejects_reference_time_mutation_and_weakening_inserted_tool_rul
         trusted_pubkey_hex: Some(vk_hex.clone()),
         allow_ephemeral: false,
         allow_unpruned: false,
+        deny_step_ups: false,
     };
     assert!(verify_receipt_with_options(&base_receipt, &opts).is_ok());
 
@@ -4395,6 +4396,7 @@ fn audit6_high1_layer1_existing_tool_date_column_and_resources_read_via_mcp_meth
         trusted_pubkey_hex: Some(vk_hex.clone()),
         allow_ephemeral: false,
         allow_unpruned: false,
+        deny_step_ups: false,
     };
     assert!(verify_receipt_with_options(&base_receipt, &opts).is_ok());
 
@@ -4832,6 +4834,7 @@ fn audit6_medium6_layer2_enforces_post_call_attenuations_and_mandatory_forwarded
         trusted_pubkey_hex: Some(vk_hex.clone()),
         allow_ephemeral: false,
         allow_unpruned: false,
+        deny_step_ups: false,
     };
     let now = Timestamp::now();
     let sample_wire_reply =
@@ -6959,6 +6962,7 @@ fn audit7_m4_structural_continuity_splicing_prefix_sampling_validate_and_resourc
             ..Default::default()
         },
         lease_chain: chain_a.hops().to_vec(),
+        step_up_approvals: Vec::new(),
         events: Vec::new(),
         receipt_hash: String::new(),
         receipt_signature_hex: String::new(),
@@ -7110,6 +7114,7 @@ fn audit7_m4_structural_continuity_splicing_prefix_sampling_validate_and_resourc
             ..Default::default()
         },
         lease_chain: chain_d.hops().to_vec(),
+        step_up_approvals: Vec::new(),
         events: vec![ev_missing_hash],
         receipt_hash: String::new(),
         receipt_signature_hex: String::new(),
@@ -9630,6 +9635,7 @@ for line in sys.stdin:
             trusted_pubkey_hex: None,
             allow_ephemeral: true,
             allow_unpruned: true,
+            deny_step_ups: false,
         },
     )
     .expect("verify_receipt_with_options(allow_unpruned=true) must succeed");

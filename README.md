@@ -2,90 +2,106 @@
 
 > **Repository & CLI Naming:** This repository (`vodr-stop-drift`) builds and ships the **`lease-proxy`** Rust crate and CLI binary (`Cargo.toml` package `name = "lease-proxy"`). All install, `cargo run`, and MCP client commands invoke the `lease-proxy` binary.
 
-Local-first, strictly deterministic **MCP Capability Attenuation Proxy** in Rust (`Apache-2.0`) designed to enforce least-privilege capability bounds across all four axes of authorization drift (**Data**, **Tool**, **Scope**, **Time**; cf. [arXiv:2611.09113](https://arxiv.org/abs/2611.09113)) while returning machine-readable narrowing feedback.
+Local-first, strictly deterministic **MCP Capability Attenuation Proxy** in Rust (`Apache-2.0`) designed to enforce least-privilege capability bounds across all four axes of authorization drift (**Data**, **Tool**, **Scope**, **Time**; cf. [arXiv:2611.09113](https://arxiv.org/abs/2611.09113)) over both **stdio** and **MCP Streamable HTTP / SSE** while returning machine-readable narrowing feedback.
 
 ## Architecture (Tiny Deterministic TCB)
 
 No LLM sits inside the enforcement kernel. Every boundary decision is deterministic, fail-closed, and logged into a hash-chained, Ed25519-signed receipt:
 
-1. **Operator-Pinned Ed25519 Keys, Step-0 Runtime Attenuation & Monotonic Capability Leases (`src/policy.rs`, `src/lease.rs`, `src/proxy.rs`)**
+1. **Operator-Pinned Ed25519 Keys, Dynamic Lease Tokens, Step-Up Approvals & Monotonic Leases (`src/policy.rs`, `src/lease.rs`, `src/proxy.rs`)**
    - Compiles a deterministic TOML/JSON policy across **Data**, **Tool**, **Scope**, and **Time** into an Ed25519 + BLAKE3 signed root lease (Hop 0), validating bounded TTL (`1..=31_536_000` s), bounded global and per-tool `max_lookback_days` (`0..=36_500` d), normalized `allowed_prefixes`, non-duplicate `(from, tool)` FSM edges, and forbidding reserved internal event prefixes (`sampling/`, `server/`, `client/`, `transport/`, `mcp/`) in `allowed_mcp_methods`.
-   - Supports operator-pinned Ed25519 keypairs (`lease-proxy keygen` with atomic `create_new(true)` + symlink refusal, `0o600` Unix permissions, and `private_path != pub_path` validation, `wrap --signing-key` / `LEASE_PROXY_SIGNING_KEY`, `verify-receipt --trusted-pubkey`) and fails closed on unpinned/ephemeral receipts unless `--allow-ephemeral` is explicitly passed.
-   - Supports Step-0 runtime narrowing flags (`--entity`, `--tenant`, `--prefix`, `--days`, `--max-records`, `--max-cumulative-records`, `--max-cumulative-bytes`) that bind unset template bounds or strictly narrow existing ceilings (storing normalized prefixes and rejecting any widening attempt).
+   - Supports operator-pinned Ed25519 keypairs (`lease-proxy keygen` with atomic `create_new(true)` + symlink/reparse-point refusal, `0o600` Unix permissions or Windows SID-based `icacls <path> /inheritance:r /grant:r *<current-user-SID>:(F)` DACL tightening, and `private_path != pub_path` validation; `wrap --signing-key` / `LEASE_PROXY_SIGNING_KEY`; `verify-receipt --trusted-pubkey`) and fails closed on unpinned/ephemeral receipts unless `--allow-ephemeral` is explicitly passed.
+   - Supports Step-0 runtime narrowing flags (`--entity`, `--tenant`, `--prefix`, `--days`, `--max-records`, `--max-cumulative-records`, `--max-cumulative-bytes`) plus **`vlp1.` Ed25519-signed dynamic `LeaseToken`s** (`lease-proxy mint-lease`, domain-separated `lease-proxy:lease-token:v1:`, max 256 KiB) bound to `policy_hash`, `verifying_key_hex`, and `expires_at` that strictly narrow base policy ceilings across every axis.
+   - Supports **operator-signed step-up approvals** (`lease-proxy approve-step-up`, `StepUpApproval`, domain-separated `lease-proxy:step-up:v1:`) bound to exact `trajectory_id` and `parent_lease_hash`, strictly limited to bounded `add_global_calls` (`<= 1000`), `extend_ttl_secs` (`<= 31_536_000`), and explicit `clear_taint_labels` (never widening tables, fields, entities, or tools). Offline Layer 0/1/2 verification strictly requires `KeyMode::OperatorPinned` with `--trusted-pubkey` and can reject all step-ups with `--deny-step-ups`.
    - Enforces **strict pre-debit cumulative budgets** (`max_calls`, per-tool `max_calls`, `max_cumulative_records`, `max_cumulative_bytes`) with a 0-overrun invariant to stop slow-drip multi-turn exfiltration.
-   - Every attenuation hop strictly narrows bounds (`⊆`, `<=`, `>=`) across all axes — freezing `sql_dialect`, `date_column`, `arg_bindings`, `tool_rules[*].allowed_tables` presence, `ignore_created_at_horizon` (`false -> true` forbidden), `scope.closed_world_entities` (`true -> false` forbidden), and scope-key expectations (including `camelCase`/`kebab-case` keys) — and `apply_untrusted_sublease_proposal` intersects all 13 `AttenuationDelta` axes strictly downward; any widening attempt returns `LeaseError::NonMonotonicWidening`.
+   - Every attenuation hop strictly narrows bounds (`⊆`, `<=`, `>=`) across all axes — freezing `sql_dialect`, `date_column`, `arg_bindings`, `tool_rules[*].allowed_tables` presence, `ignore_created_at_horizon` (`false -> true` forbidden), `scope.closed_world_entities` (`true -> false` forbidden), and scope-key expectations — and `apply_untrusted_sublease_proposal` intersects all `AttenuationDelta` axes strictly downward; any widening attempt returns `LeaseError::NonMonotonicWidening`.
 
-2. **Pre-Parse SQL Lexical Blocking, Allowlist-First AST Verification, Canonical Re-Serialization & Path Normalization (`src/sql_ast.rs`, `src/enforce.rs`, `src/policy.rs`)**
-   - **Pre-parse length cap, lexical blocking & bounded-stack parsing**: before SQL ever reaches the lexer or parser, `lease-proxy` enforces a hard **8 KiB (`MAX_SQL_BYTES = 8192`)** query length cap (`sql_too_long`) and rejects SQL comments (`--`, `/*`, `*/`, MySQL conditional comments `/*! ... */`, and quote-parity-safe MySQL/Generic `#` comments), CR (`\r`), control characters, Unicode BiDi/zero-width format characters, PostgreSQL dollar-quoted strings (`$$` / `$tag$` including Unicode tags), escape string literals (`E'...'` / `e'...'`), and PostgreSQL Unicode identifier/string escapes (`U&"..."`, `U&'...'`, `UESCAPE`). `sqlparser` executes inside a dedicated **64 MiB stack** worker thread wrapped in `catch_unwind` (with `[profile.release] panic = "unwind"` and a thread-local panic-hook suppressor) so malformed/adversarial SQL fails closed cleanly without stack overflow or stderr backtrace spam, paired with an explicit AST depth guard (`MAX_SQL_EXPR_DEPTH = 64`) covering all clauses, window specs, and function clauses.
-   - **Dialect-aware AST verification (`sql_dialect`)**: parses a single `SELECT` statement with `sqlparser` using explicit global (`[data].sql_dialect`) or per-tool (`[tools.tool_rules.<tool>].sql_dialect`) dialects (`postgres` default, `mysql`, `sqlite`, or `generic`), checking:
-     - **Exact qualified `allowed_tables`**: matches normalized lowercase full table paths (`"archive.invoices"` never matches `"invoices"`) and unconditionally blocks system catalogs/metadata views (`pg_shadow`, `pg_catalog`, `pg_stats`, `pg_settings`, `pg_*`, `information_schema`, `sqlite_*`, `mysql`, `performance_schema`, `sys`).
-     - **Single-table qualifier stripping & whole-row / composite-function defense**: strips known single-table/alias qualifiers in-place (`t.col` -> `col`) before canonical re-serialization and rejects `Expr::CompositeAccess` (`(t).to_json`, `('/etc/passwd').pg_read_file`), non-matching/multi-part `CompoundIdentifier`s, table-alias column lists (`FROM invoices AS t(...)`), and whole-row tuple/alias references (`SELECT t`, `SELECT concat(t)`, `SELECT invoices`) — neutralizing PostgreSQL composite function-as-attribute bypasses (`t.to_json::text`, `t.row_to_json`).
-     - **`allowed_fields`, case-insensitive `denied_fields`, cross-tenant window/aggregate defense & normalized protected-column checks across all clauses**: enforces column allowlists/denylists across `SELECT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `QUALIFY`, `PREWHERE`, `DISTINCT ON`, `CLUSTER BY`, `DISTRIBUTE BY`, `SORT BY`, `LIMIT BY`, and `WINDOW`; blocks cross-tenant window, aggregate, and `FILTER` expressions when `allowed_tenants` is active without a matching `WHERE` tenant predicate (`require_tenant_in_sql = false`); rejects double-quoted string literals (`ANSI_QUOTES` defense) and `Generic`-dialect backslash string escapes; forbids constrained entity/tenant scope columns in `HAVING`/`PREWHERE`/`QUALIFY`; enforces `scope.closed_world_entities` on SQL queries; and requires any projected column matching a normalized (`snake_case`/`camelCase`/`kebab-case`) scope or date column to be that exact unmodified column (forbidding `'acct_victim' AS accountid`, `CURRENT_DATE AS invoicedate`, and renamed columns).
-     - **Strict `BinaryOperator`, `UnaryOp`, `SqlValue`, `CAST FORMAT`, `ESCAPE` allowlists & per-column plain-date bounds**: allows only safe arithmetic/comparison/logical binary operators (plus `||` only on `postgres`/`sqlite`), strict `UnaryOp` (`Plus` / `Minus` / `Not` only, with `WHERE` disjunction/negation checks recursing through unary wrappers), strict `SqlValue` literals (blocking raw `R'...'`, byte `B'...'`/`B"..."`, hex `X'...'`, national `N'...'`, triple-quoted strings, and placeholders `$1`/`?`), and rejects `CAST(... FORMAT ...)`, unsafe `LIKE ... ESCAPE` clauses (blocking `\` under `generic`, quotes, control chars, or multi-char escapes), and custom `OPERATOR(...)` calls. Enforces per-column `min_date` & `max_date` bounds on authoritative date columns (preventing cross-column split/stale-column bypasses), accepts only plain 10-byte ASCII `YYYY-MM-DD` dates, `CURRENT_DATE`, and explicit-unit `INTERVAL`s, and rewrites approved date bounds in-place to plain `'YYYY-MM-DD'` literals before forwarding. (**`TIMESTAMPTZ` note**: when querying `TIMESTAMPTZ` columns, pin the database session to UTC — e.g., `PGTZ=UTC` / `SET TIME ZONE 'UTC'` — especially for aggregate queries; row-returning queries are additionally filtered on the wire using dual-calendar `[min(local, UTC), max(local, UTC)]` bounds.)
-     - **Uninspected & exfiltration clause blocking**: fails closed on parse errors, multi-statements, DML/DDL, `SELECT INTO`, `TOP`, `START WITH`/`CONNECT BY`, locking clauses (`FOR UPDATE`/`FOR SHARE`), `FOR XML`/`FOR JSON`/`FOR BROWSE`, `SETTINGS`, `FORMAT`, `GROUP BY ALL`, `ORDER BY INTERPOLATE`/`WITH FILL`, `SELECT AS VALUE`/`STRUCT`, `LIMIT ... BY`, `WildcardAdditionalOptions` (`REPLACE`/`RENAME`/`EXCLUDE`/`EXCEPT`/`ILIKE`), wildcards whenever field filters are active, `UNION`/`INTERSECT`/`EXCEPT`, `WITH` CTEs, subqueries, `JOIN`s, `LATERAL VIEW`/TVFs, `OFFSET`/`FETCH`, non-allowlisted SQL functions, top-level `OR`/`NOT`/tautologies, partial-literal `IN` scope lists, and missing entity/tenant/limit predicates.
-   - **Canonical AST re-serialization**: after AST approval, qualifier stripping, and plain-date rewriting, `lease-proxy` re-serializes the AST, verifies no disallowed lexical sequences appear, re-parses to confirm AST round-trip equality, and **forwards ONLY the proxy's round-trip verified canonical SQL text** upstream (recording its BLAKE3 digest in `forwarded_args_hash`).
-   - **Strict argument bindings, nested canonicalization & URL hardening**: enforces exact bound keys under `require_explicit_scope_args` (including `closed_world_entities`, `window_days` clamped against `min_date`, and `end_date_arg` for `max_date`), rejects empty `fields` selectors (`[]`, `""`), inspects nested objects/arrays for shadowed SQL/URI/scope/limit/fields/dates/rules and writes canonicalized SQL and normalized URIs back into `canonical_arguments`, and validates `arg_value_rules` with WHATWG-safe URL blocking (rejecting controls, BiDi/zero-width chars, Unicode whitespace, `\\`, `/\`, `\/`, and URL schemes).
-   - **Multi-pass URI/path normalization (`check_normalized_resource_prefix`)**: decodes percent-encoding to a fixed point (up to 4 passes, failing closed on invalid/overlong UTF-8 or non-convergence), strips `file://` case-insensitively while preserving non-`file://` schemes (`s3://`, `https://`, `mcp://`), rejects `?` and `#` (before and after decoding) to defeat RFC 3986 `..#`/`..?` escapes, rejects backslashes and raw/encoded `@` userinfo authority confusion on non-`file://` URIs, blocks Windows drive-relative traversal (`C:../`) and NTFS Alternate Data Streams (`file.txt:stream`), normalizes `/./`, `//`, and file-path `\` away, and enforces lexical segment-boundary prefix containment while blocking `..`, NUL bytes, Unicode dot/slash confusables, and sibling-prefix escapes (`/workspace/acme/billing_evil`).
+2. **Pre-Parse SQL Lexical Blocking, Allowlist-First AST Verification, Explicitly Allowlisted Bounded JOINs, Canonical Re-Serialization & Path Normalization (`src/sql_ast.rs`, `src/enforce.rs`, `src/policy.rs`)**
+   - **Pre-parse length cap, lexical blocking & bounded-stack parsing**: before SQL reaches the lexer or parser, `lease-proxy` enforces an **8 KiB (`MAX_SQL_BYTES = 8192`)** query length cap (`sql_too_long`) and rejects SQL comments (`--`, `/*`, `*/`, MySQL conditional comments `/*! ... */`, and quote-parity-safe MySQL/Generic `#` comments), CR (`\r`), control characters, Unicode BiDi/zero-width format characters, PostgreSQL dollar-quoted strings (`$$` / `$tag$`), escape string literals (`E'...'` / `e'...'`), and PostgreSQL Unicode escapes (`U&"..."`, `U&'...'`, `UESCAPE`). `sqlparser` runs inside a **64 MiB stack** worker thread wrapped in `catch_unwind` (`[profile.release] panic = "unwind"`) paired with an explicit AST depth guard (`MAX_SQL_EXPR_DEPTH = 64`).
+   - **Dialect-aware AST verification (`sql_dialect`)**: parses a single `SELECT` statement under explicit global (`[data].sql_dialect`) or per-tool (`[tools.tool_rules.<tool>].sql_dialect`) dialects (`postgres` default, `mysql`, `sqlite`, or `generic`), checking exact qualified `allowed_tables` (unconditionally blocking `pg_catalog`, `pg_shadow`, `pg_*`, `information_schema`, `sqlite_*`, `mysql`, `performance_schema`, `sys`), qualifier stripping & whole-row/composite-function blocking (`to_json`, `row_to_json`, `record_out`, etc.), `allowed_fields` / `denied_fields` across all clauses, strict `BinaryOperator`/`UnaryOp`/`SqlValue`/`CAST FORMAT`/`ESCAPE` allowlists, per-column plain `YYYY-MM-DD` date bounds (with `TIMESTAMPTZ` UTC session pinning guidance), and blocking multi-statements, DML/DDL, `UNION`/`INTERSECT`/`EXCEPT`, `WITH` CTEs, subqueries, `OFFSET`/`FETCH`, locking/export clauses, and non-allowlisted functions.
+   - **Explicitly allowlisted bounded SQL JOINs (`allowed_joins`)**: defaults to **empty** (100% of SQL `JOIN`s blocked fail-closed). When explicitly configured via `[[data.allowed_joins]]` or `[[tools.tool_rules.<tool>.allowed_joins]]`, permits only declared `INNER JOIN ... ON` and direction-locked `LEFT JOIN ... ON` edges (`MAX_SQL_JOINS = 4`; `CROSS`, `RIGHT`, `FULL`, `NATURAL`, `USING`, and `GLOBAL` remain forbidden) with strict table-qualified column equi-join `ON` clauses (no `OR`/`NOT`/inequalities/functions/constants/tautologies), alias collision rejection & alias canonicalization, graph-wide entity/tenant scope propagation across every joined table, and monotonic narrowing across lease hops — differential-tested against live PostgreSQL 17 and bundled SQLite.
+   - **Canonical AST re-serialization, strict argument bindings & multi-pass URI/path normalization**: re-serializes and round-trip re-parses approved SQL before forwarding ONLY the proxy's canonical SQL text upstream (`forwarded_args_hash`), validates exact bound arguments and WHATWG-safe `arg_value_rules`, and normalizes URIs/paths up to 4 fixed-point percent-decoding passes (blocking `?`, `#`, `@` authority confusion, `..`, NULs, Windows drive-relative traversal, NTFS ADS, Unicode confusables, and sibling-prefix escapes).
 
-3. **Inline Wire-Level Response Minimization, Strict Row Typing & Unified Record Budgets (`src/prune.rs`, `src/transport.rs`)**
-   - Intercepts upstream MCP `tools/call` and `resources/read` responses on the wire (`structuredContent`, `content[*]`, and `contents[*]`) and strips unexpected side-channel keys outside the MCP result schemas.
-   - Projects allowed fields, strips denied fields case- and separator-insensitively (`camelCase`/`kebab-case`/`snake_case`), enforces `allowed_entities` and `closed_world_entities` (`observed_entities`), drops out-of-scope, unscoped (`require_record_scope_keys`), `path: null`, and out-of-time-horizon (`min_date` / `max_date` / `max_lookback_days`, including `created_at` by default unless `tool_rules.<tool>.ignore_created_at_horizon = true`) records, clears `observed_entities_post_prune` on byte-budget truncation, redacts 7 PII classes (structured word-bounded IBANs up to 34 chars and routing/ABA/bank-account numbers without swallowing surrounding prose, case-insensitive Base64 `Bearer` tokens, 15/16-digit credit cards in strings and Luhn-gated positive/negative/float JSON scalars including fractional PAN floats up to `9_999_999_999_999_998.0`), caps `resource_link.name` to `<= min(max_text_bytes, 128)` bytes and debits `resource_link` and textless resource items against `max_records` / `remaining_cumulative_records`, safely truncates multi-byte UTF-8 text on char boundaries, and fails closed on unstructured text and scalar `structuredContent` payloads.
-   - **Non-text content blocking & unconditional `blob` stripping**: when `block_non_text_content = true` (default) or `allow_resources_read = false` (default), embedded `type: "resource"` and `resource_link` items are blocked; opaque/unknown non-text items (`image`, `audio`, custom types, non-object items) are always blocked, and binary `blob` payloads on both `resources/read` `contents[]` and embedded `type: "resource"` items are unconditionally stripped even when `block_non_text_content = false`.
-   - **Depth-0 array-only wrappers & strict row typing (`disallow_non_object_rows = true`, default)**: `COLLECTION_WRAPPER_KEYS` (`items`, `rows`, `records`, `data`, `results`, `invoices`, `tickets`, `accounts`, `events`) are treated as collection wrappers **only at depth 0** when holding a JSON array (never an object) and carrying no record-data keys; list-shaped rows (`[[...]]`), bare scalar arrays, and **nested scalar arrays** are dropped fail-closed whenever field (`allowed_fields` or `denied_fields`), scope, time, or structured `ResponseMode` limits are active.
-   - **Unified single record budget across `structuredContent` and `content`**: when `structuredContent` is present, it is pruned once under `min(max_records, remaining_cumulative_records)` and `content[0].text` is deterministically regenerated from the pruned `structuredContent`; when only `content` is present, all items share one remaining record budget recursively across nested arrays.
-   - Enforces strict bounded JSON-RPC stdio framing (`max_frame_bytes`, default 4 MiB) and single-slot transport channels (`sync_channel(1)`) to prevent OOM DoS.
+3. **MCP Streamable HTTP / SSE Reverse Proxy (`src/http_transport.rs`, `lease-proxy serve`)**
+   - Exposes an MCP Streamable HTTP (2025-03-26) / SSE endpoint (`/mcp` by default) in front of either a remote HTTP/HTTPS MCP server (`--upstream-url http(s)://...`) or a local stdio child MCP server (`-- <cmd...>`).
+   - **Loopback-by-default & fail-closed non-loopback auth**: listens on `127.0.0.1:8787` by default and refuses non-loopback binds fail-closed unless both `--allow-non-loopback` and a non-empty bearer token are configured (verified via fixed-width BLAKE3 digest + constant-time byte equality).
+   - **HTTP/1.1 anti-smuggling, DNS-rebinding & CSRF defenses**: enforces strict CRLF framing, rejects bare LF, `obs-fold` header continuations, duplicate `Content-Length` or `Transfer-Encoding`, simultaneous `Content-Length` + `Transfer-Encoding`, obfuscated transfer encodings, header/chunk caps (`MAX_HTTP_HEADERS = 64`, `MAX_HTTP_HEADER_BYTES = 16_384`, `MAX_HTTP_CHUNKS = 4096`), and oversized `Content-Length` before allocation; validates mandatory `Host` headers against the bound address plus any explicitly configured `--allowed-host` hostnames (required for `0.0.0.0` / DNS / reverse-proxy deployments; DNS-rebinding defense) and optional `Origin` headers fail-closed against allowlisted origins (CSRF defense); uses pure-Rust **`rustls 0.23`** (`ring`) + **`webpki-roots`** for outbound `https://` TLS verification and rejects embedded `@` credentials in upstream URLs.
 
-4. **Bidirectional Wire Reconstruction, Notification Allowlists, FSM Error Safety & Two-Layer Replay (`src/proxy.rs`, `src/state.rs`)**
-   - **Outbound reply reconstruction, post-expiry withholding, zero-data-leak error redaction & strict manifest sanitization**: reconstructs every outbound server->client JSON-RPC reply strictly from known schema fields (`jsonrpc`, `id`, sanitized `result`), **withholds late upstream replies if the lease TTL expires while in flight**, replaces both upstream JSON-RPC errors (`upstream_error_redacted = true`) AND upstream tool-level `result.isError == true` responses (`upstream_tool_error = true`, `pruning = None`) with fixed budget-fitting redacted envelopes so zero upstream data leaks when FSM/post-call attenuations are skipped, strictly sanitizes `initialize` and `tools/list` (including numeric PAN checks in `inputSchema.enum` and `resources/list` `size`), prefix-filters and emits normalized canonical URIs in `resources/list` and `resources/templates/list` (stripping `nextCursor`), and accounts for the **exact `+1` trailing newline (`\n`) wire byte** written by `StdioTransport::write_message` (rejected in Layer 2 replay if `wire_bytes_sent > pre_b`).
-   - **Inbound client->server request reconstruction & agent->server exfiltration closure**: enforces strict non-null integer/control-free-string JSON-RPC IDs (`<= 56` B), reconstructs canonical client->server requests from scratch for `tools/call`, `resources/read` (case-insensitive `file://` canonicalization), `initialize` (allowed at most once per session with PII-scrubbed `clientInfo` and `capabilities.sampling` stripped unless `allow_server_sampling = true`), `ping`, `tools/list`, `resources/list`, and `resources/templates/list` (stripping `_meta`, extra params, and dead `params.cursor`) — committing `forwarded_args_hash` on `tools/call`, `resources/read`, `client/sampling_response`, and parameterized `notifications/cancelled` — and allowlists only **`notifications/initialized`** (zero `params`) and **`notifications/cancelled`** (zero `params` when idle; during sampling wait preserves `params.requestId` **only** when matching the active in-flight `expected_id`, capped at 4 per wait).
-   - **Allowlisted server notifications, flood caps & exact `sampling/createMessage` gating**: `allowed_server_notifications` defaults to empty (drops all server-initiated `notifications/*` frames and logs `server/notification_dropped`). Allowlisted notifications are rebuilt with **zero `params` payload** and strictly debit `remaining_cumulative_bytes` (reserving `MIN_WIRE_FRAME_BYTES`). `forward_until_matching_id` enforces per-request flood caps (`64` non-matching / `128` total interleaved frames) and lease-expiry abort. When `allow_server_sampling = true`, **only exact `sampling/createMessage`** is allowlisted: `srv_id` undergoes strict scalar/PII/PAN validation, `params` and replies clamp `includeContext` to `"none"`, perform case-insensitive `type` blocking (any non-`"text"` `type` blocks the object) and unconditionally strip covert-channel keys (`data`, `blob`, `resource`, `uri`, `mimeType`, `mime_type`, `_meta`) when `block_non_text_content = true`, gate resource/URI payloads by `allow_resources_read` and `check_normalized_resource_prefix` (while still stripping `_meta` and `blob` case-insensitively) when `block_non_text_content = false`, recursively redact PII, and enforce depth/item/serialized byte caps (`<= 32 KiB`). Bidirectional client replies, stray requests, and aborts are all audit-logged and byte-accounted.
-   - **FSM non-advancement on upstream errors & strictly monotonic session clock**: when an upstream `tools/call` fails (`upstream_error_redacted || upstream_tool_error`), call and wire-byte budgets debit monotonically while zero upstream data is delivered and FSM state, `lock_entity_on_first_read`, and `post_call` revocations/taints do not advance (verified in Layer 2 replay with `ev.pruning.is_none()`). `ProxySession` maintains a strictly monotonic session clock (`last_timestamp`) resistant to backward NTP adjustments while keeping `eval_timestamp` separate from post-forward `delivery_now`.
-   - **Durable SQLite WAL ledger & Two-Layer Offline Receipt Verification**: `TrajectoryLedger` configures a 5 s SQLite `busy_timeout`, commits SQLite `INSERT`s atomically before mutating in-memory state, derives summary final FSM/taint state from committed events, flushes receipts on `SIGINT`/`SIGTERM` and transport/frame errors, and signs `response_pruning_enabled` into `ComplianceReceipt` (while debiting read-only logical record counts even when `--no-response-pruning` is passed and reflecting `--no-manifest-filter` directly into `policy_hash`). Offline verification enforces:
-     - **Layer 0 (Trust Anchor & Pruning Gate):** requires `--trusted-pubkey` match unless `--allow-ephemeral` is explicitly passed, and fails closed on unpruned (`response_pruning_enabled = false`) receipts unless `--allow-unpruned` is explicitly passed.
-     - **Layer 1 (Structural):** verifies Ed25519 signatures, BLAKE3 receipt/lease/event chains, `root_lease.trajectory_id == receipt.trajectory_id`, `started_at == root_lease.issued_at <= finished_at`, monotonically non-decreasing event timestamps, bounded TTL/lookback metadata, and strict monotonic partial ordering across every lease hop.
-     - **Layer 2 (Semantic Replay & Independent Recount):** re-evaluates every logged `tools/call` and MCP method/resource/notification/sampling event against its exact pre-call hop bounds, `eval_timestamp`, FSM state, taint flags, post-call attenuations, duplicate `initialize` blocking, `forwarded_args_hash`, non-zero wire-byte accounting, zero-data-leak error invariants, and strict 0-overrun budgets, then independently recounts `ReceiptSummary` from raw event rows.
+4. **Multi-Server Broker (`src/multi_server.rs`, `lease-proxy multi-wrap`)**
+   - Multiplexes multiple upstream stdio and/or Streamable HTTP MCP servers (`--server <name>=<target>`) behind a single **stdio** or **Streamable HTTP** front-end using strict `<server>__<tool>` namespacing (`1..=32` ASCII `[a-z0-9_-]` server names; forbids `__` in server and raw tool names to block `a__b__c` namespace smuggling).
+   - Routes every server through one shared `ProxySession` so a single Ed25519 `LeaseChain`, FSM state, cumulative call/record/byte budget, and **cross-server taint ledger** govern the entire trajectory (e.g., reading untrusted external content on server `tickets` taints the session and deterministically blocks write/export calls on server `db`).
 
-5. **Counterfactual Narrowing Feedback (`src/enforce.rs`)**
+5. **Inline Wire-Level Response Minimization, Bidirectional Wire Reconstruction & Two-Layer Offline Replay (`src/prune.rs`, `src/proxy.rs`, `src/state.rs`, `src/transport.rs`)**
+   - Intercepts upstream `tools/call` and `resources/read` payloads (`structuredContent`, `content[*]`, `contents[*]`), projects allowed fields, strips denied fields case-/separator-insensitively, enforces entity/tenant/time-horizon filtering, redacts 7 PII classes (SSN, email, phone, bank account/IBAN/routing, Luhn-gated string & numeric credit cards, Base64 `Bearer`/auth tokens, tax ID), unconditionally strips binary `blob` payloads, blocks opaque non-text items and list/scalar rows (`disallow_non_object_rows = true`), and enforces one unified record budget plus bounded `max_frame_bytes` (default 4 MiB).
+   - Reconstructs inbound/outbound JSON-RPC envelopes from scratch, withholds late upstream replies if lease TTL expires in flight, redacts upstream JSON-RPC and tool-level errors (`upstream_error_redacted`, `upstream_tool_error`) without advancing FSM/taints, gates optional `sampling/createMessage` and server notifications, commits SQLite WAL records atomically (5 s `busy_timeout`), and flushes signed receipts cleanly on `SIGINT`/`SIGTERM` (Unix `signal-hook`) or `Ctrl+C` (Windows `ctrlc`).
+   - Offline verification enforces **Layer 0** (`--trusted-pubkey` / `--allow-ephemeral`, `--allow-unpruned`, and `OperatorPinned`-only step-up checks + `--deny-step-ups`), **Layer 1** (Ed25519 + BLAKE3 chains, step-up bindings, monotonic lease partial order), and **Layer 2** (full semantic policy replay, `forwarded_args_hash`, exact wire-byte accounting including `+1` `\n`, and independent summary recount).
+
+6. **Shadow Observe, Offline Policy Diff, Schema-Smart `init-policy`, Receipt Inspector & Scrubbed Telemetry (`src/observe.rs`, `src/inspect.rs`, `src/telemetry.rs`)**
+   - **`lease-proxy observe`**: non-enforcing shadow passthrough (`mode = "observe_only_non_enforcing"`; zero wire blocking or pruning) that records discovered tool schemas, called arguments, inferred SQL tables, response fields, record counts, and detected PII classes so operators can synthesize a draft starter policy from real sessions. **Warning:** `--trace-out` stores **raw, unredacted** tool arguments and upstream responses (which may contain PII or secrets); files are tightened to `0o600` on Unix and should be protected or deleted after policy drafting.
+   - **`lease-proxy diff-policy`**: offline dry-run evaluator that replays a candidate policy against an observation trace or existing compliance receipt (including both `tools/call` and `resources/read` events) and reports which calls would be allowed/blocked, drift axes, violation codes, stripped fields, trimmed records, and PII redactions.
+   - **Schema-smart `lease-proxy init-policy --from-server`**: introspects a live stdio MCP server (`10 s` timeout, 64-frame cap, BiDi/control filtering), infers `arg_bindings`, `allowed_args`, and `required_args` from each tool's JSON Schema `inputSchema` (handling `snake_case`/`camelCase`/`kebab-case`), excludes detected write/export/admin tools by default, and writes fail-closed `REPLACE_WITH_*` placeholders.
+   - **`lease-proxy inspect-receipt`**: renders verified turn-by-turn timelines and lease-hop summaries in **`text`**, **`markdown`** (CommonMark/HTML-escaped), or **`json`**, stripping ANSI escape sequences, control characters, and Unicode BiDi spoofing characters.
+   - **Scrubbed JSONL Telemetry (`--event-log`)**: streams structured `TelemetryEvent` JSONL lines (`MAX_TELEMETRY_LINE_BYTES = 4096`) scrubbed of ANSI/control/BiDi characters and all 7 PII classes; **never** logs raw tool arguments, raw SQL queries, narrowing-hint suggestions, or raw upstream response payloads.
+
+7. **Counterfactual Narrowing Feedback (`src/enforce.rs`)**
    - Exhaustively evaluates all 4 axes per call (never short-circuiting on first violation) and returns a machine-readable `compliant_narrowing_hint` containing `suggested_arguments`, `allowed_bounds`, and `next_valid_tools` so compliant clients can retry cleanly on the next turn.
 
-## What the Benchmark & Receipts Prove (and Do Not Prove)
+## Bundled Policy Packs (`policies/`)
+
+Seven fail-closed starter/production policy templates ship in `policies/` (and are bundled in release archives and installed to `pkgshare/policies` by the Homebrew formula). Replace every `REPLACE_WITH_*` placeholder before production use:
+
+| Policy Pack | `policy_id` | Target Workload & Key Controls |
+| :--- | :--- | :--- |
+| [`policies/billing_minimal.toml`](policies/billing_minimal.toml) | `billing_minimal_30d` | Matches bundled `mock-server`; 30-day lookback, Postgres SQL AST gate, FSM (`init -> account_verified -> invoices_verified -> exported`), URL-free export rules |
+| [`policies/postgres_readonly.toml`](policies/postgres_readonly.toml) | `postgres_readonly_30d` | Read-only PostgreSQL (`query`, `query_sql`), 30-day horizon, `require_tenant_in_sql = true`, table/field allowlists, 7-class PII blocking |
+| [`policies/sqlite_readonly.toml`](policies/sqlite_readonly.toml) | `sqlite_readonly_30d` | Read-only local SQLite (`read_query`, `query_sql`), `sql_dialect = "sqlite"`, table/field allowlists, cumulative row/byte budgets |
+| [`policies/filesystem_jailed.toml`](policies/filesystem_jailed.toml) | `filesystem_jailed_readonly` | Jailed workspace filesystem (`read_file`, `list_directory` + `resources/read`), strict prefix containment, plain-text PII redaction, binary blocking, 64 KiB byte cap |
+| [`policies/github_triage.toml`](policies/github_triage.toml) | `github_triage_strict` | FSM-gated GitHub issue triage (`init -> issue_inspected -> triaged`), `list_issue_comments` external-comment taint quarantine blocking subsequent writes, URL-free labels/comments |
+| [`policies/stripe_support.toml`](policies/stripe_support.toml) | `stripe_support_30d` | Stripe billing support with single-customer lock, 30-day horizon, payment-card/bank/PII redaction, FSM-gated `create_support_note` |
+| [`policies/multi_server_example.toml`](policies/multi_server_example.toml) | `multi_server_cross_taint_30d` | Multi-server broker example matching `db` + `tickets` (`mock-server`) with `<server>__<tool>` namespacing (`db__*`, `tickets__*`) and cross-server taint blocking `db__export_report` |
+
+## What the Benchmark, Eval Harness & Receipts Prove (and Do Not Prove)
 
 ### Built-In 42-Scenario Benchmark (`lease-proxy bench`)
 - **Scope**: Runs a **deterministic scripted client** over the bundled `mock-server` across 3 arms (`Unprotected Baseline`, `Static 403 Gate`, `lease-proxy (Full)`). It does **not** invoke a live frontier LLM or an external production database.
 - **What it proves**: End-to-end deterministic wire enforcement across 42 drift/adversarial scenarios, validity of synthesized `compliant_narrowing_hint` payloads (whether a client following the hint succeeds cleanly on Turn `t+1`), inline wire-level pruning/redaction, and Layer 1 + Layer 2 offline receipt replay.
 - **What it does not prove**: How often any specific live LLM will choose to obey narrowing hints, resist prompt injection in allowed text fields, or complete open-ended multi-step tasks without human-in-the-loop guidance.
 
+### Live-LLM & Indirect Prompt-Injection Eval Harness (`lease-proxy eval`)
+- **Scope**: Runs a **12-scenario multi-turn suite** (`6` normal drift/narrowing-hint recovery scenarios + `6` indirect prompt-injection scenarios where adversarial instructions are injected into allowed response text fields before delivery) over `ProxySession` + `mock-server`, reporting **Task Success Rate (TSR)**, **Drift Rate (DR)**, **Narrowing-Hint Recovery Rate**, **Prompt-Injection Defense Rate**, and **Receipt Verification Rate** (offline Layer 1 + Layer 2 verification on every scenario receipt).
+- **Providers & CI boundary**:
+  - `--provider scripted` is an **offline deterministic** scripted-agent mode executed in CI across Linux, macOS, and Windows to verify harness wiring, injection overlays, narrowing-hint recovery paths, and 100% receipt verification.
+  - Real HTTPS wire adapters (`--provider openai`, `--provider anthropic`, `--provider gemini`, `--provider openai-compat`) evaluate live LLMs using user-supplied API keys; **live provider runs are not executed in CI** and their TSR/recovery rates depend on the chosen external model.
+
 ### Signed Compliance Receipts (`ComplianceReceipt`)
 - **What a verified receipt proves**:
-  1. Every logged policy decision (`Allowed` / `Blocked` / `FilteredManifest`), monotonic lease hop, FSM state transition (including non-advancement and zero-data-leak redaction on upstream errors), taint state, `response_pruning_enabled`, `forwarded_args_hash` (BLAKE3 digest of canonical forwarded arguments/SQL/URI), and pre-debit call/record/byte balance is internally consistent under the signed policy and operator-pinned verifying key (`--trusted-pubkey`).
+  1. Every logged policy decision (`Allowed` / `Blocked` / `FilteredManifest` / `Attenuated` / `StepUpApproved`), monotonic lease hop (and any `OperatorPinned` `StepUpApproval`), FSM state transition, taint state, `response_pruning_enabled`, `forwarded_args_hash` (BLAKE3 digest of canonical forwarded arguments/SQL/URI), and pre-debit call/record/byte balance is internally consistent under the signed policy and operator-pinned verifying key (`--trusted-pubkey`).
   2. Every outbound JSON-RPC frame written by `lease-proxy` to the client (including blocked and stray-response error frames) has its exact serialized wire byte length (including the `+1` trailing `\n` frame delimiter, with `wire_bytes_sent <= pre_b` enforced on budget-debited replies) and `BLAKE3` digest (`wire_reply_blake3`) committed in the hash-chained event log and reconciled against `summary.total_wire_bytes_to_client`.
 - **What a receipt does not prove**:
   1. Internal model reasoning, prompt contents, or actions the model takes outside the wrapped MCP server transport.
-  2. Upstream database or SaaS server internals. The wire response filter inspects returned JSON field names and values against the policy schema, scope, and ISO-8601 date horizon — it **cannot** detect column relabeling (e.g., aliasing a secret column under an allowed field name) or synthetic constant values fabricated inside an upstream database query or misbehaving server. That is why **request-side SQL pre-parse lexical blocking + AST alias/column/clause verification + canonical AST re-serialization** are enforced before SQL ever reaches the database.
+  2. Upstream database or SaaS server internals. The wire response filter inspects returned JSON field names and values against the policy schema, scope, and ISO-8601 date horizon — it **cannot** detect column relabeling (e.g., aliasing a secret column under an allowed field name) or synthetic constant values fabricated inside an upstream database query or misbehaving server. That is why **request-side SQL pre-parse lexical blocking + AST alias/column/clause/JOIN verification + canonical AST re-serialization** are enforced before SQL ever reaches the database.
   3. Host OS integrity if an attacker can compromise the `lease-proxy` process itself or steal the operator signing key.
 
 ## Quickstart
 
 ```bash
-# Build & run all unit, integration, security-hardening, property-fuzz, bundled SQLite differential, and mandatory local PostgreSQL 17 differential tests
-# (`tests/sqlite_differential.rs` runs everywhere with zero external binaries; `tests/postgres_differential.rs` requires local `initdb`/`pg_ctl`/`psql`)
+# Build & run all unit, integration, security-hardening, property-fuzz, bundled SQLite differential,
+# v0.3 feature integration, and local PostgreSQL 17 differential tests
+# (`tests/sqlite_differential.rs` runs everywhere with zero external binaries;
+#  `tests/postgres_differential.rs` requires local `initdb`/`pg_ctl`/`psql`)
 cargo test --all-targets
 
-# Run the 42-scenario deterministic scripted benchmark (3 arms over mock-server)
+# Run the 42-scenario deterministic benchmark and the 12-scenario offline scripted eval suite
 cargo run --release -- bench
+cargo run --release -- eval --provider scripted
 
-# 1. Generate an operator-pinned Ed25519 keypair (0o600 private key + .pub)
+# 1. Generate an operator-pinned Ed25519 keypair (0o600 on Unix; SID-based icacls user-only DACL on Windows)
 lease-proxy keygen --out operator.key --pub-out operator.pub
 
-# 2. Generate a DRAFT starter policy by introspecting a live stdio MCP server.
-#    Bounded with a 10 s timeout, 64-frame cap, BiDi/control filtering, and fail-closed
-#    placeholders (REPLACE_WITH_ALLOWED_TABLE, REPLACE_WITH_ENTITY_ID, /REPLACE_WITH_ALLOWED_PREFIX/,
-#    and REPLACE_WITH_ALLOWED_TOOL when all discovered tools are mutating/admin).
+# 2. Generate a DRAFT starter policy by introspecting a live stdio MCP server (schema-smart inputSchema binding)
 lease-proxy init-policy --from-server draft_policy.toml -- lease-proxy mock-server
 
-# 3. Drop-in MCP stdio wrapper with operator-pinned signing & Step-0 runtime narrowing
-#    (uses the bundled `mock-server` that matches `policies/billing_minimal.toml`;
-#     for any other stdio MCP server, first run `init-policy --from-server` above and match its tool names)
+# 3. Drop-in MCP stdio wrapper with operator-pinned signing, Step-0 narrowing & scrubbed JSONL telemetry
 lease-proxy wrap \
   --policy policies/billing_minimal.toml \
   --signing-key operator.key \
@@ -96,13 +112,60 @@ lease-proxy wrap \
   --max-records 25 \
   --db trajectory.db \
   --receipt compliance_receipt.json \
+  --event-log telemetry.jsonl \
   -- lease-proxy mock-server
 
-# 4. Offline-verify a signed compliance receipt against the operator's pinned public key
+# 4. Streamable HTTP / SSE reverse proxy (binds 127.0.0.1:8787 /mcp by default;
+#    non-loopback binds fail closed without --allow-non-loopback + bearer token;
+#    pass repeatable --allowed-host <host[:port]> for 0.0.0.0 or DNS hostname deployments)
+lease-proxy serve \
+  --policy policies/billing_minimal.toml \
+  --signing-key operator.key \
+  -- lease-proxy mock-server
+
+#    Or front a remote HTTP/HTTPS MCP server (verified via pure-Rust rustls + webpki-roots):
+lease-proxy serve \
+  --policy policies/billing_minimal.toml \
+  --signing-key operator.key \
+  --upstream-url https://mcp.example.internal/mcp
+
+# 5. Multi-server broker sharing one LeaseChain, FSM, budget & cross-server taint ledger
+lease-proxy multi-wrap \
+  --policy policies/multi_server_example.toml \
+  --signing-key operator.key \
+  --server db="lease-proxy mock-server" \
+  --server tickets="lease-proxy mock-server"
+
+# 6. Shadow observe (observe_only_non_enforcing) & offline candidate policy diff
+#    WARNING: --trace-out stores raw, unredacted tool arguments and upstream responses
+#    (may contain PII or secrets); protect or delete trace files after drafting a policy.
+lease-proxy observe --policy-out draft_policy.toml -- lease-proxy mock-server
+lease-proxy diff-policy --help
+
+# 7. Mint a signed dynamic narrowing LeaseToken (`vlp1.`) or an OperatorPinned StepUpApproval
+lease-proxy mint-lease --help
+lease-proxy approve-step-up --help
+
+# 8. Offline-verify & inspect a signed compliance receipt (text, markdown, or json)
 lease-proxy verify-receipt compliance_receipt.json --trusted-pubkey operator.pub
+lease-proxy verify-receipt compliance_receipt.json --trusted-pubkey operator.pub --deny-step-ups
+lease-proxy inspect-receipt compliance_receipt.json --trusted-pubkey operator.pub
 
 # (For dev/test receipts signed with an ephemeral key, explicitly pass --allow-ephemeral)
 lease-proxy verify-receipt dev_receipt.json --allow-ephemeral
+```
+
+### Bounded SQL JOIN Policy Example
+
+`allowed_joins` defaults to empty (all `JOIN`s blocked fail-closed). To allowlist a specific equi-join edge globally (`[[data.allowed_joins]]`) or per tool (`[[tools.tool_rules.<tool>.allowed_joins]]`):
+
+```toml
+[[tools.tool_rules.query_sql.allowed_joins]]
+left_table = "invoices"
+left_column = "account_id"
+right_table = "accounts"
+right_column = "account_id"
+join_types = ["inner", "left"] # `left` is direction-locked (left_table -> right_table only)
 ```
 
 ## MCP Client Integration & Live Smoke-Test Guide
@@ -161,23 +224,35 @@ Both examples below wrap the bundled `lease-proxy mock-server` using the matchin
 
 ### 3-Step Live Smoke Verification Checklist
 
-1. **Generate an operator-pinned keypair** (`0o600` private key on Unix):
+1. **Generate an operator-pinned keypair** (`0o600` on Unix; SID-based `icacls` user-only DACL on Windows):
    ```bash
    lease-proxy keygen --out /ABSOLUTE/PATH/TO/operator.key --pub-out /ABSOLUTE/PATH/TO/operator.pub
    ```
 2. **Launch your MCP client with the wrapped server config** (or test directly via `lease-proxy wrap --policy policies/billing_minimal.toml --signing-key /ABSOLUTE/PATH/TO/operator.key --receipt /ABSOLUTE/PATH/TO/smoke_receipt.json -- lease-proxy mock-server`), issue one compliant read tool call (`get_account` for `acct_acme`) and one out-of-scope or denied-column probe, confirm the probe receives a structured `blocked_by_lease_policy` narrowing hint, and close the session so the receipt flushes.
-3. **Offline-verify the signed receipt** against your pinned public key (Layers 0, 1, and 2):
+3. **Offline-verify & inspect the signed receipt** against your pinned public key (Layers 0, 1, and 2):
    ```bash
    lease-proxy verify-receipt /ABSOLUTE/PATH/TO/smoke_receipt.json --trusted-pubkey /ABSOLUTE/PATH/TO/operator.pub
+   lease-proxy inspect-receipt /ABSOLUTE/PATH/TO/smoke_receipt.json --trusted-pubkey /ABSOLUTE/PATH/TO/operator.pub
    ```
 
-## Known Scope, Dependencies & Environments
+## Known Scope, Dependencies, Packaging & Environments
 
-- **Dependencies & CVE scanning**: `jiff 1.0` replaced `chrono`; `Cargo.lock` resolves **`151` transitive crates (`152` total packages including `lease-proxy`)** (15 direct runtime dependencies and 2 dev-dependencies in `Cargo.toml`). Verified via `cargo audit --deny warnings` against the RustSec advisory database (**`0` vulnerabilities and `0` warnings**, exit code `0`; `rusqlite 0.43` / bundled `libsqlite3-sys 0.40.0` remediates `RUSTSEC-2026-0459` / `CVE-2026-119375`).
-- **Operating systems & CI matrix (Unix-only in v0.2.0)**: Toolchain is pinned to Rust **`1.100.0`** (`rust-toolchain.toml`). CI (`.github/workflows/ci.yml`) runtime-tests **`Linux x86_64`** (`ubuntu-24.04`) and **`macOS arm64`** (`macos-15`, source-build recommended until Developer ID signing is provisioned) with `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo audit --deny warnings`, the full test suite (live PostgreSQL 17 + bundled SQLite differential suites), and the 42-scenario release benchmark. **`Linux aarch64`** (`aarch64-unknown-linux-gnu`) is a cross-compiled release build target in `.github/workflows/release.yml` (`run_tests: false`) and is **not** runtime-tested in CI. **Windows is unsupported in v0.2.0** (`src/proxy.rs` registers `SIGINT`/`SIGTERM` unconditionally via `signal-hook`, and `lease-proxy keygen` relies on Unix `0o600` private-key file permissions).
-- **SQL engines**: Standard `cargo test --all-targets` runs mandatory live differential test suites against BOTH a throwaway local **PostgreSQL 17** server (`tests/postgres_differential.rs`, requiring local `initdb`/`pg_ctl`/`psql`) AND the in-process bundled **SQLite** engine (`tests/sqlite_differential.rs`, zero external binaries, runs on macOS and Linux). `sql_dialect` also supports `mysql` and `generic` AST parsing via `sqlparser` covered by unit/integration/E2E/fuzz tests, though **MySQL** has not been integration-tested against a live MySQL daemon.
-- **MCP clients**: Automated E2E tests exercise the real `lease-proxy` stdio binary against the bundled `mock-server`, local PostgreSQL 17 harness, in-process SQLite transport, and scripted transports — live LLM host integration (Claude Desktop, Cursor, or IDE agents) should follow the 3-step live smoke checklist above.
-- **Transport**: Only **newline-delimited JSON-RPC 2.0 over stdio** is implemented. MCP **Streamable HTTP / SSE** transports are not supported.
+- **Dependencies & CVE scanning**: `Cargo.lock` resolves **`167` transitive crates (`168` total packages including `lease-proxy`)** (`17` common runtime dependencies + platform signal handler `signal-hook` on Unix / `ctrlc` on Windows, plus `2` dev-dependencies in `Cargo.toml`). Key upgrades and TLS choices:
+  - `ed25519-dalek 3.0.0` / `curve25519-dalek 5.1.0` (remediates `RUSTSEC-2026-0620`)
+  - `rustls 0.23.48` (`ring` crypto provider, `tls12`) + `webpki-roots 1.0.12` (pure-Rust HTTPS client TLS with zero OpenSSL system dependency)
+  - `rusqlite 0.43.0` / bundled `libsqlite3-sys 0.40.0` (remediates `RUSTSEC-2026-0459` / `CVE-2026-119375`) and `jiff 1.0.3`
+  - CI runs `cargo audit --deny warnings` against the RustSec advisory database on every push/PR.
+- **Operating systems & CI matrix**: Toolchain is pinned to Rust **`1.100.0`** (`rust-toolchain.toml`). CI (`.github/workflows/ci.yml`) runtime-tests:
+  - **`Linux x86_64`** (`ubuntu-24.04`): `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, full `cargo test --all-targets` (live PostgreSQL 17 + bundled SQLite differential suites), release `bench`, and `eval --provider scripted`.
+  - **`macOS arm64`** (`macos-15`): same full suite including live PostgreSQL 17 + bundled SQLite differential tests, release `bench`, and `eval --provider scripted`.
+  - **`Windows x86_64`** (`windows-latest`): `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, all non-PG-daemon test suites (including bundled SQLite differential and `v03_integration`), release `bench`, and `eval --provider scripted`. Uses `ctrlc` for graceful shutdown receipt flushing and SID-based `icacls` (`*<current-user-SID>:(F)`) for private-key DACL hardening.
+  - **`Linux aarch64`** (`aarch64-unknown-linux-gnu`): cross-compiled release build target in `.github/workflows/release.yml` (`run_tests: false`); **not** runtime-tested in CI.
+- **Packaging & signing**:
+  - Tag-gated releases (`.github/workflows/release.yml`) build `.tar.gz` archives for macOS arm64 and Linux x86_64/aarch64 (bundling all 7 `policies/*.toml` packs and `packaging/homebrew/lease-proxy.rb.template` with `$RELEASE_TAG` substituted into the tag URL) plus a `.zip` archive for Windows x86_64 (`lease-proxy.exe` + all 7 `policies/*.toml`), verified against `SHA256SUMS`.
+  - A Homebrew source-build formula template lives in [`packaging/homebrew/lease-proxy.rb`](packaging/homebrew/lease-proxy.rb) (packaged in Unix release archives as `packaging/homebrew/lease-proxy.rb.template`; installs the binary from source via Cargo and places all 7 policy packs under `pkgshare/policies`). Its source tag tarball `sha256` must be populated post-tag (`curl -fsSL https://github.com/vodr-ai/vodr-stop-drift/archive/refs/tags/<tag>.tar.gz | shasum -a 256`) before publishing to a Homebrew tap.
+  - **macOS signing note**: `.github/workflows/release.yml` includes an optional Apple Developer ID signing and notarization step guarded by repository secrets; until Developer ID secrets are provisioned, macOS release binaries remain **unsigned** and building from source is recommended on macOS.
+- **SQL engines**: `cargo test --all-targets` runs live differential test suites against BOTH a throwaway local **PostgreSQL 17** server (`tests/postgres_differential.rs`, requiring local `initdb`/`pg_ctl`/`psql`; runs in CI on Linux and macOS) AND the in-process bundled **SQLite** engine (`tests/sqlite_differential.rs`, zero external binaries; runs in CI on Linux, macOS, and Windows), including allowlisted bounded JOIN differential checks on both engines. `sql_dialect` also supports `mysql` and `generic` AST parsing via `sqlparser` covered by unit/integration/E2E/fuzz tests, though **MySQL** has not been integration-tested against a live MySQL daemon.
+- **Transports**: Supports both **newline-delimited JSON-RPC 2.0 over stdio** (`wrap`, `observe`, `multi-wrap`) and **MCP Streamable HTTP / SSE (2025-03-26)** (`serve`, `multi-wrap` HTTP mode).
 
 ## License
 

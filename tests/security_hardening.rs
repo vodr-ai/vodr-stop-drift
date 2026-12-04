@@ -21,9 +21,9 @@ use lease_proxy::transport::{JsonRpcTransport, StdioTransport};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -311,6 +311,9 @@ fn verified_04_stdio_transport_bounded_frame_stops_oom_no_newline() {
 #[cfg(unix)]
 #[test]
 fn verified_05_sigterm_flushes_receipt_and_reaps_child() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+
     let dir = tempdir().unwrap();
     let receipt_path = dir.path().join("sigterm_audit.json");
     let priv_key = dir.path().join("op.key");
@@ -370,6 +373,7 @@ fn verified_05_sigterm_flushes_receipt_and_reaps_child() {
             trusted_pubkey_hex: Some(vk_hex),
             allow_ephemeral: false,
             allow_unpruned: false,
+            deny_step_ups: false,
         },
     )
     .expect("SIGTERM receipt must verify against pinned pubkey");
@@ -760,6 +764,7 @@ fn verified_13_layer2_replay_catches_rogue_resource_read_and_missing_global_debi
             ..Default::default()
         },
         lease_chain: chain.hops().to_vec(),
+        step_up_approvals: Vec::new(),
         events: vec![ev],
         receipt_hash: String::new(),
         receipt_signature_hex: String::new(),
@@ -852,6 +857,7 @@ fn verified_13_layer2_replay_catches_rogue_resource_read_and_missing_global_debi
             ..Default::default()
         },
         lease_chain: chain_b.hops().to_vec(),
+        step_up_approvals: Vec::new(),
         events: vec![ev_b],
         receipt_hash: String::new(),
         receipt_signature_hex: String::new(),
@@ -904,6 +910,7 @@ fn verified_14_forged_key_rejected_by_trusted_pubkey_and_ephemeral_cli_rejected(
             ..Default::default()
         },
         lease_chain: chain.hops().to_vec(),
+        step_up_approvals: Vec::new(),
         events: vec![],
         receipt_hash: String::new(),
         receipt_signature_hex: String::new(),
@@ -1474,6 +1481,7 @@ fn finding_p0_09_forged_operator_pinned_receipt_bypasses_default_verify() {
             ..Default::default()
         },
         lease_chain: chain.hops().to_vec(),
+        step_up_approvals: Vec::new(),
         events: vec![],
         receipt_hash: String::new(),
         receipt_signature_hex: String::new(),
@@ -1493,6 +1501,7 @@ fn finding_p0_09_forged_operator_pinned_receipt_bypasses_default_verify() {
             trusted_pubkey_hex: None,
             allow_ephemeral: false,
             allow_unpruned: false,
+            deny_step_ups: false,
         },
     );
     assert!(
@@ -1840,6 +1849,7 @@ fn finding_p1_06_layer2_missing_tool_call_debit_mcp_method_and_monotonic_gaps() 
             ..Default::default()
         },
         lease_chain: chain.hops().to_vec(),
+        step_up_approvals: Vec::new(),
         events: vec![ev],
         receipt_hash: String::new(),
         receipt_signature_hex: String::new(),
@@ -1904,6 +1914,7 @@ fn finding_p1_06_layer2_missing_tool_call_debit_mcp_method_and_monotonic_gaps() 
             ..Default::default()
         },
         lease_chain: chain.hops().to_vec(),
+        step_up_approvals: Vec::new(),
         events: vec![ev_m],
         receipt_hash: String::new(),
         receipt_signature_hex: String::new(),

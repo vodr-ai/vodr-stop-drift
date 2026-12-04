@@ -793,6 +793,7 @@ fn layer2_semantic_replay_catches_rogue_signed_receipt_allowing_drifting_call() 
         verifying_key_hex: chain.verifying_key_hex(),
         summary,
         lease_chain: chain.hops().to_vec(),
+        step_up_approvals: Vec::new(),
         events: vec![ev],
         receipt_hash: String::new(),
         receipt_signature_hex: String::new(),
@@ -810,6 +811,7 @@ fn layer2_semantic_replay_catches_rogue_signed_receipt_allowing_drifting_call() 
             trusted_pubkey_hex: None,
             allow_ephemeral: false,
             allow_unpruned: false,
+            deny_step_ups: false,
         },
     )
     .expect_err("strict verify must reject ephemeral receipt without --allow-ephemeral");

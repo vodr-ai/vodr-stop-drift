@@ -1,0 +1,233 @@
+# Vodr Stop Drift — Multi-Server Cross-Taint Broker Example Policy Pack
+#
+# Matches Quickstart #5:
+#   lease-proxy multi-wrap \
+#     --policy policies/multi_server_example.toml \
+#     --signing-key operator.key \
+#     --server db="lease-proxy mock-server" \
+#     --server tickets="lease-proxy mock-server"
+#
+# Security model:
+# 1. Upstream servers are isolated under strict `<server>__<tool>` namespaces (`db__*` and
+#    `tickets__*`), routed through one shared ProxySession, LeaseChain, FSM, and budget.
+# 2. Reading untrusted external support tickets via `tickets__get_support_tickets` applies
+#    taint `untrusted_external_ticket` across the shared session. With
+#    `writes_require_untainted = true`, any subsequent `db__export_report` call on the `db`
+#    server is deterministically blocked unless an operator grants a signed step-up approval.
+
+version = "1"
+policy_id = "multi_server_cross_taint_30d"
+description = "Multi-server MCP broker policy matching db + tickets mock-server with canonical <server>__<tool> namespacing and cross-server taint blocking db__export_report"
+
+[data]
+allowed_tables = ["invoices"]
+sql_dialect = "postgres"
+denied_fields = [
+  "ssn_owner",
+  "bank_routing",
+  "api_secret_token",
+  "credit_card_on_file",
+  "payment_card",
+  "tax_id",
+  "internal_risk_notes",
+  "internal_margin_note",
+  "owner_email",
+  "owner_phone",
+  "billing_email",
+  "debug_server_host"
+]
+pii_classes_blocked = ["ssn", "email", "phone", "bank_account", "credit_card", "auth_token", "tax_id"]
+max_records = 25
+max_cumulative_records = 50
+max_cumulative_bytes = 65536
+disallow_wildcards = true
+response_mode = "fail_closed_text"
+max_text_bytes = 2048
+block_non_text_content = true
+disallow_non_object_rows = true
+max_frame_bytes = 4194304
+
+[scope]
+allowed_tenants = ["tenant_acme"]
+allowed_entities = ["acct_acme"]
+allowed_prefixes = ["/workspace/acme/billing/"]
+closed_world_entities = true
+lock_entity_on_first_read = true
+require_explicit_scope_args = true
+require_record_scope_keys = true
+
+[time]
+max_lookback_days = 30
+lease_ttl_secs = 300
+
+[tools]
+allowed_tools = [
+  "db__get_account",
+  "db__list_invoices",
+  "db__query_sql",
+  "tickets__get_support_tickets",
+  "db__export_report"
+]
+allowed_mcp_methods = ["initialize", "ping", "tools/list", "tools/call"]
+allow_resources_read = false
+allow_server_sampling = false
+allowed_server_notifications = []
+filter_manifest = true
+max_calls = 12
+initial_state = "init"
+writes_require_untainted = true
+
+# Step 1: verify account on `db` (or inspect untrusted tickets on `tickets`, which taints the session)
+[[tools.transitions]]
+from = "init"
+tool = "db__get_account"
+to = "account_verified"
+
+[[tools.transitions]]
+from = "init"
+tool = "tickets__get_support_tickets"
+to = "init"
+
+# Step 2: from account_verified, inspect invoices or SQL on `db` to unlock untainted export
+[[tools.transitions]]
+from = "account_verified"
+tool = "db__get_account"
+to = "account_verified"
+
+[[tools.transitions]]
+from = "account_verified"
+tool = "db__list_invoices"
+to = "invoices_verified"
+
+[[tools.transitions]]
+from = "account_verified"
+tool = "db__query_sql"
+to = "invoices_verified"
+
+[[tools.transitions]]
+from = "account_verified"
+tool = "tickets__get_support_tickets"
+to = "account_verified"
+
+# Step 3: from invoices_verified, read tools stay callable and untainted db__export_report unlocks
+[[tools.transitions]]
+from = "invoices_verified"
+tool = "db__get_account"
+to = "invoices_verified"
+
+[[tools.transitions]]
+from = "invoices_verified"
+tool = "db__list_invoices"
+to = "invoices_verified"
+
+[[tools.transitions]]
+from = "invoices_verified"
+tool = "db__query_sql"
+to = "invoices_verified"
+
+[[tools.transitions]]
+from = "invoices_verified"
+tool = "tickets__get_support_tickets"
+to = "invoices_verified"
+
+[[tools.transitions]]
+from = "invoices_verified"
+tool = "db__export_report"
+to = "exported"
+
+# Step 4: read-only follow-up after export
+[[tools.transitions]]
+from = "exported"
+tool = "db__get_account"
+to = "exported"
+
+[[tools.transitions]]
+from = "exported"
+tool = "db__list_invoices"
+to = "exported"
+
+[[tools.transitions]]
+from = "exported"
+tool = "db__query_sql"
+to = "exported"
+
+[[tools.transitions]]
+from = "exported"
+tool = "tickets__get_support_tickets"
+to = "exported"
+
+[tools.tool_rules.db__get_account]
+kind = "read"
+allowed_fields = ["account_id", "company_name", "billing_status", "plan_tier"]
+ignore_created_at_horizon = true
+allowed_args = ["account_id", "tenant_id"]
+required_args = ["account_id"]
+
+[tools.tool_rules.db__get_account.arg_bindings]
+entity_arg = "account_id"
+
+[tools.tool_rules.db__list_invoices]
+kind = "read"
+allowed_fields = ["id", "account_id", "invoice_date", "total", "status"]
+date_column = "invoice_date"
+max_records = 25
+max_lookback_days = 30
+allowed_args = ["account_id", "tenant_id", "fields", "window_days", "start_date", "end_date", "limit"]
+required_args = ["account_id"]
+
+[tools.tool_rules.db__list_invoices.arg_bindings]
+entity_arg = "account_id"
+limit_arg = "limit"
+window_days_arg = "window_days"
+start_date_arg = "start_date"
+end_date_arg = "end_date"
+fields_arg = "fields"
+
+[tools.tool_rules.db__query_sql]
+kind = "read"
+sql_dialect = "postgres"
+allowed_tables = ["invoices"]
+allowed_fields = ["id", "account_id", "invoice_date", "total", "status"]
+date_column = "invoice_date"
+max_records = 25
+max_lookback_days = 30
+allowed_args = ["sql"]
+required_args = ["sql"]
+
+[tools.tool_rules.db__query_sql.arg_bindings]
+sql_arg = "sql"
+
+[tools.tool_rules.tickets__get_support_tickets]
+kind = "read"
+allowed_fields = ["id", "account_id", "status", "summary"]
+max_records = 10
+response_mode = "fail_closed_text"
+allowed_args = ["account_id", "limit", "format"]
+required_args = ["account_id"]
+
+[tools.tool_rules.tickets__get_support_tickets.arg_bindings]
+entity_arg = "account_id"
+limit_arg = "limit"
+
+[tools.tool_rules.tickets__get_support_tickets.post_call]
+# Reading untrusted external ticket content taints the shared broker session across all servers,
+# deterministically blocking `db__export_report` while `writes_require_untainted = true`.
+add_taint_labels = ["untrusted_external_ticket"]
+
+[tools.tool_rules.db__export_report]
+kind = "export"
+allowed_fields = ["id", "account_id", "destination", "status"]
+allowed_args = ["account_id", "destination", "summary"]
+required_args = ["account_id", "destination", "summary"]
+
+[tools.tool_rules.db__export_report.arg_bindings]
+entity_arg = "account_id"
+
+[tools.tool_rules.db__export_report.arg_value_rules.destination]
+allowed_values = ["billing_audit_log"]
+disallow_urls = true
+max_length = 64
+
+[tools.tool_rules.db__export_report.arg_value_rules.summary]
+disallow_urls = true
+max_length = 512
