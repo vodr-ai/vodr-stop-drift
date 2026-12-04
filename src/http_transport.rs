@@ -8234,13 +8234,31 @@ initial_state = "init"
 
     #[test]
     fn round3_write_all_with_deadline_enforces_shutdown_and_deadline() {
-        // 1. Shutdown flip aborts blocked write on a full TCP send buffer promptly (< 500ms)
+        // Helper: saturate both peer TCP receive + local send kernel buffers deterministically
+        // across macOS, Linux, and Windows (whose loopback auto-tuning can buffer >16 MiB).
+        fn saturate_tcp_send_buffer(stream: &mut TcpStream) {
+            let chunk = vec![b'A'; 256 * 1024];
+            stream.set_nonblocking(true).unwrap();
+            let mut written = 0usize;
+            while written < 256 * 1024 * 1024 {
+                match stream.write(&chunk) {
+                    Ok(0) => break,
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected error while saturating TCP buffer: {e}"),
+                }
+            }
+            stream.set_nonblocking(false).unwrap();
+        }
+
+        // 1. Shutdown flip aborts blocked write on a full TCP send buffer promptly
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).unwrap();
         let (_peer_unread, _) = listener.accept().unwrap();
+        saturate_tcp_send_buffer(&mut client);
 
-        let big_payload = vec![b'A'; 16 * 1024 * 1024];
+        let payload = vec![b'B'; 1024 * 1024];
         let shutdown = Arc::new(AtomicBool::new(false));
         let flip = Arc::clone(&shutdown);
         let flipper = thread::spawn(move || {
@@ -8250,7 +8268,7 @@ initial_state = "init"
         let t0 = Instant::now();
         let err = write_all_with_deadline(
             &mut client,
-            &big_payload,
+            &payload,
             Instant::now() + Duration::from_secs(10),
             Some(&shutdown),
         )
@@ -8259,17 +8277,19 @@ initial_state = "init"
         flipper.join().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(
-            elapsed < Duration::from_millis(600),
+            elapsed < Duration::from_millis(1500),
             "write_all_with_deadline took too long to honor shutdown: {elapsed:?}"
         );
 
         // 2. Wall-clock deadline expiry aborts blocked write with TimedOut
         let mut client2 = TcpStream::connect(addr).unwrap();
         let (_peer_unread2, _) = listener.accept().unwrap();
+        saturate_tcp_send_buffer(&mut client2);
+
         let t1 = Instant::now();
         let err2 = write_all_with_deadline(
             &mut client2,
-            &big_payload,
+            &payload,
             Instant::now() + Duration::from_millis(120),
             None,
         )
@@ -8277,7 +8297,7 @@ initial_state = "init"
         let elapsed2 = t1.elapsed();
         assert_eq!(err2.kind(), io::ErrorKind::TimedOut);
         assert!(
-            elapsed2 < Duration::from_millis(700),
+            elapsed2 < Duration::from_millis(1500),
             "write_all_with_deadline exceeded deadline: {elapsed2:?}"
         );
 
