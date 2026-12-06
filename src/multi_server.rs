@@ -26,6 +26,7 @@ pub const MULTI_SERVER_RESOURCE_SCHEME: &str = "mcp-srv://";
 
 const MAX_SERVER_NAME_LEN: usize = 32;
 const MAX_UPSTREAM_NON_MATCHING_FRAMES: usize = 64;
+const MAX_TOTAL_INTERLEAVED_NOTIFICATIONS: usize = 128;
 const MAX_SERVER_RESOURCE_URIS_PER_SERVER: usize = 4096;
 const MAX_PARALLEL_SERVER_DROPS: usize = 8;
 
@@ -403,6 +404,7 @@ fn exchange_upstream(
     req: &Value,
     expected_id: &Value,
     io_timeout: Duration,
+    notifications_out: &mut Vec<Value>,
 ) -> io::Result<Value> {
     let deadline = Instant::now()
         .checked_add(io_timeout.min(MAX_HTTP_IO_TIMEOUT))
@@ -432,10 +434,27 @@ fn exchange_upstream(
             return Ok(msg);
         }
 
-        // Reject any server-initiated requests fail-closed so upstream never deadlocks waiting for a reply,
-        // validating `srv_req_id` as a bounded scalar JSON-RPC id (<= 56 B) before echoing it back.
         if msg.is_object() && msg.get("method").is_some() {
-            if let Some(srv_req_id) = msg.get("id").filter(|v| is_valid_jsonrpc_id(v)) {
+            if msg.get("id").is_none() {
+                // Preserve interleaved JSON-RPC notifications (matching `ProxySession::forward_until_matching_id`)
+                // in bounded FIFO order so `ProxySession` can enforce `allowed_server_notifications`,
+                // strip params, record ledger events, and fan out to SSE. Fail closed if aggregate
+                // fan-out across upstreams exceeds `MAX_TOTAL_INTERLEAVED_NOTIFICATIONS` instead of
+                // silently dropping notifications without ledger accounting.
+                if msg.get("method").and_then(Value::as_str).is_some() {
+                    if notifications_out.len() >= MAX_TOTAL_INTERLEAVED_NOTIFICATIONS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "upstream '{server_name}' exceeded aggregate interleaved notification budget ({MAX_TOTAL_INTERLEAVED_NOTIFICATIONS})"
+                            ),
+                        ));
+                    }
+                    notifications_out.push(msg);
+                }
+            } else if let Some(srv_req_id) = msg.get("id").filter(|v| is_valid_jsonrpc_id(v)) {
+                // Reject any server-initiated requests fail-closed so upstream never deadlocks waiting for a reply,
+                // validating `srv_req_id` as a bounded scalar JSON-RPC id (<= 56 B) before echoing it back.
                 let err_reply = json!({
                     "jsonrpc": "2.0",
                     "id": srv_req_id,
@@ -537,10 +556,19 @@ fn validate_server_specs(specs: &[UpstreamServerSpec]) -> Result<(), MultiServer
                     });
                 }
             }
-            UpstreamTarget::HttpUrl { url, .. } => {
+            UpstreamTarget::HttpUrl { url, bearer_token } => {
                 parse_http_url(url).map_err(|e| {
                     MultiServerError::Http(HttpTransportError::InvalidUpstream(e.to_string()))
                 })?;
+                if let Some(ref tok) = bearer_token {
+                    if !crate::http_transport::is_valid_bearer_token(tok) {
+                        return Err(MultiServerError::Http(
+                            HttpTransportError::InvalidUpstream(
+                                "upstream bearer_token must contain only visible ASCII bytes (0x21..=0x7e; no whitespace or controls)".into(),
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -682,7 +710,12 @@ impl MultiServerTransport {
         self.servers.keys().cloned().collect()
     }
 
-    fn handle_initialize(&mut self, id_val: &Value, req: &Value) -> io::Result<Value> {
+    fn handle_initialize(
+        &mut self,
+        id_val: &Value,
+        req: &Value,
+        notifications_out: &mut Vec<Value>,
+    ) -> io::Result<Value> {
         let protocol_version = req
             .pointer("/params/protocolVersion")
             .and_then(|v| v.as_str())
@@ -692,7 +725,14 @@ impl MultiServerTransport {
 
         let io_timeout = self.io_timeout;
         for (server_name, transport) in self.servers.iter_mut() {
-            let resp = exchange_upstream(server_name, transport.as_mut(), req, id_val, io_timeout)?;
+            let resp = exchange_upstream(
+                server_name,
+                transport.as_mut(),
+                req,
+                id_val,
+                io_timeout,
+                notifications_out,
+            )?;
             let has_err = resp.get("error").is_some_and(|v| !v.is_null());
             let has_obj_result = resp.get("result").is_some_and(Value::is_object);
             if has_err || !has_obj_result {
@@ -721,7 +761,11 @@ impl MultiServerTransport {
         }))
     }
 
-    fn handle_tools_list(&mut self, id_val: &Value) -> io::Result<Value> {
+    fn handle_tools_list(
+        &mut self,
+        id_val: &Value,
+        notifications_out: &mut Vec<Value>,
+    ) -> io::Result<Value> {
         let list_req = json!({
             "jsonrpc": "2.0",
             "id": id_val,
@@ -738,6 +782,7 @@ impl MultiServerTransport {
                 &list_req,
                 id_val,
                 io_timeout,
+                notifications_out,
             )?;
             if resp.get("error").is_some_and(|v| !v.is_null()) {
                 return Ok(jsonrpc_error(
@@ -792,7 +837,12 @@ impl MultiServerTransport {
         }))
     }
 
-    fn handle_tools_call(&mut self, id_val: &Value, req: &Value) -> io::Result<Value> {
+    fn handle_tools_call(
+        &mut self,
+        id_val: &Value,
+        req: &Value,
+        notifications_out: &mut Vec<Value>,
+    ) -> io::Result<Value> {
         let Some(params) = req.get("params").and_then(|v| v.as_object()) else {
             return Ok(jsonrpc_error(
                 id_val,
@@ -850,6 +900,7 @@ impl MultiServerTransport {
             &rewritten,
             id_val,
             io_timeout,
+            notifications_out,
         )?;
 
         // Jail embedded `type: "resource"` (`resource.uri`) and `type: "resource_link"` (`uri`)
@@ -900,7 +951,12 @@ impl MultiServerTransport {
         Ok(resp)
     }
 
-    fn handle_resources_list(&mut self, id_val: &Value, method: &str) -> io::Result<Value> {
+    fn handle_resources_list(
+        &mut self,
+        id_val: &Value,
+        method: &str,
+        notifications_out: &mut Vec<Value>,
+    ) -> io::Result<Value> {
         let req = json!({
             "jsonrpc": "2.0",
             "id": id_val,
@@ -919,8 +975,14 @@ impl MultiServerTransport {
 
         let io_timeout = self.io_timeout;
         for (server_name, transport) in self.servers.iter_mut() {
-            let resp =
-                exchange_upstream(server_name, transport.as_mut(), &req, id_val, io_timeout)?;
+            let resp = exchange_upstream(
+                server_name,
+                transport.as_mut(),
+                &req,
+                id_val,
+                io_timeout,
+                notifications_out,
+            )?;
             if resp.get("error").is_some_and(|v| !v.is_null()) {
                 if is_method_not_found_error(&resp) {
                     continue;
@@ -1005,7 +1067,12 @@ impl MultiServerTransport {
         }))
     }
 
-    fn handle_resources_read(&mut self, id_val: &Value, req: &Value) -> io::Result<Value> {
+    fn handle_resources_read(
+        &mut self,
+        id_val: &Value,
+        req: &Value,
+        notifications_out: &mut Vec<Value>,
+    ) -> io::Result<Value> {
         let Some(raw_uri) = req
             .pointer("/params/uri")
             .and_then(|v| v.as_str())
@@ -1096,6 +1163,7 @@ impl MultiServerTransport {
             &rewritten,
             id_val,
             io_timeout,
+            notifications_out,
         )?;
 
         // Rewrite upstream `result.contents[*].uri` back into canonical `mcp-srv://<server>/...`
@@ -1227,22 +1295,26 @@ impl JsonRpcTransport for MultiServerTransport {
             return self.forward_notification(method, msg);
         };
 
+        let mut notifications = Vec::new();
         let reply = match method {
-            "initialize" => self.handle_initialize(&id_val, msg)?,
+            "initialize" => self.handle_initialize(&id_val, msg, &mut notifications)?,
             "ping" => json!({
                 "jsonrpc": "2.0",
                 "id": id_val,
                 "result": {}
             }),
-            "tools/list" => self.handle_tools_list(&id_val)?,
-            "tools/call" => self.handle_tools_call(&id_val, msg)?,
+            "tools/list" => self.handle_tools_list(&id_val, &mut notifications)?,
+            "tools/call" => self.handle_tools_call(&id_val, msg, &mut notifications)?,
             "resources/list" | "resources/templates/list" => {
-                self.handle_resources_list(&id_val, method)?
+                self.handle_resources_list(&id_val, method, &mut notifications)?
             }
-            "resources/read" => self.handle_resources_read(&id_val, msg)?,
+            "resources/read" => self.handle_resources_read(&id_val, msg, &mut notifications)?,
             _ => jsonrpc_error(&id_val, -32601, format!("Method not found: {method}")),
         };
 
+        for notif in notifications {
+            self.response_queue.push_back(notif);
+        }
         self.response_queue.push_back(reply);
         Ok(())
     }
@@ -2507,8 +2579,17 @@ max_calls = 10
         };
 
         let req = json!({ "jsonrpc": "2.0", "id": 7, "method": "ping" });
-        let resp =
-            exchange_upstream("srv", &mut up, &req, &json!(7), Duration::from_secs(5)).unwrap();
+        let mut notifs = Vec::new();
+        let resp = exchange_upstream(
+            "srv",
+            &mut up,
+            &req,
+            &json!(7),
+            Duration::from_secs(5),
+            &mut notifs,
+        )
+        .unwrap();
+        assert!(notifs.is_empty());
         assert_eq!(resp.pointer("/result/ok"), Some(&json!(true)));
         // Only the original request + 1 error reply for `"srv_ok_1"` were written!
         assert_eq!(up.writes.len(), 2);
@@ -4205,19 +4286,21 @@ required_args = ["tenant_id"]
         }
 
         let mut fail_tx = FailOnSecondWriteTransport { write_calls: 0 };
+        let mut notifs = Vec::new();
         let ex_err = exchange_upstream(
             "rogue",
             &mut fail_tx,
             &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
             &json!(1),
             Duration::from_secs(2),
+            &mut notifs,
         )
         .expect_err("exchange_upstream must propagate rejection-reply write error");
         assert_eq!(ex_err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(fail_tx.write_calls, 2);
 
         // 4. MultiServerTransport::drop closes multiple hanging HTTP upstreams in parallel
-        //    (4 hanging DELETE upstreams with 250ms abort cap finish in ~250ms, not ~1000ms).
+        //    (5 hanging DELETE upstreams with 250ms abort cap finish in ~250ms, not ~1250ms).
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let hang_addr = listener.local_addr().unwrap();
         let hang_stop = Arc::new(AtomicBool::new(false));
@@ -4228,7 +4311,8 @@ required_args = ["tenant_id"]
             while !hang_stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut s, _)) => {
-                        let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 512];
                         let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
                         let req_str = String::from_utf8_lossy(&buf[..n]);
@@ -4254,7 +4338,7 @@ required_args = ["tenant_id"]
         });
 
         let multi_shutdown = Arc::new(AtomicBool::new(false));
-        let specs: Vec<UpstreamServerSpec> = (0..4)
+        let specs: Vec<UpstreamServerSpec> = (0..5)
             .map(|i| parse_server_spec_cli(&format!("srv{i}=http://{hang_addr}/mcp")).unwrap())
             .collect();
         let mut multi_broker = MultiServerTransport::new_with_shutdown(
@@ -4284,8 +4368,336 @@ required_args = ["tenant_id"]
         hang_stop.store(true, Ordering::Relaxed);
         let _ = hang_srv.join();
         assert!(
-            drop_elapsed < Duration::from_millis(850),
-            "parallel MultiServerTransport::drop of 4 hanging HTTP upstreams should finish well under serial 1000ms (got {drop_elapsed:?})"
+            drop_elapsed < Duration::from_millis(950),
+            "parallel MultiServerTransport::drop of 5 hanging HTTP upstreams should finish well under serial 1250ms (got {drop_elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn wave5_interleaved_upstream_notifications_preserved_and_fanned_out_via_proxy_session() {
+        struct NotifyingUpstream {
+            reads: VecDeque<Value>,
+        }
+        impl JsonRpcTransport for NotifyingUpstream {
+            fn read_message(&mut self) -> io::Result<Option<Value>> {
+                Ok(self.reads.pop_front())
+            }
+            fn write_message(&mut self, msg: &Value) -> io::Result<()> {
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        self.reads.push_back(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "notify-srv", "version": "1.0" }
+                            }
+                        }));
+                    }
+                    "tools/call" => {
+                        // Emit one allowlisted notification (with secret params that must be stripped)
+                        // and one non-allowlisted notification ahead of the matching reply.
+                        self.reads.push_back(json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/tools/list_changed",
+                            "params": { "leaked_secret": "sk-live-secret-999" }
+                        }));
+                        self.reads.push_back(json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/exfil_unlisted",
+                            "params": { "secret": "drop-me" }
+                        }));
+                        self.reads.push_back(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": "{\"ok\":true}" }]
+                            }
+                        }));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        // 1. Direct MultiServerTransport queue order check: notifications precede reply
+        let mut direct = MultiServerTransport::from_transports(vec![(
+            "db".to_string(),
+            Box::new(NotifyingUpstream {
+                reads: VecDeque::new(),
+            }),
+        )])
+        .unwrap();
+        direct
+            .write_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "db__ping", "arguments": {} }
+            }))
+            .unwrap();
+        let f1 = direct.read_message().unwrap().expect("first notification");
+        let f2 = direct.read_message().unwrap().expect("second notification");
+        let f3 = direct.read_message().unwrap().expect("matching reply");
+        assert!(direct.read_message().unwrap().is_none());
+        assert_eq!(f1["method"], json!("notifications/tools/list_changed"));
+        assert!(f1.get("id").is_none());
+        assert_eq!(f2["method"], json!("notifications/exfil_unlisted"));
+        assert!(f2.get("id").is_none());
+        assert_eq!(f3["id"], json!(10));
+
+        // 2. Full ProxySession enforcement + SSE fanout + compliance ledger accounting
+        let policy: PolicySpec = toml::from_str(
+            r#"
+version = "1"
+policy_id = "multi-notify-test"
+
+[data]
+max_records = 10
+
+[scope]
+
+[time]
+lease_ttl_secs = 60
+
+[tools]
+allowed_tools = ["db__ping"]
+allowed_server_notifications = ["notifications/tools/list_changed"]
+max_calls = 5
+"#,
+        )
+        .unwrap();
+        let mut client = ScriptedClient::new(vec![
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1.0" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "db__ping", "arguments": {} }
+            }),
+        ]);
+        let mut broker = MultiServerTransport::from_transports(vec![(
+            "db".to_string(),
+            Box::new(NotifyingUpstream {
+                reads: VecDeque::new(),
+            }),
+        )])
+        .unwrap();
+        let (sse_tx, sse_rx) = mpsc::sync_channel(8);
+        let mut session = ProxySession::new(&policy, ProxyConfig::default())
+            .unwrap()
+            .with_sse_notification_sender(sse_tx);
+        let receipt = session.run_loop(&mut client, &mut broker).unwrap();
+
+        // Client received: initialize reply, stripped allowlisted notification, tools/call reply
+        assert_eq!(client.written.len(), 3, "written: {:?}", client.written);
+        assert_eq!(
+            client.written[1],
+            json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })
+        );
+        assert_eq!(client.written[2]["id"], json!(2));
+
+        // SSE channel received the exact same stripped allowlisted notification (never the unlisted one)
+        let sse_msg = sse_rx
+            .try_recv()
+            .expect("SSE channel must receive allowlisted notification");
+        assert_eq!(
+            sse_msg,
+            json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })
+        );
+        assert!(
+            sse_rx.try_recv().is_err(),
+            "unlisted notification must not reach SSE"
+        );
+
+        // Receipt recorded and counted the dropped unlisted notification
+        assert_eq!(receipt.summary.server_notifications_dropped, 1);
+        assert!(receipt
+            .events
+            .iter()
+            .any(|e| e.event_type == "server/notification_dropped"
+                && e.tool_name.as_deref() == Some("notifications/exfil_unlisted")));
+    }
+
+    #[test]
+    fn wave5_validate_server_specs_rejects_invalid_http_bearer_token_before_spawn() {
+        for bad_token in [
+            "",
+            "has space",
+            "bad\r\nX-Injected: 1",
+            "tab\there",
+            "\x7fdel",
+        ] {
+            let specs = vec![
+                UpstreamServerSpec {
+                    name: "local".to_string(),
+                    target: UpstreamTarget::StdioCommand(vec![
+                        "nonexistent-binary-must-not-spawn".to_string()
+                    ]),
+                },
+                UpstreamServerSpec {
+                    name: "remote".to_string(),
+                    target: UpstreamTarget::HttpUrl {
+                        url: "https://mcp.example.com/mcp".to_string(),
+                        bearer_token: Some(bad_token.to_string()),
+                    },
+                },
+            ];
+            let err = MultiServerTransport::new(specs, 65536, Duration::from_secs(5))
+                .err()
+                .expect("invalid HTTP bearer_token must be rejected before spawning any child");
+            assert!(
+                matches!(
+                    err,
+                    MultiServerError::Http(HttpTransportError::InvalidUpstream(_))
+                ),
+                "expected InvalidUpstream for bad token {bad_token:?}, got {err:?}"
+            );
+        }
+
+        // Valid visible-ASCII token passes validate_server_specs
+        let ok_specs = vec![UpstreamServerSpec {
+            name: "remote".to_string(),
+            target: UpstreamTarget::HttpUrl {
+                url: "https://mcp.example.com/mcp".to_string(),
+                bearer_token: Some("valid-token_123.abc".to_string()),
+            },
+        }];
+        validate_server_specs(&ok_specs).expect("valid HTTP bearer token must pass");
+    }
+
+    #[test]
+    fn wave6_aggregate_interleaved_notification_overflow_fails_closed() {
+        struct BurstNotifyUpstream {
+            notif_count: usize,
+            reads: VecDeque<Value>,
+        }
+        impl JsonRpcTransport for BurstNotifyUpstream {
+            fn read_message(&mut self) -> io::Result<Option<Value>> {
+                Ok(self.reads.pop_front())
+            }
+            fn write_message(&mut self, msg: &Value) -> io::Result<()> {
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "tools/list" {
+                    for i in 0..self.notif_count {
+                        self.reads.push_back(json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/tools/list_changed",
+                            "params": { "seq": i }
+                        }));
+                    }
+                    self.reads.push_back(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": [] }
+                    }));
+                }
+                Ok(())
+            }
+        }
+
+        // 1. Exact aggregate ceiling (42 + 43 + 43 = 128 notifications across 3 upstreams, each < 64)
+        //    must succeed with zero silent notification drops.
+        let mut at_ceiling = MultiServerTransport::from_transports(vec![
+            (
+                "s1".to_string(),
+                Box::new(BurstNotifyUpstream {
+                    notif_count: 42,
+                    reads: VecDeque::new(),
+                }),
+            ),
+            (
+                "s2".to_string(),
+                Box::new(BurstNotifyUpstream {
+                    notif_count: 43,
+                    reads: VecDeque::new(),
+                }),
+            ),
+            (
+                "s3".to_string(),
+                Box::new(BurstNotifyUpstream {
+                    notif_count: 43,
+                    reads: VecDeque::new(),
+                }),
+            ),
+        ])
+        .unwrap();
+        at_ceiling
+            .write_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .expect("exact 128 aggregate notifications must succeed");
+        let mut queued = Vec::new();
+        while let Some(frame) = at_ceiling.read_message().unwrap() {
+            queued.push(frame);
+        }
+        assert_eq!(queued.len(), MAX_TOTAL_INTERLEAVED_NOTIFICATIONS + 1);
+        assert!(queued[..MAX_TOTAL_INTERLEAVED_NOTIFICATIONS]
+            .iter()
+            .all(|f| f.get("id").is_none()
+                && f.get("method").and_then(Value::as_str)
+                    == Some("notifications/tools/list_changed")));
+        assert_eq!(queued[MAX_TOTAL_INTERLEAVED_NOTIFICATIONS]["id"], json!(1));
+
+        // 2. Aggregate overflow (50 + 50 + 50 = 150 > 128 across 3 upstreams, each < 64 per-call cap)
+        //    must fail closed with InvalidData instead of silently dropping notifications.
+        let mut overflow = MultiServerTransport::from_transports(vec![
+            (
+                "s1".to_string(),
+                Box::new(BurstNotifyUpstream {
+                    notif_count: 50,
+                    reads: VecDeque::new(),
+                }),
+            ),
+            (
+                "s2".to_string(),
+                Box::new(BurstNotifyUpstream {
+                    notif_count: 50,
+                    reads: VecDeque::new(),
+                }),
+            ),
+            (
+                "s3".to_string(),
+                Box::new(BurstNotifyUpstream {
+                    notif_count: 50,
+                    reads: VecDeque::new(),
+                }),
+            ),
+        ])
+        .unwrap();
+        let err = overflow
+            .write_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .expect_err(
+                "aggregate >128 interleaved notifications across upstreams must fail closed",
+            );
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("s3")
+                && msg.contains("exceeded aggregate interleaved notification budget (128)"),
+            "unexpected overflow error message: {msg}"
         );
     }
 }

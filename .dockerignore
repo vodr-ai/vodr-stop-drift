@@ -1,0 +1,21 @@
+# Build artifacts & VCS/CI metadata
+target/
+.git/
+.github/
+.DS_Store
+
+# Tests & non-container packaging files (not needed for --bin lease-proxy build)
+tests/
+packaging/
+
+# Local runtime state, secrets, certificates, receipts & logs
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.pub
+*.pem
+*.log
+*.tmp
+compliance_receipt*.json

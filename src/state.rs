@@ -584,17 +584,36 @@ pub fn verify_receipt_with_options(
     let mut replayed_entities: BTreeSet<String> = BTreeSet::new();
     let mut prev_timestamp = root_lease.issued_at;
     let mut replayed_initialized = false;
-    let mut expected_hop: u32 = if receipt.lease_chain.len() >= 2
+    let mut expected_hop: u32 = 0;
+    if receipt.lease_chain.len() >= 2
         && receipt.lease_chain[0]
             .reason
             .starts_with("verified_lease_token:")
         && receipt.lease_chain[1].reason == "runtime_scope_overrides"
         && receipt.lease_chain[1].issued_at == receipt.lease_chain[0].issued_at
     {
-        1
-    } else {
-        0
+        expected_hop = 1;
+    }
+    let jwt_startup_hop: Option<usize> = {
+        let next_idx = (expected_hop as usize) + 1;
+        if receipt.lease_chain.len() > next_idx
+            && receipt.lease_chain[next_idx].reason == "oidc_jwt_caller_attenuation"
+            && receipt.lease_chain[next_idx].issued_at == receipt.lease_chain[0].issued_at
+        {
+            expected_hop = next_idx as u32;
+            Some(next_idx)
+        } else {
+            None
+        }
     };
+    for (idx, hop) in receipt.lease_chain.iter().enumerate() {
+        if hop.reason == "oidc_jwt_caller_attenuation" && jwt_startup_hop != Some(idx) {
+            return Err(StateError::ReceiptVerification(format!(
+                "semantic replay: unexpected oidc_jwt_caller_attenuation hop at index {idx} (must be bounded startup hop with issued_at == root issued_at {})",
+                receipt.lease_chain[0].issued_at
+            )));
+        }
+    }
     let mut tool_calls_replayed: usize = 0;
     let mut used_step_up_approvals = vec![false; receipt.step_up_approvals.len()];
     let mut step_up_approvals_verified: usize = 0;
@@ -4823,6 +4842,285 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(450),
             "retry deadline must be clamped to prepared_hop.lease().expires_at (~60ms), took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wave5_verify_receipt_supports_startup_jwt_attenuation_and_rejects_tampered_jwt_hops() {
+        use crate::lease::{mint_lease_token, AttenuationDelta, KeyMode, LeaseChain};
+        use crate::proxy::{ProxyConfig, ProxySession, RuntimeScopeOverrides};
+        use crate::transport::JsonRpcTransport;
+        use ed25519_dalek::SigningKey;
+        use jiff::SignedDuration;
+        use serde_json::json;
+        use std::collections::VecDeque;
+
+        struct ScriptedTransport {
+            incoming: VecDeque<Value>,
+            written: Vec<Value>,
+        }
+        impl ScriptedTransport {
+            fn new(msgs: Vec<Value>) -> Self {
+                Self {
+                    incoming: msgs.into_iter().collect(),
+                    written: Vec::new(),
+                }
+            }
+        }
+        impl JsonRpcTransport for ScriptedTransport {
+            fn read_message(&mut self) -> std::io::Result<Option<Value>> {
+                Ok(self.incoming.pop_front())
+            }
+            fn write_message(&mut self, msg: &Value) -> std::io::Result<()> {
+                self.written.push(msg.clone());
+                Ok(())
+            }
+        }
+
+        let t0: Timestamp = "2026-12-06T09:00:00Z".parse().unwrap();
+        let policy_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/billing_minimal.toml");
+        let mut base_policy = PolicySpec::from_path(&policy_path).unwrap();
+        base_policy.scope.allowed_tenants = Some(BTreeSet::from([
+            "tenant_acme".into(),
+            "tenant_globex".into(),
+        ]));
+        base_policy.scope.allowed_entities =
+            Some(BTreeSet::from(["acct_acme".into(), "acct_globex".into()]));
+        base_policy.scope.lock_entity_on_first_read = false;
+        base_policy.time.reference_time = Some(t0);
+        base_policy.validate().unwrap();
+
+        let op_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+        let verify_opts = VerifyOptions {
+            trusted_pubkey_hex: Some(op_pk_hex.clone()),
+            allow_ephemeral: false,
+            allow_unpruned: false,
+            deny_step_ups: false,
+        };
+
+        let make_client_script = || {
+            vec![
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": { "name": "wave5-test", "version": "1.0" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_account",
+                        "arguments": { "account_id": "acct_acme" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_account",
+                        "arguments": { "account_id": "acct_globex" }
+                    }
+                }),
+            ]
+        };
+
+        let make_server_script = || {
+            vec![
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": { "name": "mock-upstream", "version": "1.0" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": "{\"account_id\":\"acct_acme\",\"company_name\":\"Acme\",\"billing_status\":\"active\",\"plan_tier\":\"pro\"}"
+                        }]
+                    }
+                }),
+            ]
+        };
+
+        // 1. Base policy + Hop 1 "oidc_jwt_caller_attenuation" -> Layer 0/1/2 PASSES!
+        let jwt_delta = AttenuationDelta {
+            allowed_tenants: Some(BTreeSet::from(["tenant_acme".into()])),
+            allowed_entities: Some(BTreeSet::from(["acct_acme".into()])),
+            expires_at: Some(t0 + SignedDuration::from_secs(120)),
+            ..AttenuationDelta::default()
+        };
+        let cfg_base = ProxyConfig {
+            fixed_clock: Some(t0),
+            signing_key: Some(op_sk.clone()),
+            key_mode: KeyMode::OperatorPinned,
+            trusted_pubkey_hex: Some(op_pk_hex.clone()),
+            jwt_attenuation: Some(jwt_delta.clone()),
+            ..ProxyConfig::default()
+        };
+        let mut session_base = ProxySession::new(&base_policy, cfg_base).unwrap();
+        assert_eq!(session_base.lease_chain.hops().len(), 2);
+        assert_eq!(
+            session_base.lease_chain.hops()[1].reason,
+            "oidc_jwt_caller_attenuation"
+        );
+        let mut client1 = ScriptedTransport::new(make_client_script());
+        let mut server1 = ScriptedTransport::new(make_server_script());
+        let receipt_base = session_base.run_loop(&mut client1, &mut server1).unwrap();
+        assert_eq!(receipt_base.summary.allowed_calls, 1);
+        assert_eq!(receipt_base.summary.blocked_calls, 1);
+        assert_eq!(server1.written.len(), 2);
+        let rep1 = verify_receipt_with_options(&receipt_base, &verify_opts)
+            .expect("base policy + Hop 1 oidc_jwt_caller_attenuation must verify cleanly");
+        assert!(
+            rep1.layer1_structural_ok && rep1.layer2_semantic_replay_ok && rep1.layer2_recount_ok
+        );
+
+        // 2. Verified LeaseToken + Hop 1 "runtime_scope_overrides" + Hop 2 "oidc_jwt_caller_attenuation"
+        //    -> Layer 0/1/2 PASSES!
+        let token = mint_lease_token(
+            &base_policy,
+            &op_sk,
+            AttenuationDelta {
+                max_records: Some(5),
+                expires_at: Some(t0 + SignedDuration::from_secs(300)),
+                ..AttenuationDelta::default()
+            },
+            "wave5_token_root",
+            t0,
+        )
+        .unwrap();
+        let cfg_token = ProxyConfig {
+            fixed_clock: Some(t0),
+            signing_key: Some(op_sk.clone()),
+            key_mode: KeyMode::OperatorPinned,
+            lease_token: Some(token),
+            trusted_pubkey_hex: Some(op_pk_hex.clone()),
+            runtime_overrides: Some(RuntimeScopeOverrides {
+                max_records: Some(2),
+                ..Default::default()
+            }),
+            jwt_attenuation: Some(jwt_delta.clone()),
+            ..ProxyConfig::default()
+        };
+        let mut session_tok = ProxySession::new(&base_policy, cfg_token).unwrap();
+        assert_eq!(session_tok.lease_chain.hops().len(), 3);
+        assert!(session_tok.lease_chain.hops()[0]
+            .reason
+            .starts_with("verified_lease_token:"));
+        assert_eq!(
+            session_tok.lease_chain.hops()[1].reason,
+            "runtime_scope_overrides"
+        );
+        assert_eq!(
+            session_tok.lease_chain.hops()[2].reason,
+            "oidc_jwt_caller_attenuation"
+        );
+        let mut client2 = ScriptedTransport::new(make_client_script());
+        let mut server2 = ScriptedTransport::new(make_server_script());
+        let receipt_tok = session_tok.run_loop(&mut client2, &mut server2).unwrap();
+        assert_eq!(receipt_tok.summary.allowed_calls, 1);
+        assert_eq!(receipt_tok.summary.blocked_calls, 1);
+        let rep2 = verify_receipt_with_options(&receipt_tok, &verify_opts).expect(
+            "LeaseToken + Hop 1 runtime_scope_overrides + Hop 2 oidc_jwt_caller_attenuation must verify",
+        );
+        assert!(
+            rep2.layer1_structural_ok && rep2.layer2_semantic_replay_ok && rep2.layer2_recount_ok
+        );
+
+        // 3. Reject mismatched-timestamp Hop 1 "oidc_jwt_caller_attenuation" (issued_at != root.issued_at)
+        let mut bad_ts_chain = LeaseChain::new_with_signing_key(
+            &base_policy,
+            "traj_bad_ts".into(),
+            t0,
+            op_sk.clone(),
+            KeyMode::OperatorPinned,
+        );
+        bad_ts_chain
+            .attenuate(
+                jwt_delta.clone(),
+                "oidc_jwt_caller_attenuation",
+                t0 + SignedDuration::from_secs(5),
+            )
+            .unwrap();
+        let mut bad_ts_ledger = TrajectoryLedger::open_in_memory(
+            "traj_bad_ts".into(),
+            base_policy.policy_id.clone(),
+            base_policy.policy_hash(),
+            &bad_ts_chain.hops()[0].lease_hash,
+            &bad_ts_chain.verifying_key_hex(),
+            base_policy.tools.initial_state.clone(),
+            t0,
+        )
+        .unwrap();
+        let bad_ts_receipt = bad_ts_ledger
+            .finalize_receipt(&bad_ts_chain, t0 + SignedDuration::from_secs(10))
+            .unwrap();
+        let err_ts = verify_receipt_with_options(&bad_ts_receipt, &verify_opts)
+            .expect_err("mismatched-timestamp oidc_jwt_caller_attenuation hop must be rejected");
+        assert!(
+            err_ts
+                .to_string()
+                .contains("unexpected oidc_jwt_caller_attenuation hop"),
+            "unexpected error: {err_ts}"
+        );
+
+        // 4. Reject tampered mid-trajectory / duplicate "oidc_jwt_caller_attenuation" hop
+        let mut mid_chain = LeaseChain::new_with_signing_key(
+            &base_policy,
+            "traj_mid_jwt".into(),
+            t0,
+            op_sk.clone(),
+            KeyMode::OperatorPinned,
+        );
+        mid_chain
+            .attenuate(jwt_delta, "oidc_jwt_caller_attenuation", t0)
+            .unwrap();
+        mid_chain
+            .attenuate(
+                AttenuationDelta {
+                    max_records: Some(1),
+                    ..AttenuationDelta::default()
+                },
+                "oidc_jwt_caller_attenuation",
+                t0,
+            )
+            .unwrap();
+        let mut mid_ledger = TrajectoryLedger::open_in_memory(
+            "traj_mid_jwt".into(),
+            base_policy.policy_id.clone(),
+            base_policy.policy_hash(),
+            &mid_chain.hops()[0].lease_hash,
+            &mid_chain.verifying_key_hex(),
+            base_policy.tools.initial_state.clone(),
+            t0,
+        )
+        .unwrap();
+        let mid_receipt = mid_ledger
+            .finalize_receipt(&mid_chain, t0 + SignedDuration::from_secs(5))
+            .unwrap();
+        let err_mid = verify_receipt_with_options(&mid_receipt, &verify_opts).expect_err(
+            "duplicate/mid-trajectory oidc_jwt_caller_attenuation hop must be rejected",
+        );
+        assert!(
+            err_mid
+                .to_string()
+                .contains("unexpected oidc_jwt_caller_attenuation hop"),
+            "unexpected error: {err_mid}"
         );
     }
 }

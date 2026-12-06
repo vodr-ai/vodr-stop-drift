@@ -4,7 +4,10 @@
 # signing/notarization runs automatically only when Apple Developer ID secrets are
 # configured; otherwise macOS release binaries remain unsigned (source build recommended).
 # Triggered strictly by version tags (vX.Y.Z matching Cargo.toml) or manual dispatch;
-# never runs on pull requests. Produces verified SHA256SUMS and a draft GitHub release.
+# never runs on pull requests. Verifies crate package manifest cleanliness on Linux x86_64
+# (`cargo package --list --offline --locked`), produces verified SHA256SUMS, and creates a
+# draft GitHub release. Container images are validated/built separately via the multi-stage
+# distroless `Dockerfile` (`docker build -t lease-proxy:<tag> .`).
 name: Release
 
 on:
@@ -13,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build, e.g. v0.2.0"
+        description: "Existing tag to build, e.g. v0.3.0"
         required: true
 
 permissions:
@@ -43,7 +46,7 @@ jobs:
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04, run_tests: false, archive_ext: tar.gz }
           - { target: x86_64-pc-windows-msvc, os: windows-latest, run_tests: true, archive_ext: zip }
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ env.RELEASE_TAG }}
 
@@ -77,6 +80,11 @@ jobs:
         shell: bash
         run: cargo fetch --locked --target "${{ matrix.target }}"
 
+      - name: Verify crate package manifest
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: cargo package --list --offline --locked
+
       - name: Clippy
         if: matrix.run_tests
         shell: bash
@@ -96,7 +104,8 @@ jobs:
             --test property_fuzz \
             --test external_audit_probes \
             --test sqlite_differential \
-            --test v03_integration
+            --test v03_integration \
+            --test v03_enterprise_ga
 
       - name: Build release binary
         shell: bash
@@ -172,7 +181,7 @@ jobs:
           mkdir -p "$stage/policies" "$stage/packaging/homebrew"
           cp "target/${{ matrix.target }}/release/lease-proxy" "$stage/lease-proxy"
           chmod 755 "$stage/lease-proxy"
-          cp LICENSE NOTICE README.md SECURITY.md "$stage/"
+          cp CHANGELOG.md LICENSE NOTICE README.md SECURITY.md "$stage/"
           cp policies/*.toml "$stage/policies/"
           {
             echo "# Homebrew formula template packaged for release ${RELEASE_TAG}."
@@ -200,7 +209,7 @@ jobs:
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "policies") | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/lease-proxy.exe" (Join-Path $stage "lease-proxy.exe")
-          Copy-Item LICENSE, NOTICE, README.md, SECURITY.md $stage
+          Copy-Item CHANGELOG.md, LICENSE, NOTICE, README.md, SECURITY.md $stage
           Copy-Item policies/*.toml (Join-Path $stage "policies")
           $archive = "lease-proxy-${{ matrix.target }}.zip"
           $archivePath = Join-Path (Resolve-Path dist) $archive
@@ -208,7 +217,7 @@ jobs:
           $digest = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText("$archivePath.sha256", "$digest  $archive`n", (New-Object System.Text.UTF8Encoding($false)))
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: lease-proxy-${{ matrix.target }}
           path: dist/
@@ -221,11 +230,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ env.RELEASE_TAG }}
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
           pattern: lease-proxy-*
           path: dist
@@ -271,7 +280,7 @@ jobs:
           else
             macos_note="Note: macOS binaries are unsigned until Developer ID signing secrets are provisioned; building from source is recommended on macOS."
           fi
-          notes="Built from commit ${commit_sha} of lease-proxy (Vodr Stop Drift). Verify downloaded .tar.gz and .zip archives against SHA256SUMS. ${macos_note}"
+          notes="Built from commit ${commit_sha} of lease-proxy (Vodr Stop Drift). See CHANGELOG.md for release highlights. Verify downloaded .tar.gz and .zip archives against SHA256SUMS. Container images can be built from the repository multi-stage distroless Dockerfile (non-root UID 65532). ${macos_note}"
           gh release create "$RELEASE_TAG" \
             --draft \
             --title "lease-proxy (Vodr Stop Drift) $RELEASE_TAG" \

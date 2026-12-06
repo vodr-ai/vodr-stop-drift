@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "lease-proxy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
@@ -588,6 +588,7 @@ dependencies = [
  "proptest",
  "rand 0.8.8",
  "regex",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",

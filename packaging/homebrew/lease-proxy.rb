@@ -2,12 +2,12 @@
 # Release automation packages this file as `packaging/homebrew/lease-proxy.rb.template`
 # with the release tag substituted into `url`. Before publishing to a Homebrew tap,
 # populate `sha256` post-tag from the published GitHub source tag tarball:
-#   curl -fsSL https://github.com/vodr-ai/vodr-stop-drift/archive/refs/tags/v0.2.0.tar.gz | shasum -a 256
+#   curl -fsSL https://github.com/vodr-ai/vodr-stop-drift/archive/refs/tags/v0.3.0.tar.gz | shasum -a 256
 class LeaseProxy < Formula
   desc "Deterministic MCP capability attenuation proxy preventing authorization drift"
   homepage "https://github.com/vodr-ai/vodr-stop-drift"
-  url "https://github.com/vodr-ai/vodr-stop-drift/archive/refs/tags/v0.2.0.tar.gz"
-  # REPLACE_WITH_RELEASE_SHA256: must be populated post-tag via `shasum -a 256 v0.2.0.tar.gz`.
+  url "https://github.com/vodr-ai/vodr-stop-drift/archive/refs/tags/v0.3.0.tar.gz"
+  # REPLACE_WITH_RELEASE_SHA256: must be populated post-tag via `shasum -a 256 v0.3.0.tar.gz`.
   sha256 "REPLACE_WITH_RELEASE_SHA256"
   license "Apache-2.0"
   head "https://github.com/vodr-ai/vodr-stop-drift.git", branch: "main"

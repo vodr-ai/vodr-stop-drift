@@ -889,9 +889,10 @@ fn cli_serve_http_round_trip_and_delete_flushes_verified_receipt() {
         .expect("spawn serve");
     let mut guard = ChildGuard::new(child);
 
-    // Wait until `lease-proxy serve` is actively answering HTTP requests on `/mcp`
-    // (GET /mcp returns 405 Method Not Allowed once the server accept loop is live,
-    // which avoids raw TCP ephemeral-port self-connect races on loopback).
+    let healthz_url = format!("http://{listen_addr}/healthz");
+    // Wait until `lease-proxy serve` is actively answering HTTP requests on `/healthz`
+    // (`GET /healthz` returns `200 OK` once the server accept loop is live, avoiding raw TCP
+    // ephemeral-port self-connect races on loopback).
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(child) = guard.0.as_mut() {
@@ -899,10 +900,15 @@ fn cli_serve_http_round_trip_and_delete_flushes_verified_receipt() {
                 panic!("`lease-proxy serve` exited prematurely with status {status}");
             }
         }
-        if let Ok((status, _, _)) =
-            http_request("GET", &url, &[], None, 4096, Duration::from_millis(500))
-        {
-            if status == 405 {
+        if let Ok((status, _, _)) = http_request(
+            "GET",
+            &healthz_url,
+            &[],
+            None,
+            4096,
+            Duration::from_millis(500),
+        ) {
+            if status == 200 {
                 break;
             }
         }
@@ -912,6 +918,18 @@ fn cli_serve_http_round_trip_and_delete_flushes_verified_receipt() {
         );
         thread::sleep(Duration::from_millis(25));
     }
+
+    // Verify standalone GET /mcp without Mcp-Session-Id returns 400 Bad Request
+    let (st_get_no_sid, _, _) = http_request(
+        "GET",
+        &url,
+        &[("Accept".to_string(), "text/event-stream".to_string())],
+        None,
+        4096,
+        Duration::from_secs(5),
+    )
+    .expect("GET /mcp without Mcp-Session-Id");
+    assert_eq!(st_get_no_sid, 400);
 
     // 1. POST /mcp initialize
     let init_body = serde_json::to_vec(&json!({

@@ -2,7 +2,8 @@
 # Targets Linux x86_64 (ubuntu-24.04), macOS arm64 (macos-15), and Windows x86_64 (windows-latest).
 # Runs supply-chain audit (zero vulnerabilities, zero warnings), formatting, clippy,
 # and test suites (mandatory live PostgreSQL 17 + bundled SQLite differential tests on Linux
-# and macOS; bundled SQLite + all non-PG-daemon suites on Windows) plus release benchmark
+# and macOS; bundled SQLite + all non-PG-daemon suites on Windows), crate package manifest
+# verification (`cargo package --list --offline --locked`), plus release benchmark
 # and offline scripted evaluation.
 name: CI
 
@@ -28,7 +29,7 @@ jobs:
     name: Cargo Audit (0 vulns, 0 warnings)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install Rust toolchain
         run: |
@@ -45,7 +46,7 @@ jobs:
     name: Linux (x86_64 + PostgreSQL 17 + SQLite)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install PostgreSQL 17 client/server binaries
         run: |
@@ -71,6 +72,9 @@ jobs:
       - name: Fetch locked dependencies
         run: cargo fetch --locked
 
+      - name: Verify crate package manifest
+        run: cargo package --list --offline --locked
+
       - name: Clippy
         run: cargo clippy --all-targets --offline --locked -- -D warnings
 
@@ -89,7 +93,7 @@ jobs:
     name: macOS (arm64 + PostgreSQL 17 + SQLite)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install PostgreSQL 17 via Homebrew
         run: |
@@ -128,7 +132,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Install Rust toolchain
         run: |
@@ -156,6 +160,7 @@ jobs:
           --test external_audit_probes
           --test sqlite_differential
           --test v03_integration
+          --test v03_enterprise_ga
 
       - name: Build release binary & verify benchmark + scripted eval
         run: |

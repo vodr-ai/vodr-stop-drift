@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod bench;
 pub mod enforce;
 pub mod eval_harness;
