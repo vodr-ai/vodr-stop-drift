@@ -370,6 +370,7 @@ fn run_pg_proxy_session_calls(
     let mut cmd = Command::new(BIN);
     cmd.args(["wrap", "--policy"])
         .arg(policy_path)
+        .arg("--allow-ephemeral")
         .arg("--receipt")
         .arg(&receipt_path)
         .args(["--", "python3"])

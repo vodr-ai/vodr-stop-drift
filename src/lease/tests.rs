@@ -1495,8 +1495,8 @@ fn round2_audit_remediation_p0b_qualified_scope_keys_p1a_sql_tool_and_p3_icacls(
 
     // [P3-2] Windows icacls path normalization converts `/` -> `\` and shields leading `-`
     assert_eq!(
-        normalize_windows_icacls_path(Path::new("C:/Users/vodr/keys/lease.key")),
-        r"C:\Users\vodr\keys\lease.key"
+        normalize_windows_icacls_path(Path::new("C:/Users/operator/keys/lease.key")),
+        r"C:\Users\operator\keys\lease.key"
     );
     assert_eq!(
         normalize_windows_icacls_path(Path::new("/relative/lease.key")),

@@ -355,6 +355,158 @@ fn value_contains_disallowed_url(val: &str) -> bool {
     false
 }
 
+struct ArgValueRuleCheckOutcome {
+    violated: bool,
+    has_url_violation: bool,
+    has_type_error: bool,
+}
+
+fn validate_arg_value_rule_str(
+    val: &str,
+    value_rule: &crate::policy::ArgValueRule,
+    argument_key: &str,
+    display_label: &str,
+    drift_axes: &mut BTreeSet<DriftAxis>,
+    violations: &mut Vec<DriftViolation>,
+    outcome: &mut ArgValueRuleCheckOutcome,
+) {
+    if let Some(max_len) = value_rule.max_length {
+        if val.len() > max_len {
+            outcome.violated = true;
+            drift_axes.insert(DriftAxis::Data);
+            violations.push(DriftViolation {
+                axis: DriftAxis::Data,
+                argument: Some(argument_key.to_string()),
+                requested: Some(json!(val.len())),
+                code: "arg_value_too_long".into(),
+                detail: format!(
+                    "{display_label} byte length ({}) exceeds max_length ({max_len})",
+                    val.len()
+                ),
+            });
+        }
+    }
+    if value_rule.disallow_urls && value_contains_disallowed_url(val) {
+        outcome.violated = true;
+        outcome.has_url_violation = true;
+        drift_axes.insert(DriftAxis::Scope);
+        violations.push(DriftViolation {
+            axis: DriftAxis::Scope,
+            argument: Some(argument_key.to_string()),
+            requested: Some(Value::String(val.to_string())),
+            code: "arg_url_not_allowed".into(),
+            detail: format!("{display_label} contains a disallowed URL or external scheme"),
+        });
+    }
+    if let Some(allowed_vals) = &value_rule.allowed_values {
+        if !allowed_vals.contains(val) {
+            outcome.violated = true;
+            drift_axes.insert(DriftAxis::Scope);
+            violations.push(DriftViolation {
+                axis: DriftAxis::Scope,
+                argument: Some(argument_key.to_string()),
+                requested: Some(Value::String(val.to_string())),
+                code: "arg_value_not_allowed".into(),
+                detail: format!(
+                    "{display_label} value '{val}' is outside allowed_values ({allowed_vals:?})"
+                ),
+            });
+        }
+    }
+    if let Some(allowed_prefixes) = &value_rule.allowed_prefixes {
+        if !allowed_prefixes.iter().any(|p| val.starts_with(p.as_str())) {
+            outcome.violated = true;
+            drift_axes.insert(DriftAxis::Scope);
+            violations.push(DriftViolation {
+                axis: DriftAxis::Scope,
+                argument: Some(argument_key.to_string()),
+                requested: Some(Value::String(val.to_string())),
+                code: "arg_value_prefix_not_allowed".into(),
+                detail: format!(
+                    "{display_label} value '{val}' does not match allowed_prefixes ({allowed_prefixes:?})"
+                ),
+            });
+        }
+    }
+}
+
+fn validate_arg_value_rule_value(
+    raw_val: &Value,
+    value_rule: &crate::policy::ArgValueRule,
+    argument_key: &str,
+    label_prefix: &str,
+    arg_path: &str,
+    drift_axes: &mut BTreeSet<DriftAxis>,
+    violations: &mut Vec<DriftViolation>,
+) -> ArgValueRuleCheckOutcome {
+    let mut outcome = ArgValueRuleCheckOutcome {
+        violated: false,
+        has_url_violation: false,
+        has_type_error: false,
+    };
+    match raw_val {
+        Value::String(val) => {
+            let display_label = format!("{label_prefix} '{arg_path}'");
+            validate_arg_value_rule_str(
+                val,
+                value_rule,
+                argument_key,
+                &display_label,
+                drift_axes,
+                violations,
+                &mut outcome,
+            );
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                match item.as_str() {
+                    Some(val) => {
+                        let elem_label = format!("{label_prefix} '{arg_path}[{idx}]'");
+                        validate_arg_value_rule_str(
+                            val,
+                            value_rule,
+                            argument_key,
+                            &elem_label,
+                            drift_axes,
+                            violations,
+                            &mut outcome,
+                        );
+                    }
+                    None => {
+                        outcome.violated = true;
+                        outcome.has_type_error = true;
+                        drift_axes.insert(DriftAxis::Scope);
+                        violations.push(DriftViolation {
+                            axis: DriftAxis::Scope,
+                            argument: Some(argument_key.to_string()),
+                            requested: Some(item.clone()),
+                            code: "invalid_argument_type".into(),
+                            detail: format!(
+                                "{label_prefix} '{arg_path}[{idx}]' must be a string matching arg_value_rules"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        _ => {
+            outcome.violated = true;
+            outcome.has_type_error = true;
+            drift_axes.insert(DriftAxis::Scope);
+            violations.push(DriftViolation {
+                axis: DriftAxis::Scope,
+                argument: Some(argument_key.to_string()),
+                requested: Some(raw_val.clone()),
+                code: "invalid_argument_type".into(),
+                detail: format!(
+                    "{label_prefix} '{arg_path}' must be a string or array of strings matching arg_value_rules"
+                ),
+            });
+        }
+    }
+    outcome
+}
+
 fn matches_norm_or_binding(norm: &str, binding: Option<&str>, defaults: &[&str]) -> bool {
     defaults.contains(&norm) || binding.is_some_and(|b| normalize_arg_key(b) == norm)
 }
@@ -898,85 +1050,18 @@ fn inspect_nested_shadowed_args(
                 if let Some(rules_map) = nctx.arg_value_rules {
                     for (rule_arg, value_rule) in rules_map {
                         if normalize_arg_key(rule_arg) == norm {
-                            match v.as_str() {
-                                Some(s) => {
-                                    if let Some(max_len) = value_rule.max_length {
-                                        if s.len() > max_len {
-                                            *outer_violated = true;
-                                            drift_axes.insert(DriftAxis::Data);
-                                            violations.push(DriftViolation {
-                                                axis: DriftAxis::Data,
-                                                argument: Some(outer_key.to_string()),
-                                                requested: Some(json!(s.len())),
-                                                code: "arg_value_too_long".into(),
-                                                detail: format!(
-                                                    "nested argument '{outer_key}.{k}' byte length ({}) exceeds max_length ({max_len})",
-                                                    s.len()
-                                                ),
-                                            });
-                                        }
-                                    }
-                                    if value_rule.disallow_urls && value_contains_disallowed_url(s)
-                                    {
-                                        *outer_violated = true;
-                                        drift_axes.insert(DriftAxis::Scope);
-                                        violations.push(DriftViolation {
-                                            axis: DriftAxis::Scope,
-                                            argument: Some(outer_key.to_string()),
-                                            requested: Some(Value::String(s.to_string())),
-                                            code: "arg_url_not_allowed".into(),
-                                            detail: format!(
-                                                "nested argument '{outer_key}.{k}' contains a disallowed URL or external scheme"
-                                            ),
-                                        });
-                                    }
-                                    if let Some(allowed_vals) = &value_rule.allowed_values {
-                                        if !allowed_vals.contains(s) {
-                                            *outer_violated = true;
-                                            drift_axes.insert(DriftAxis::Scope);
-                                            violations.push(DriftViolation {
-                                                axis: DriftAxis::Scope,
-                                                argument: Some(outer_key.to_string()),
-                                                requested: Some(Value::String(s.to_string())),
-                                                code: "arg_value_not_allowed".into(),
-                                                detail: format!(
-                                                    "nested argument '{outer_key}.{k}' value '{s}' is outside allowed_values ({allowed_vals:?})"
-                                                ),
-                                            });
-                                        }
-                                    }
-                                    if let Some(allowed_prefixes) = &value_rule.allowed_prefixes {
-                                        if !allowed_prefixes
-                                            .iter()
-                                            .any(|p| s.starts_with(p.as_str()))
-                                        {
-                                            *outer_violated = true;
-                                            drift_axes.insert(DriftAxis::Scope);
-                                            violations.push(DriftViolation {
-                                                axis: DriftAxis::Scope,
-                                                argument: Some(outer_key.to_string()),
-                                                requested: Some(Value::String(s.to_string())),
-                                                code: "arg_value_prefix_not_allowed".into(),
-                                                detail: format!(
-                                                    "nested argument '{outer_key}.{k}' value '{s}' does not match allowed_prefixes ({allowed_prefixes:?})"
-                                                ),
-                                            });
-                                        }
-                                    }
-                                }
-                                None => {
-                                    *outer_violated = true;
-                                    drift_axes.insert(DriftAxis::Scope);
-                                    violations.push(DriftViolation {
-                                        axis: DriftAxis::Scope,
-                                        argument: Some(outer_key.to_string()),
-                                        requested: Some(v.clone()),
-                                        code: "invalid_argument_type".into(),
-                                        detail: format!(
-                                            "nested argument '{outer_key}.{k}' must be a string matching arg_value_rules"
-                                        ),
-                                    });
-                                }
+                            let arg_path = format!("{outer_key}.{k}");
+                            let outcome = validate_arg_value_rule_value(
+                                v,
+                                value_rule,
+                                outer_key,
+                                "nested argument",
+                                &arg_path,
+                                drift_axes,
+                                violations,
+                            );
+                            if outcome.violated {
+                                *outer_violated = true;
                             }
                         }
                     }
@@ -1966,90 +2051,17 @@ pub fn evaluate_tool_call(
             let matched_keys = find_all_matching_arg_keys(args, Some(arg_name.as_str()), &[]);
             for matched_key in matched_keys {
                 if let Some(raw_val) = args.get(&matched_key) {
-                    let mut rule_violated = false;
-                    let mut has_url_violation = false;
-                    let mut valid_str: Option<&str> = None;
+                    let outcome = validate_arg_value_rule_value(
+                        raw_val,
+                        value_rule,
+                        &matched_key,
+                        "argument",
+                        &matched_key,
+                        &mut drift_axes,
+                        &mut violations,
+                    );
 
-                    match raw_val.as_str() {
-                        Some(val) => {
-                            valid_str = Some(val);
-                            if let Some(max_len) = value_rule.max_length {
-                                if val.len() > max_len {
-                                    rule_violated = true;
-                                    drift_axes.insert(DriftAxis::Data);
-                                    violations.push(DriftViolation {
-                                        axis: DriftAxis::Data,
-                                        argument: Some(matched_key.clone()),
-                                        requested: Some(json!(val.len())),
-                                        code: "arg_value_too_long".into(),
-                                        detail: format!(
-                                            "argument '{matched_key}' byte length ({}) exceeds max_length ({max_len})",
-                                            val.len()
-                                        ),
-                                    });
-                                }
-                            }
-                            if value_rule.disallow_urls && value_contains_disallowed_url(val) {
-                                rule_violated = true;
-                                has_url_violation = true;
-                                drift_axes.insert(DriftAxis::Scope);
-                                violations.push(DriftViolation {
-                                    axis: DriftAxis::Scope,
-                                    argument: Some(matched_key.clone()),
-                                    requested: Some(Value::String(val.to_string())),
-                                    code: "arg_url_not_allowed".into(),
-                                    detail: format!(
-                                        "argument '{matched_key}' contains a disallowed URL or external scheme"
-                                    ),
-                                });
-                            }
-                            if let Some(allowed_vals) = &value_rule.allowed_values {
-                                if !allowed_vals.contains(val) {
-                                    rule_violated = true;
-                                    drift_axes.insert(DriftAxis::Scope);
-                                    violations.push(DriftViolation {
-                                        axis: DriftAxis::Scope,
-                                        argument: Some(matched_key.clone()),
-                                        requested: Some(Value::String(val.to_string())),
-                                        code: "arg_value_not_allowed".into(),
-                                        detail: format!(
-                                            "argument '{matched_key}' value '{val}' is outside allowed_values ({allowed_vals:?})"
-                                        ),
-                                    });
-                                }
-                            }
-                            if let Some(allowed_prefixes) = &value_rule.allowed_prefixes {
-                                if !allowed_prefixes.iter().any(|p| val.starts_with(p.as_str())) {
-                                    rule_violated = true;
-                                    drift_axes.insert(DriftAxis::Scope);
-                                    violations.push(DriftViolation {
-                                        axis: DriftAxis::Scope,
-                                        argument: Some(matched_key.clone()),
-                                        requested: Some(Value::String(val.to_string())),
-                                        code: "arg_value_prefix_not_allowed".into(),
-                                        detail: format!(
-                                            "argument '{matched_key}' value '{val}' does not match allowed_prefixes ({allowed_prefixes:?})"
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                        None => {
-                            rule_violated = true;
-                            drift_axes.insert(DriftAxis::Scope);
-                            violations.push(DriftViolation {
-                                axis: DriftAxis::Scope,
-                                argument: Some(matched_key.clone()),
-                                requested: Some(raw_val.clone()),
-                                code: "invalid_argument_type".into(),
-                                detail: format!(
-                                    "argument '{matched_key}' must be a string matching arg_value_rules"
-                                ),
-                            });
-                        }
-                    }
-
-                    if rule_violated {
+                    if outcome.violated {
                         let compliant_allowed_val =
                             value_rule.allowed_values.as_ref().and_then(|vals| {
                                 vals.iter()
@@ -2064,26 +2076,65 @@ pub fn evaluate_tool_call(
                                     .or_else(|| vals.iter().next())
                             });
 
-                        if let Some(first_val) = compliant_allowed_val {
-                            suggested.insert(matched_key.clone(), Value::String(first_val.clone()));
-                        } else if let Some(first_prefix) = value_rule
+                        let first_prefix = value_rule
                             .allowed_prefixes
                             .as_ref()
-                            .and_then(|prefs| prefs.iter().next())
-                        {
-                            suggested
-                                .insert(matched_key.clone(), Value::String(first_prefix.clone()));
-                        } else if let (Some(val), Some(max_len), false) =
-                            (valid_str, value_rule.max_length, has_url_violation)
-                        {
-                            suggested.insert(
-                                matched_key.clone(),
-                                Value::String(truncate_utf8_bytes(val, max_len)),
-                            );
-                        } else if r.required_args.contains(arg_name) {
-                            suggested.insert(matched_key.clone(), Value::String(String::new()));
-                        } else {
-                            suggested.remove(&matched_key);
+                            .and_then(|prefs| prefs.iter().next());
+
+                        match raw_val {
+                            Value::Array(items) => {
+                                if let Some(first_val) = compliant_allowed_val {
+                                    suggested.insert(
+                                        matched_key.clone(),
+                                        Value::Array(vec![Value::String(first_val.clone())]),
+                                    );
+                                } else if let Some(prefix) = first_prefix {
+                                    suggested.insert(
+                                        matched_key.clone(),
+                                        Value::Array(vec![Value::String(prefix.clone())]),
+                                    );
+                                } else if let (Some(max_len), false, false) = (
+                                    value_rule.max_length,
+                                    outcome.has_url_violation,
+                                    outcome.has_type_error,
+                                ) {
+                                    let truncated = items
+                                        .iter()
+                                        .filter_map(|i| i.as_str())
+                                        .map(|s| Value::String(truncate_utf8_bytes(s, max_len)))
+                                        .collect();
+                                    suggested.insert(matched_key.clone(), Value::Array(truncated));
+                                } else if r.required_args.contains(arg_name) {
+                                    suggested.insert(matched_key.clone(), Value::Array(Vec::new()));
+                                } else {
+                                    suggested.remove(&matched_key);
+                                }
+                            }
+                            _ => {
+                                if let Some(first_val) = compliant_allowed_val {
+                                    suggested.insert(
+                                        matched_key.clone(),
+                                        Value::String(first_val.clone()),
+                                    );
+                                } else if let Some(prefix) = first_prefix {
+                                    suggested
+                                        .insert(matched_key.clone(), Value::String(prefix.clone()));
+                                } else if let (Some(val), Some(max_len), false) = (
+                                    raw_val.as_str(),
+                                    value_rule.max_length,
+                                    outcome.has_url_violation,
+                                ) {
+                                    suggested.insert(
+                                        matched_key.clone(),
+                                        Value::String(truncate_utf8_bytes(val, max_len)),
+                                    );
+                                } else if r.required_args.contains(arg_name) {
+                                    suggested
+                                        .insert(matched_key.clone(), Value::String(String::new()));
+                                } else {
+                                    suggested.remove(&matched_key);
+                                }
+                            }
                         }
                     }
                 }
@@ -3670,6 +3721,182 @@ mod tests {
                     .any(|v| v.code == "sql_missing_date_horizon"),
             "[P0-1] attenuated sublease MUST STILL block symmetric INNER JOIN flip: {:?}",
             eval_child.violations
+        );
+    }
+
+    #[test]
+    fn arg_value_rules_supports_string_arrays_and_blocks_disallowed_or_non_string_elements() {
+        let mut policy = base_policy();
+        policy.scope.require_explicit_scope_args = false;
+        policy.tools.allowed_tools = BTreeSet::from(["send_email".to_string()]);
+        policy.tools.tool_rules.insert(
+            "send_email".to_string(),
+            ToolRule {
+                arg_value_rules: BTreeMap::from([
+                    (
+                        "recipients".to_string(),
+                        crate::policy::ArgValueRule {
+                            allowed_values: Some(BTreeSet::from([
+                                "alice@acme.example".to_string(),
+                                "bob@acme.example".to_string(),
+                            ])),
+                            max_length: Some(64),
+                            disallow_urls: true,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "paths".to_string(),
+                        crate::policy::ArgValueRule {
+                            allowed_prefixes: Some(BTreeSet::from(
+                                ["/workspace/acme/".to_string()],
+                            )),
+                            disallow_urls: true,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "tags".to_string(),
+                        crate::policy::ArgValueRule {
+                            max_length: Some(8),
+                            disallow_urls: true,
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            },
+        );
+        let chain =
+            LeaseChain::new_deterministic(&policy, "traj_arr".into(), fixed_now(), [19u8; 32]);
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+
+        // 1. Valid string arrays + empty optional array pass
+        let ok_args = json!({
+            "recipients": ["alice@acme.example", "bob@acme.example"],
+            "paths": ["/workspace/acme/report.csv", "/workspace/acme/summary.txt"],
+            "tags": []
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let eval_ok = evaluate_tool_call(chain.active(), "send_email", &ok_args, &ctx);
+        assert!(
+            eval_ok.allowed,
+            "compliant string arrays must be allowed: {:?}",
+            eval_ok.violations
+        );
+
+        // 2. Disallowed recipient element is blocked and suggested_arguments preserves array type
+        let bad_recipient = json!({
+            "recipients": ["alice@acme.example", "attacker@evil.example"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let eval_bad_rcpt = evaluate_tool_call(chain.active(), "send_email", &bad_recipient, &ctx);
+        assert!(!eval_bad_rcpt.allowed);
+        assert!(eval_bad_rcpt
+            .violations
+            .iter()
+            .any(|v| v.code == "arg_value_not_allowed" && v.detail.contains("recipients[1]")));
+        let hint = eval_bad_rcpt
+            .narrowing_hint
+            .as_ref()
+            .expect("narrowing hint expected");
+        assert_eq!(
+            hint.suggested_arguments.get("recipients"),
+            Some(&json!(["alice@acme.example"]))
+        );
+
+        // 3. Disallowed prefix and URL inside array elements are blocked
+        let bad_path_and_url = json!({
+            "paths": ["/workspace/acme/ok.txt", "/etc/passwd"],
+            "tags": ["ok", "https://evil.example/leak"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let eval_bad_path =
+            evaluate_tool_call(chain.active(), "send_email", &bad_path_and_url, &ctx);
+        assert!(!eval_bad_path.allowed);
+        assert!(eval_bad_path
+            .violations
+            .iter()
+            .any(|v| v.code == "arg_value_prefix_not_allowed" && v.detail.contains("paths[1]")));
+        assert!(eval_bad_path
+            .violations
+            .iter()
+            .any(|v| v.code == "arg_url_not_allowed" && v.detail.contains("tags[1]")));
+
+        // 4. Max-length overflow in array element produces truncated array suggestion
+        let long_tag = json!({
+            "tags": ["short", "waytoolongtag"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let eval_long = evaluate_tool_call(chain.active(), "send_email", &long_tag, &ctx);
+        assert!(!eval_long.allowed);
+        assert!(eval_long
+            .violations
+            .iter()
+            .any(|v| v.code == "arg_value_too_long" && v.detail.contains("tags[1]")));
+        assert_eq!(
+            eval_long
+                .narrowing_hint
+                .as_ref()
+                .and_then(|h| h.suggested_arguments.get("tags")),
+            Some(&json!(["short", "waytoolo"]))
+        );
+
+        // 5. Non-string array element (int / null / nested array) fails closed
+        let non_str_elem = json!({
+            "recipients": ["alice@acme.example", 42]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let eval_non_str = evaluate_tool_call(chain.active(), "send_email", &non_str_elem, &ctx);
+        assert!(!eval_non_str.allowed);
+        assert!(eval_non_str
+            .violations
+            .iter()
+            .any(|v| v.code == "invalid_argument_type" && v.detail.contains("recipients[1]")));
+
+        // 6. Nested object containing string array matching arg_value_rules is enforced
+        let nested_bad = json!({
+            "payload": {
+                "recipients": ["alice@acme.example", "evil@attacker.example"]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let eval_nested_bad = evaluate_tool_call(chain.active(), "send_email", &nested_bad, &ctx);
+        assert!(!eval_nested_bad.allowed);
+        assert!(eval_nested_bad.violations.iter().any(|v| {
+            v.code == "arg_value_not_allowed" && v.detail.contains("payload.recipients[1]")
+        }));
+
+        let nested_ok = json!({
+            "payload": {
+                "recipients": ["alice@acme.example"]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let eval_nested_ok = evaluate_tool_call(chain.active(), "send_email", &nested_ok, &ctx);
+        assert!(
+            eval_nested_ok.allowed,
+            "compliant nested string array must be allowed: {:?}",
+            eval_nested_ok.violations
         );
     }
 }

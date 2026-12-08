@@ -477,6 +477,7 @@ fn cli_observe_and_diff_policy_end_to_end() {
     let wrap_child = Command::new(BIN)
         .args(["wrap", "--policy"])
         .arg(&billing_policy)
+        .arg("--allow-ephemeral")
         .arg("--receipt")
         .arg(&receipt_path)
         .args(["--", BIN, "mock-server"])

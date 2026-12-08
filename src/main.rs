@@ -118,6 +118,10 @@ struct ProxyCommonArgs {
     #[arg(long)]
     signing_key: Option<PathBuf>,
 
+    /// Explicitly permit an ephemeral per-session signing key when --signing-key / LEASE_PROXY_SIGNING_KEY is omitted (dev/test only; default: false, fail closed)
+    #[arg(long, default_value_t = false)]
+    allow_ephemeral: bool,
+
     /// Operator-signed dynamic lease token (`vlp1.<base64url>`, raw JSON, or regular file path; or set LEASE_PROXY_LEASE_TOKEN env var)
     #[arg(long)]
     lease_token: Option<String>,
@@ -1300,7 +1304,16 @@ fn build_session_inputs(
                 ));
             }
         },
-        None => (None, KeyMode::Ephemeral),
+        None => {
+            if !common.allow_ephemeral {
+                return Err((
+                    "missing --signing-key <PATH> (or LEASE_PROXY_SIGNING_KEY): refusing silent ephemeral-key fallback; generate a keypair with `lease-proxy keygen` or explicitly pass --allow-ephemeral for dev/test sessions"
+                        .to_string(),
+                    2,
+                ));
+            }
+            (None, KeyMode::Ephemeral)
+        }
     };
 
     let receipt_path = common.receipt;

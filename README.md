@@ -4,13 +4,13 @@
 
 Local-first, strictly deterministic **MCP Capability Attenuation Proxy** in Rust (`Apache-2.0`) designed to enforce least-privilege capability bounds across all four axes of authorization drift (**Data**, **Tool**, **Scope**, **Time**; cf. [arXiv:2611.09113](https://arxiv.org/abs/2611.09113)) over both **stdio** and **MCP Streamable HTTP / SSE (2025-03-26)** with native TLS, OIDC/JWT caller-to-lease narrowing, operational probes/metrics, live operator step-up approvals, and machine-readable narrowing feedback.
 
-## Architecture (Tiny Deterministic TCB)
+## Architecture (Deterministic Rust Enforcement Kernel)
 
-No LLM sits inside the enforcement kernel. Every boundary decision is deterministic, fail-closed, and logged into a hash-chained, Ed25519-signed receipt. In `v0.3.0`, the core kernel is organized into focused modules (`src/sql_ast/`, `src/http_transport/`, `src/proxy/`, `src/lease/`, `src/auth.rs`, `src/policy.rs`, `src/enforce.rs`, `src/prune.rs`, `src/state.rs`, `src/multi_server.rs`, `src/observe.rs`, `src/inspect.rs`, `src/telemetry.rs`):
+No LLM sits inside the enforcement kernel. Every boundary decision is deterministic, fail-closed, and logged into a hash-chained, Ed25519-signed receipt. The binary is a standalone Rust service (`168` resolved Cargo packages including `sqlparser`, `rusqlite`, `rustls`, `ring`, and `ed25519-dalek` — a focused deterministic enforcement layer rather than a minimal-LOC microkernel). In `v0.3.0`, the core kernel is organized into focused modules (`src/sql_ast/`, `src/http_transport/`, `src/proxy/`, `src/lease/`, `src/auth.rs`, `src/policy.rs`, `src/enforce.rs`, `src/prune.rs`, `src/state.rs`, `src/multi_server.rs`, `src/observe.rs`, `src/inspect.rs`, `src/telemetry.rs`):
 
 1. **Operator-Pinned Ed25519 Keys, Dynamic Lease Tokens, Step-Up Approvals & Monotonic Leases (`src/policy.rs`, `src/lease/`, `src/proxy/`)**
    - Compiles a deterministic TOML/JSON policy across **Data**, **Tool**, **Scope**, and **Time** into an Ed25519 + BLAKE3 signed root lease (Hop 0), validating bounded TTL (`1..=31_536_000` s), bounded global and per-tool `max_lookback_days` (`0..=36_500` d), normalized `allowed_prefixes`, non-duplicate `(from, tool)` FSM edges, and forbidding reserved internal event prefixes (`sampling/`, `server/`, `client/`, `transport/`, `mcp/`) in `allowed_mcp_methods`.
-   - Supports operator-pinned Ed25519 keypairs (`lease-proxy keygen` with atomic `create_new(true)` + symlink/reparse-point refusal, `0o600` Unix permissions or Windows SID-based `icacls <path> /inheritance:r /grant:r *<current-user-SID>:(F)` DACL tightening, and `private_path != pub_path` validation; `wrap`/`serve`/`multi-wrap --signing-key` or `LEASE_PROXY_SIGNING_KEY`; `verify-receipt --trusted-pubkey`) and fails closed on unpinned/ephemeral receipts unless `--allow-ephemeral` is explicitly passed.
+   - Enforces operator-pinned Ed25519 keypairs fail-closed by default: `lease-proxy keygen` writes keys with atomic `create_new(true)` + symlink/reparse-point refusal (`0o600` Unix permissions or Windows SID-based `icacls <path> /inheritance:r /grant:r *<current-user-SID>:(F)` DACL tightening, and `private_path != pub_path` validation); `wrap`, `serve`, and `multi-wrap` **refuse to start** when `--signing-key` / `LEASE_PROXY_SIGNING_KEY` is omitted unless `--allow-ephemeral` is explicitly passed for dev/test runs; and `verify-receipt --trusted-pubkey` likewise fails closed on ephemeral receipts unless `--allow-ephemeral` is explicitly passed.
    - Supports Step-0 runtime narrowing flags (`--entity`, `--tenant`, `--prefix`, `--days`, `--max-records`, `--max-cumulative-records`, `--max-cumulative-bytes`) plus **`vlp1.` Ed25519-signed dynamic `LeaseToken`s** (`src/lease/token.rs`, `lease-proxy mint-lease`, domain-separated `lease-proxy:lease-token:v1:`, max 256 KiB) bound to `policy_hash`, `verifying_key_hex`, and `expires_at` that strictly narrow base policy ceilings across every axis.
    - Supports **operator-signed step-up approvals** (`lease-proxy approve-step-up`, `StepUpApproval`, domain-separated `lease-proxy:step-up:v1:`) delivered either via `--step-up-dir` or live via `POST /admin/step-up`, bound to exact `trajectory_id` and `parent_lease_hash`, strictly limited to bounded `add_global_calls` (`<= 1000`), `extend_ttl_secs` (`<= 31_536_000` s), and explicit `clear_taint_labels` (never widening tables, fields, entities, or tools). Offline Layer 0/1/2 verification strictly requires `KeyMode::OperatorPinned` with `--trusted-pubkey` and can reject all step-ups with `--deny-step-ups`.
    - Enforces **strict pre-debit cumulative budgets** (`max_calls`, per-tool `max_calls`, `max_cumulative_records`, `max_cumulative_bytes`) with a 0-overrun invariant to stop slow-drip multi-turn exfiltration.
@@ -20,7 +20,7 @@ No LLM sits inside the enforcement kernel. Every boundary decision is determinis
    - **Pre-parse length cap, lexical blocking & bounded-stack parsing (`src/sql_ast/lexical.rs`)**: before SQL reaches the lexer or parser, `lease-proxy` enforces an **8 KiB (`MAX_SQL_BYTES = 8192`)** query length cap (`sql_too_long`) and rejects SQL comments (`--`, `/*`, `*/`, MySQL conditional comments `/*! ... */`, and quote-parity-safe MySQL/Generic `#` comments), CR (`\r`), control characters, Unicode BiDi/zero-width format characters, PostgreSQL dollar-quoted strings (`$$` / `$tag$`), escape string literals (`E'...'` / `e'...'`), and PostgreSQL Unicode escapes (`U&"..."`, `U&'...'`, `UESCAPE`). `sqlparser` runs inside a **64 MiB stack** worker thread wrapped in `catch_unwind` (`[profile.release] panic = "unwind"`) paired with an explicit AST depth guard (`MAX_SQL_EXPR_DEPTH = 64`).
    - **Dialect-aware AST verification (`src/sql_ast/mod.rs`, `src/sql_ast/where_eval.rs`)**: parses a single `SELECT` statement under explicit global (`[data].sql_dialect`) or per-tool (`[tools.tool_rules.<tool>].sql_dialect`) dialects (`postgres` default, `mysql`, `sqlite`, or `generic`), checking exact qualified `allowed_tables` (unconditionally blocking `pg_catalog`, `pg_shadow`, `pg_*`, `information_schema`, `sqlite_*`, `mysql`, `performance_schema`, `sys`), qualifier stripping & whole-row/composite-function blocking (`to_json`, `row_to_json`, `record_out`, etc.), `allowed_fields` / `denied_fields` across all clauses, strict `BinaryOperator`/`UnaryOp`/`SqlValue`/`CAST FORMAT`/`ESCAPE` allowlists, per-column plain `YYYY-MM-DD` date bounds (with `TIMESTAMPTZ` UTC session pinning guidance), and blocking multi-statements, DML/DDL, `UNION`/`INTERSECT`/`EXCEPT`, `WITH` CTEs, subqueries, `OFFSET`/`FETCH`, locking/export clauses, and non-allowlisted functions.
    - **Explicitly allowlisted bounded SQL JOINs (`src/sql_ast/joins.rs`)**: defaults to **empty** (100% of SQL `JOIN`s blocked fail-closed). When explicitly configured via `[[data.allowed_joins]]` or `[[tools.tool_rules.<tool>.allowed_joins]]`, permits only declared `INNER JOIN ... ON` and direction-locked `LEFT JOIN ... ON` edges (`MAX_SQL_JOINS = 4`; `CROSS`, `RIGHT`, `FULL`, `NATURAL`, `USING`, and `GLOBAL` remain forbidden) with strict table-qualified column equi-join `ON` clauses (no `OR`/`NOT`/inequalities/functions/constants/tautologies), alias collision rejection & alias canonicalization, graph-wide entity/tenant scope propagation across every joined table, and monotonic narrowing across lease hops — differential-tested against live PostgreSQL 17 and bundled SQLite.
-   - **Canonical AST re-serialization, strict argument bindings & multi-pass URI/path normalization (`src/sql_ast/synth.rs`, `src/enforce.rs`, `src/policy.rs`)**: re-serializes and round-trip re-parses approved SQL before forwarding ONLY the proxy's canonical SQL text upstream (`forwarded_args_hash`), validates exact bound arguments and WHATWG-safe `arg_value_rules`, and normalizes URIs/paths up to 4 fixed-point percent-decoding passes (blocking `?`, `#`, `@` authority confusion, `..`, NULs, Windows drive-relative traversal, NTFS ADS, Unicode confusables, and sibling-prefix escapes).
+   - **Canonical AST re-serialization, strict argument bindings & multi-pass URI/path normalization (`src/sql_ast/synth.rs`, `src/enforce.rs`, `src/policy.rs`)**: re-serializes and round-trip re-parses approved SQL before forwarding ONLY the proxy's canonical SQL text upstream (`forwarded_args_hash`), validates exact bound arguments and WHATWG-safe `arg_value_rules` (supporting both scalar strings and JSON string arrays such as `recipients`, `participants`, or `paths`, with array-preserving narrowing hints), and normalizes URIs/paths up to 4 fixed-point percent-decoding passes (blocking `?`, `#`, `@` authority confusion, `..`, NULs, Windows drive-relative traversal, NTFS ADS, Unicode confusables, and sibling-prefix escapes).
 
 3. **Enterprise MCP Streamable HTTP / SSE Reverse Proxy, Native Inbound TLS & OIDC/JWT Auth (`src/http_transport/`, `src/auth.rs`, `lease-proxy serve` / `multi-wrap --listen`)**
    - **Modular transport stack (`src/http_transport/{mod,server,client,tls,wire}.rs`)**: exposes an MCP Streamable HTTP (2025-03-26) / SSE endpoint (`/mcp` by default; `--endpoint-path` rejects collisions with the 5 reserved built-in routes `/healthz`, `/readyz`, `/.well-known/oauth-protected-resource`, `/metrics`, and `/admin/step-up`) in front of a remote HTTP/HTTPS MCP server (`--upstream-url http(s)://...`), a local stdio child MCP server (`-- <cmd...>`), or a multi-server broker (`multi-wrap --listen`).
@@ -91,7 +91,51 @@ Seven fail-closed starter/production policy templates ship in `policies/` (and a
   2. Upstream database or SaaS server internals. The wire response filter inspects returned JSON field names and values against the policy schema, scope, and ISO-8601 date horizon — it **cannot** detect column relabeling (e.g., aliasing a secret column under an allowed field name) or synthetic constant values fabricated inside an upstream database query or misbehaving server. That is why **request-side SQL pre-parse lexical blocking + AST alias/column/clause/JOIN verification + canonical AST re-serialization** are enforced before SQL ever reaches the database.
   3. Host OS integrity if an attacker can compromise the `lease-proxy` process itself or steal the operator signing key.
 
-## Quickstart
+## Install
+
+`lease-proxy` targets source-built Rust and container distribution (no Apple Developer ID signing or notarization required on macOS):
+
+```bash
+# Option 1 — Cargo (from source checkout today; `cargo install lease-proxy` once published on crates.io)
+cargo install --path . --locked
+
+# Option 2 — Homebrew source build (once published to vodr-ai/homebrew-tap)
+brew install vodr-ai/tap/lease-proxy
+
+# Option 3 — Linux / Docker distroless container (non-root UID 65532)
+docker build -t lease-proxy:0.3.0 .
+```
+
+## 60-Second Zero-Placeholder Quickstart
+
+No `REPLACE_WITH_*` edits, no external database, and no LLM API key required. Works standalone from any directory after installing `lease-proxy`:
+
+```bash
+# 1. Generate an operator-pinned Ed25519 keypair + ready-to-run zero-placeholder policy
+lease-proxy keygen --out operator.key --pub-out operator.pub
+lease-proxy init-policy demo_policy.toml
+
+# 2. Pipe live MCP JSON-RPC calls (1 compliant read + 1 SQL drift attack + 1 path traversal)
+#    through `lease-proxy wrap` fronting the bundled `mock-server`
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"quickstart","version":"1.0"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_account","arguments":{"account_id":"acct_acme","tenant_id":"tenant_acme"}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"query_sql","arguments":{"sql":"SELECT ssn_owner, amount FROM invoices WHERE account_id = '\''acct_other'\''"}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_workspace_file","arguments":{"path":"/workspace/acme/billing/../../etc/passwd"}}}' \
+  | lease-proxy wrap \
+      --policy demo_policy.toml \
+      --signing-key operator.key \
+      --receipt demo_receipt.json \
+      -- lease-proxy mock-server
+
+# 3. Offline-verify (Layers 0, 1 & 2) and inspect the signed compliance receipt
+lease-proxy verify-receipt demo_receipt.json --trusted-pubkey operator.pub
+lease-proxy inspect-receipt demo_receipt.json --trusted-pubkey operator.pub
+```
+
+> **Fail-Closed Key Default:** `wrap`, `serve`, and `multi-wrap` refuse to start without `--signing-key` (or `LEASE_PROXY_SIGNING_KEY`). For quick throwaway local dev runs without generating a keypair, pass `--allow-ephemeral` explicitly (and verify those receipts with `verify-receipt --allow-ephemeral`).
+
+### Additional CLI Workflows
 
 ```bash
 # Build & run all unit, integration, security-hardening, property-fuzz, bundled SQLite differential,
@@ -356,21 +400,21 @@ Both examples below wrap the bundled `lease-proxy mock-server` using the matchin
 ## Known Scope, Dependencies, Packaging & Environments
 
 - **Dependencies & CVE scanning (`v0.3.0`)**: `Cargo.lock` resolves **`168` total packages (`167` transitive crates plus `lease-proxy 0.3.0`)** from **`18` common runtime dependencies** (including direct `ring 0.17`) + platform signal handler (`signal-hook` on Unix / `ctrlc` on Windows) + `2` dev-dependencies (`proptest`, `tempfile`) in `Cargo.toml`. Key security-critical crates:
+  - `serde_json 1.0.157` (remediates `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`)
   - `ed25519-dalek 3.0.0` / `curve25519-dalek 5.1.0` (remediates `RUSTSEC-2026-0620`)
   - `ring 0.17.14` (direct dependency powering asymmetric JWT verification `RS256`/`ES256`/`EdDSA` and `rustls` crypto operations)
   - `rustls 0.23.48` (`ring` crypto provider, `tls12`) + `webpki-roots 1.0.12` (pure-Rust native inbound TLS 1.2/1.3 & outbound HTTPS TLS with zero OpenSSL system dependency)
   - `rusqlite 0.43.0` / bundled `libsqlite3-sys 0.40.0` (remediates `RUSTSEC-2026-0459` / `CVE-2026-119375`) and `jiff 1.0.3`
-  - CI runs `cargo audit --deny warnings` against the RustSec advisory database on every push/PR (`0` advisories).
+  - Verified with `cargo audit --deny warnings` against the RustSec advisory database (`0` advisories, `0` warnings).
 - **Operating systems & CI matrix**: Toolchain is pinned to Rust **`1.100.0`** (`rust-toolchain.toml`). CI (`.github/workflows/ci.yml`) runtime-tests:
   - **`Linux x86_64`** (`ubuntu-24.04`): `cargo fmt -- --check`, `cargo package --list --offline --locked`, `cargo clippy --all-targets --offline --locked -- -D warnings`, full `cargo test --all-targets --offline --locked` (live PostgreSQL 17 + bundled SQLite differential + `v03_integration` + `v03_enterprise_ga`), release `bench`, and `eval --provider scripted`.
   - **`macOS arm64`** (`macos-15`): same full test suite including live PostgreSQL 17 + bundled SQLite differential + `v03_enterprise_ga`, release `bench`, and `eval --provider scripted`.
   - **`Windows x86_64`** (`windows-latest`): `cargo fmt -- --check`, `cargo clippy --all-targets --offline --locked -- -D warnings`, all non-PG-daemon test suites (including bundled SQLite differential, `v03_integration`, and `v03_enterprise_ga`), release `bench`, and `eval --provider scripted`. Uses `ctrlc` for graceful shutdown receipt flushing and SID-based `icacls` (`*<current-user-SID>:(F)`) for private-key DACL hardening.
   - **`Linux aarch64`** (`aarch64-unknown-linux-gnu`): cross-compiled release build target in `.github/workflows/release.yml` (`run_tests: false`); **not** runtime-tested in CI.
-- **Packaging, Containers & Releases**:
-  - Tag-gated releases (`.github/workflows/release.yml`, matching `v0.3.0`) build `.tar.gz` archives for macOS arm64 and Linux x86_64/aarch64 (bundling `CHANGELOG.md`, `LICENSE`, `NOTICE`, `README.md`, `SECURITY.md`, all 7 `policies/*.toml` packs, and `packaging/homebrew/lease-proxy.rb.template` with `$RELEASE_TAG` substituted into the tag URL) plus a `.zip` archive for Windows x86_64 (`lease-proxy.exe`, docs, and all 7 `policies/*.toml`), verified against `SHA256SUMS`.
-  - **Container image**: Multi-stage distroless [`Dockerfile`](Dockerfile) (`gcr.io/distroless/cc-debian12:nonroot`, UID `65532`) + `.dockerignore` for Kubernetes and container orchestration.
-  - **Homebrew**: Source-build formula template lives in [`packaging/homebrew/lease-proxy.rb`](packaging/homebrew/lease-proxy.rb) (`v0.3.0`; packaged in Unix release archives as `packaging/homebrew/lease-proxy.rb.template`; builds from source via Cargo and installs all 7 policy packs under `pkgshare/policies`). Populate `sha256` post-tag (`curl -fsSL https://github.com/vodr-ai/vodr-stop-drift/archive/refs/tags/v0.3.0.tar.gz | shasum -a 256`) before publishing to a Homebrew tap.
-  - **macOS signing note**: `.github/workflows/release.yml` includes an optional Apple Developer ID signing and notarization step guarded by repository secrets; until Developer ID secrets are provisioned, macOS release binaries remain **unsigned** and building from source is recommended on macOS.
+- **Packaging, Containers & Distribution**:
+  - **Cargo (`crates.io` / source):** Install directly with `cargo install --path . --locked` from a checkout (or `cargo install lease-proxy` once published to `crates.io`). Crate manifest cleanliness is verified with `cargo package --list --offline --locked`.
+  - **Homebrew (`vodr-ai/homebrew-tap`):** Source-build formula lives in [`packaging/homebrew/lease-proxy.rb`](packaging/homebrew/lease-proxy.rb) (`v0.3.0`; builds natively from source via Cargo with no Apple Developer ID signing required and installs all 7 policy packs under `pkgshare/policies`). Populate `sha256` from the published tag tarball before publishing to `vodr-ai/homebrew-tap`.
+  - **Container image (Linux / Kubernetes):** Multi-stage distroless [`Dockerfile`](Dockerfile) (`gcr.io/distroless/cc-debian12:nonroot`, UID `65532`) + `.dockerignore` for Kubernetes and container orchestration.
   - **Release history & contribution guide**: See [`CHANGELOG.md`](CHANGELOG.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 - **SQL engines**: `cargo test --all-targets` runs live differential test suites against BOTH a throwaway local **PostgreSQL 17** server (`tests/postgres_differential.rs`, requiring local `initdb`/`pg_ctl`/`psql`; runs in CI on Linux and macOS) AND the in-process bundled **SQLite** engine (`tests/sqlite_differential.rs`, zero external binaries; runs in CI on Linux, macOS, and Windows), including allowlisted bounded JOIN differential checks on both engines. `sql_dialect` also supports `mysql` and `generic` AST parsing via `sqlparser` covered by unit/integration/E2E/fuzz tests, though **MySQL** has not been integration-tested against a live MySQL daemon.
 - **Transports**: Supports both **newline-delimited JSON-RPC 2.0 over stdio** (`wrap`, `observe`, `multi-wrap`) and **MCP Streamable HTTP / SSE (2025-03-26)** (`serve`, `multi-wrap --listen`), including standalone `GET /mcp` SSE streams and native `rustls` TLS 1.2/1.3.

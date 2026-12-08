@@ -7,7 +7,7 @@
 | `0.3.x` | macOS (`arm64`), Linux (`x86_64`, `aarch64` cross-built), Windows (`x86_64`) | Supported |
 | `< 0.3.0` | — | Unsupported |
 
-> **Notes:** On macOS, release binaries remain unsigned until Apple Developer ID signing secrets are provisioned; building from source is recommended on macOS. On Windows, bundled SQLite differential tests and all non-PG-daemon test suites (including `v03_integration` and `v03_enterprise_ga`) run in CI; live PostgreSQL 17 differential tests run on Linux and macOS.
+> **Notes:** Primary distribution is source-built via Cargo (`crates.io` / `cargo install`), Homebrew (`vodr-ai/homebrew-tap` source formula — no Apple Developer ID signing required on macOS), and Linux/Docker distroless containers. On Windows, bundled SQLite differential tests and all non-PG-daemon test suites (including `v03_integration` and `v03_enterprise_ga`) run locally/in CI; live PostgreSQL 17 differential tests run on Linux and macOS.
 
 ## Reporting a Vulnerability
 
@@ -15,7 +15,7 @@ Please **do not** report security vulnerabilities through public issues, discuss
 
 Report vulnerabilities privately via email:
 
-- **Primary security contact:** `security@vodr.ai` *(use this contact while the repository is private; GitHub Private Vulnerability Reporting will also activate once the repository becomes public)*
+- **Primary security contact:** `security@vodr.ai` (or GitHub Private Vulnerability Reporting on `vodr-ai/vodr-stop-drift`)
 
 ### What to Include
 
@@ -67,9 +67,11 @@ See [README.md](README.md#what-the-benchmark-eval-harness--receipts-prove-and-do
 ### Crate & Runtime Security Posture (`v0.3.0`)
 
 - **Supply-Chain & Cryptography (`Cargo.lock`, `168` total packages / `167` transitive crates, `0` RustSec advisories)**:
+  - `serde_json 1.0.157` (resolves `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`)
   - `ed25519-dalek 3.0.0` / `curve25519-dalek 5.1.0` (resolves `RUSTSEC-2026-0620`)
   - `ring 0.17.14` (direct dependency for asymmetric JWT verification and `rustls` cryptography)
   - `rustls 0.23.48` + `webpki-roots 1.0.12` (pure-Rust inbound & outbound TLS 1.2/1.3, zero OpenSSL system dependency)
   - `rusqlite 0.43.0` / bundled `libsqlite3-sys 0.40.0` (resolves `RUSTSEC-2026-0459` / `CVE-2026-119375`)
-  - Verified on every push and pull request with `cargo audit --deny warnings` (Rust toolchain `1.100.0`).
+  - Verified with `cargo audit --deny warnings` (Rust toolchain `1.100.0`).
+- **Fail-Closed Operator Key Enforcement (`wrap` / `serve` / `multi-wrap`)**: all proxy entrypoints refuse to start without `--signing-key <PATH>` (or `LEASE_PROXY_SIGNING_KEY`) unless `--allow-ephemeral` is explicitly passed for dev/test sessions.
 - **Container Hardening (`Dockerfile`)**: multi-stage distroless image (`gcr.io/distroless/cc-debian12:nonroot`, `USER 65532:65532`, no shell or package manager, compatible with `--read-only` root filesystems and mounted read-only secret volumes).

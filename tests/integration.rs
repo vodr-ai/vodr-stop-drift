@@ -1204,6 +1204,7 @@ fn p0_mcp_method_gating_resources_read_pruning_and_rogue_sampling_wire_block() {
             "wrap",
             "--policy",
             policy_path.to_str().unwrap(),
+            "--allow-ephemeral",
             "--receipt",
             receipt_path.to_str().unwrap(),
             "--",
@@ -1378,12 +1379,89 @@ fn p0_cli_ephemeral_fail_closed_runtime_overrides_and_init_policy_from_server() 
     let generated_policy_path = dir.path().join("introspected_policy.toml");
     let bin = env!("CARGO_BIN_EXE_lease-proxy");
 
-    // 1. Ephemeral wrap (no --signing-key) -> verify-receipt fails closed without --allow-ephemeral
+    // 0. Fail-closed key default: wrap, serve, and multi-wrap MUST refuse to start when
+    //    --signing-key / LEASE_PROXY_SIGNING_KEY is omitted unless --allow-ephemeral is passed.
+    let wrap_no_key = Command::new(bin)
+        .args([
+            "wrap",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--",
+            bin,
+            "mock-server",
+        ])
+        .env_remove("LEASE_PROXY_SIGNING_KEY")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run wrap without signing key");
+    assert!(
+        !wrap_no_key.status.success(),
+        "wrap MUST fail closed when --signing-key is omitted without --allow-ephemeral"
+    );
+    let wrap_no_key_err = String::from_utf8_lossy(&wrap_no_key.stderr);
+    assert!(
+        wrap_no_key_err.contains("--signing-key") && wrap_no_key_err.contains("--allow-ephemeral"),
+        "wrap fail-closed stderr should guide operator to --signing-key / --allow-ephemeral, got: {wrap_no_key_err}"
+    );
+
+    let serve_no_key = Command::new(bin)
+        .args([
+            "serve",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--",
+            bin,
+            "mock-server",
+        ])
+        .env_remove("LEASE_PROXY_SIGNING_KEY")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run serve without signing key");
+    assert!(
+        !serve_no_key.status.success(),
+        "serve MUST fail closed when --signing-key is omitted without --allow-ephemeral"
+    );
+    let serve_no_key_err = String::from_utf8_lossy(&serve_no_key.stderr);
+    assert!(
+        serve_no_key_err.contains("--signing-key")
+            && serve_no_key_err.contains("--allow-ephemeral"),
+        "serve fail-closed stderr should guide operator to --signing-key / --allow-ephemeral, got: {serve_no_key_err}"
+    );
+
+    let multi_policy_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("policies/multi_server_example.toml");
+    let multi_no_key = Command::new(bin)
+        .args([
+            "multi-wrap",
+            "--policy",
+            multi_policy_path.to_str().unwrap(),
+            "--server",
+            &format!("db={bin} mock-server"),
+        ])
+        .env_remove("LEASE_PROXY_SIGNING_KEY")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run multi-wrap without signing key");
+    assert!(
+        !multi_no_key.status.success(),
+        "multi-wrap MUST fail closed when --signing-key is omitted without --allow-ephemeral"
+    );
+    let multi_no_key_err = String::from_utf8_lossy(&multi_no_key.stderr);
+    assert!(
+        multi_no_key_err.contains("--signing-key")
+            && multi_no_key_err.contains("--allow-ephemeral"),
+        "multi-wrap fail-closed stderr should guide operator to --signing-key / --allow-ephemeral, got: {multi_no_key_err}"
+    );
+
+    // 1. Explicit ephemeral wrap (--allow-ephemeral) -> verify-receipt still fails closed without --allow-ephemeral
     let mut child = Command::new(bin)
         .args([
             "wrap",
             "--policy",
             policy_path.to_str().unwrap(),
+            "--allow-ephemeral",
             "--receipt",
             eph_receipt_path.to_str().unwrap(),
             "--days",

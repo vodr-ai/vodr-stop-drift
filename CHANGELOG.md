@@ -38,9 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Modularized Core Codebase**: split monolithic transport, lease, proxy, and SQL AST modules into focused submodule directories (`src/http_transport/`, `src/lease/`, `src/proxy/`, `src/sql_ast/`) to simplify security auditing and maintenance.
+- **String-Array Support in `arg_value_rules`**: `arg_value_rules` (`src/enforce.rs`) now validates JSON string arrays (e.g., `recipients`, `participants`, `paths`) element-wise across top-level and nested arguments, failing closed on non-string elements and preserving JSON array shapes in `compliant_narrowing_hint` suggestions.
+- **Fail-Closed Operator Key Default**: `lease-proxy wrap`, `serve`, and `multi-wrap` now refuse to start when `--signing-key` / `LEASE_PROXY_SIGNING_KEY` is omitted unless `--allow-ephemeral` is explicitly passed (stopping silent ephemeral-key fallback).
 - **CI & Release Hardening**: upgraded GitHub Actions pins in `.github/workflows/ci.yml` and `.github/workflows/release.yml` to Node-24-native verified commit SHAs (`actions/checkout` v6.1.0, `actions/upload-artifact` v6.0.0, `actions/download-artifact` v6.0.0) and added `cargo package --list --offline --locked` manifest verification.
 
 ### Security
+- Upgraded `serde_json` to `1.0.157`, resolving `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`.
 - Upgraded `ed25519-dalek` to `3.0.0` (`curve25519-dalek 5.1.0`), resolving `RUSTSEC-2026-0620`.
 
 ## [0.2.0] - 2026-11-28
