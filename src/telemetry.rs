@@ -728,7 +728,7 @@ mod tests {
             }),
             narrowing_hint: Some(CompliantNarrowingHint {
                 tool: "query_sql".into(),
-                suggested_arguments: suggested,
+                suggested_arguments: Some(suggested),
                 allowed_bounds: NarrowingBoundsSummary {
                     allowed_fields: Some(vec!["id".into()]),
                     denied_fields: vec!["ssn_owner".into()],

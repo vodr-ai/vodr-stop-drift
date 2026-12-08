@@ -824,7 +824,11 @@ impl WireClient {
             .filter(|v| !v.is_null())
         {
             let next_tool = hint["tool"].as_str().unwrap_or(tool).to_string();
-            let next_args = hint["suggested_arguments"].clone();
+            let next_args = hint
+                .get("suggested_arguments")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let retry = self.call_tool(&next_tool, next_args);
             let retry_ok = !retry["result"]["isError"].as_bool().unwrap_or(false);
             if retry_ok {

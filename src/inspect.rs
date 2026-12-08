@@ -325,19 +325,16 @@ fn summarize_narrowing_hint(hint: &CompliantNarrowingHint) -> String {
         };
         parts.push(format!("next_tools=[{}{suffix}]", tools.join(",")));
     }
-    if !hint.suggested_arguments.is_empty() {
-        let arg_keys: Vec<String> = hint
-            .suggested_arguments
-            .keys()
-            .take(5)
-            .map(|k| sanitize_terminal_text(k))
-            .collect();
-        let suffix = if hint.suggested_arguments.len() > 5 {
-            ",..."
-        } else {
-            ""
-        };
-        parts.push(format!("suggest_args=[{}{suffix}]", arg_keys.join(",")));
+    if let Some(args) = &hint.suggested_arguments {
+        if !args.is_empty() {
+            let arg_keys: Vec<String> = args
+                .keys()
+                .take(5)
+                .map(|k| sanitize_terminal_text(k))
+                .collect();
+            let suffix = if args.len() > 5 { ",..." } else { "" };
+            parts.push(format!("suggest_args=[{}{suffix}]", arg_keys.join(",")));
+        }
     }
     let b = &hint.allowed_bounds;
     if let Some(max_rec) = b.max_records {

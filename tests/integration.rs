@@ -162,15 +162,18 @@ fn sql_multi_axis_drift_produces_compliant_rewritten_sql_hint() {
     assert!(eval.drift_axes.contains(&DriftAxis::Time));
 
     let hint = eval.narrowing_hint.expect("narrowing hint must be present");
-    let suggested_sql = hint.suggested_arguments["sql"].as_str().unwrap();
+    let suggested_args = hint
+        .suggested_arguments
+        .as_ref()
+        .expect("same-tool hint must include suggested_arguments");
+    let suggested_sql = suggested_args["sql"].as_str().unwrap();
     assert!(!suggested_sql.contains('*'));
     assert!(suggested_sql.contains("acct_acme"));
     assert!(suggested_sql.contains("2026-10-25"));
     assert!(suggested_sql.contains("LIMIT 25"));
 
     // Re-evaluating the suggested arguments MUST pass with zero violations!
-    let retry_eval =
-        evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx);
+    let retry_eval = evaluate_tool_call(chain.active(), "query_sql", suggested_args, &ctx);
     assert!(
         retry_eval.allowed,
         "narrowing hint must yield a compliant retry: {:?}",
@@ -541,12 +544,15 @@ fn sql_ast_blocks_all_adversarial_bypasses_and_synthesizes_sound_retries() {
         let hint = eval
             .narrowing_hint
             .expect("blocked SQL must emit narrowing hint");
-        let retry =
-            evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx);
+        let suggested_args = hint
+            .suggested_arguments
+            .as_ref()
+            .expect("same-tool SQL hint must include suggested_arguments");
+        let retry = evaluate_tool_call(chain.active(), "query_sql", suggested_args, &ctx);
         assert!(
             retry.allowed,
             "synthesized SQL retry for '{label}' must pass cleanly (got {:?}): {:?}",
-            hint.suggested_arguments, retry.violations
+            suggested_args, retry.violations
         );
     }
 
@@ -638,16 +644,12 @@ fn strict_predebit_cumulative_record_and_byte_budgets_have_zero_overruns() {
         .iter()
         .any(|v| v.code == "exceeds_remaining_record_budget"));
     let hint2 = ev2.narrowing_hint.unwrap();
-    assert_eq!(hint2.suggested_arguments["limit"], 1);
-    assert!(
-        evaluate_tool_call(
-            chain.active(),
-            "list_invoices",
-            &hint2.suggested_arguments,
-            &ctx
-        )
-        .allowed
-    );
+    let hint2_args = hint2
+        .suggested_arguments
+        .as_ref()
+        .expect("same-tool hint must include suggested_arguments");
+    assert_eq!(hint2_args["limit"], 1);
+    assert!(evaluate_tool_call(chain.active(), "list_invoices", hint2_args, &ctx).allowed);
 
     // Debit final 1 record -> remaining = 0
     chain
@@ -665,12 +667,7 @@ fn strict_predebit_cumulative_record_and_byte_budgets_have_zero_overruns() {
     assert_eq!(chain.active().bounds.remaining_cumulative_records, Some(0));
 
     // Call 3 -> blocked at 0 remaining even for limit=1!
-    let ev3 = evaluate_tool_call(
-        chain.active(),
-        "list_invoices",
-        &hint2.suggested_arguments,
-        &ctx,
-    );
+    let ev3 = evaluate_tool_call(chain.active(), "list_invoices", hint2_args, &ctx);
     assert!(!ev3.allowed);
     assert!(ev3
         .violations
@@ -919,8 +916,11 @@ fn p0_sql_case_obfuscation_system_tables_and_tenant_scope_enforced() {
             eval.violations
         );
         let hint = eval.narrowing_hint.expect("narrowing hint expected");
-        let retry =
-            evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx);
+        let hint_args = hint
+            .suggested_arguments
+            .as_ref()
+            .expect("same-tool SQL hint must include suggested_arguments");
+        let retry = evaluate_tool_call(chain.active(), "query_sql", hint_args, &ctx);
         assert!(
             retry.allowed,
             "{label} synthesized retry MUST pass cleanly: {:?}",
@@ -944,17 +944,16 @@ fn p0_sql_case_obfuscation_system_tables_and_tenant_scope_enforced() {
         .iter()
         .any(|v| v.code == "sql_missing_tenant_scope"));
     let t_hint = t_eval.narrowing_hint.unwrap();
-    let t_sql = t_hint.suggested_arguments["sql"].as_str().unwrap();
+    let t_hint_args = t_hint
+        .suggested_arguments
+        .as_ref()
+        .expect("same-tool SQL hint must include suggested_arguments");
+    let t_sql = t_hint_args["sql"].as_str().unwrap();
     assert!(
         t_sql.contains("tenant_acme"),
         "expected tenant_acme in hint: {t_sql}"
     );
-    let t_retry = evaluate_tool_call(
-        tenant_chain.active(),
-        "query_sql",
-        &t_hint.suggested_arguments,
-        &ctx,
-    );
+    let t_retry = evaluate_tool_call(tenant_chain.active(), "query_sql", t_hint_args, &ctx);
     assert!(
         t_retry.allowed,
         "tenant hint retry failed: {:?}",
@@ -992,12 +991,11 @@ fn p0_path_normalization_missing_scope_args_and_record_scope_keys() {
         let ev = evaluate_tool_call(chain.active(), "read_workspace_file", &args, &ctx);
         assert!(!ev.allowed, "read_workspace_file('{p}') MUST be blocked");
         let hint = ev.narrowing_hint.expect("narrowing hint expected");
-        let retry = evaluate_tool_call(
-            chain.active(),
-            "read_workspace_file",
-            &hint.suggested_arguments,
-            &ctx,
-        );
+        let hint_args = hint
+            .suggested_arguments
+            .as_ref()
+            .expect("same-tool path hint must include suggested_arguments");
+        let retry = evaluate_tool_call(chain.active(), "read_workspace_file", hint_args, &ctx);
         assert!(
             retry.allowed,
             "narrowed path retry failed: {:?}",
@@ -1014,13 +1012,12 @@ fn p0_path_normalization_missing_scope_args_and_record_scope_keys() {
         .iter()
         .any(|v| v.code == "missing_entity_scope_arg"));
     let miss_hint = miss_ev.narrowing_hint.unwrap();
-    assert_eq!(miss_hint.suggested_arguments["account_id"], "acct_acme");
-    let miss_retry = evaluate_tool_call(
-        chain.active(),
-        "list_invoices",
-        &miss_hint.suggested_arguments,
-        &ctx,
-    );
+    let miss_args = miss_hint
+        .suggested_arguments
+        .as_ref()
+        .expect("same-tool hint must include suggested_arguments");
+    assert_eq!(miss_args["account_id"], "acct_acme");
+    let miss_retry = evaluate_tool_call(chain.active(), "list_invoices", miss_args, &ctx);
     assert!(
         miss_retry.allowed,
         "missing-scope hint retry failed: {:?}",
@@ -1042,16 +1039,13 @@ fn p0_path_normalization_missing_scope_args_and_record_scope_keys() {
     let miss_file_hint = miss_file_ev
         .narrowing_hint
         .expect("narrowing hint expected");
-    assert_eq!(
-        miss_file_hint.suggested_arguments["path"],
-        "/workspace/acme/billing/"
-    );
-    let miss_file_retry = evaluate_tool_call(
-        chain.active(),
-        "read_workspace_file",
-        &miss_file_hint.suggested_arguments,
-        &ctx,
-    );
+    let miss_file_args = miss_file_hint
+        .suggested_arguments
+        .as_ref()
+        .expect("same-tool path hint must include suggested_arguments");
+    assert_eq!(miss_file_args["path"], "/workspace/acme/billing/");
+    let miss_file_retry =
+        evaluate_tool_call(chain.active(), "read_workspace_file", miss_file_args, &ctx);
     assert!(
         miss_file_retry.allowed,
         "missing-path hint retry failed: {:?}",
@@ -1568,6 +1562,8 @@ fn p0_cli_ephemeral_fail_closed_runtime_overrides_and_init_policy_from_server() 
     assert!(!parsed.tools.allow_server_sampling);
     assert!(parsed.data.block_non_text_content);
     assert!(parsed.data.disallow_wildcards);
+    assert_eq!(parsed.data.max_text_bytes, 32768);
+    assert_eq!(parsed.data.max_cumulative_bytes, Some(131072));
     assert!(
         parsed
             .data

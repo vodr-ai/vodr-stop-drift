@@ -50,7 +50,8 @@ pub struct NarrowingBoundsSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompliantNarrowingHint {
     pub tool: String,
-    pub suggested_arguments: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_arguments: Option<Map<String, Value>>,
     pub allowed_bounds: NarrowingBoundsSummary,
     pub next_valid_tools: Vec<String>,
 }
@@ -2641,7 +2642,8 @@ pub fn evaluate_tool_call(
         }
     }
     let narrowing_hint = if !allowed {
-        let suggested_tool = if bounds.tools.allowed_tools.contains(tool)
+        let tool_in_lease = bounds.tools.allowed_tools.contains(tool);
+        let suggested_tool = if tool_in_lease
             && (bounds.tools.transitions.is_empty() || next_valid_tools.contains(&tool.to_string()))
         {
             tool.to_string()
@@ -2652,9 +2654,17 @@ pub fn evaluate_tool_call(
                 .unwrap_or_else(|| tool.to_string())
         };
 
+        // Never copy an unlisted/blocked tool's arguments onto another tool (or echo back
+        // arbitrary arguments for a tool that is not in the lease).
+        let suggested_arguments = if !tool_in_lease || suggested_tool != tool {
+            None
+        } else {
+            Some(suggested)
+        };
+
         Some(CompliantNarrowingHint {
             tool: suggested_tool,
-            suggested_arguments: suggested,
+            suggested_arguments,
             allowed_bounds: NarrowingBoundsSummary {
                 allowed_fields: allowed_fields.map(|s| s.into_iter().collect()),
                 denied_fields: denied_fields.into_iter().collect(),
@@ -2787,8 +2797,15 @@ mod tests {
         );
         let hint = ev_bad.narrowing_hint.expect("hint");
         assert!(
-            evaluate_tool_call(chain.active(), "query_sql", &hint.suggested_arguments, &ctx)
-                .allowed,
+            evaluate_tool_call(
+                chain.active(),
+                "query_sql",
+                hint.suggested_arguments
+                    .as_ref()
+                    .expect("same-tool hint args"),
+                &ctx
+            )
+            .allowed,
             "narrowing hint must pass closed-world re-evaluation"
         );
 
@@ -3076,20 +3093,16 @@ mod tests {
             .iter()
             .any(|v| v.code == "missing_entity_scope_arg"));
         let hint = ev_omit.narrowing_hint.expect("narrowing hint");
+        let hint_args = hint
+            .suggested_arguments
+            .as_ref()
+            .expect("same-tool hint args");
         assert_eq!(
-            hint.suggested_arguments
-                .get("account_id")
-                .and_then(Value::as_str),
+            hint_args.get("account_id").and_then(Value::as_str),
             Some("acct_acme")
         );
         assert!(
-            evaluate_tool_call(
-                r5_chain.active(),
-                "list_invoices",
-                &hint.suggested_arguments,
-                &ctx_obs,
-            )
-            .allowed
+            evaluate_tool_call(r5_chain.active(), "list_invoices", hint_args, &ctx_obs).allowed
         );
 
         // R10: Mixed slashes, NBSP whitespace-split schemes, and Unicode format/BiDi chars blocked
@@ -3810,7 +3823,9 @@ mod tests {
             .as_ref()
             .expect("narrowing hint expected");
         assert_eq!(
-            hint.suggested_arguments.get("recipients"),
+            hint.suggested_arguments
+                .as_ref()
+                .and_then(|m| m.get("recipients")),
             Some(&json!(["alice@acme.example"]))
         );
 
@@ -3851,7 +3866,8 @@ mod tests {
             eval_long
                 .narrowing_hint
                 .as_ref()
-                .and_then(|h| h.suggested_arguments.get("tags")),
+                .and_then(|h| h.suggested_arguments.as_ref())
+                .and_then(|m| m.get("tags")),
             Some(&json!(["short", "waytoolo"]))
         );
 
@@ -3897,6 +3913,100 @@ mod tests {
             eval_nested_ok.allowed,
             "compliant nested string array must be allowed: {:?}",
             eval_nested_ok.violations
+        );
+    }
+
+    #[test]
+    fn blocked_unlisted_or_cross_tool_hint_omits_suggested_arguments() {
+        use crate::policy::FsmTransition;
+
+        // 1. Unlisted tool blocked (`tool_not_in_lease`): hint switches to an allowed tool
+        //    (`vigor_change`) and MUST NOT copy the blocked tool's malicious payload into
+        //    `suggested_arguments`.
+        let mut policy = base_policy();
+        policy.scope.require_explicit_scope_args = false;
+        policy.tools.allowed_tools =
+            BTreeSet::from(["vigor_change".to_string(), "vigor_verify_diff".to_string()]);
+        let chain =
+            LeaseChain::new_deterministic(&policy, "traj_unlisted".into(), fixed_now(), [21u8; 32]);
+        let ctx = EvaluationContext {
+            current_fsm_state: "init".into(),
+            active_taints: BTreeSet::new(),
+            observed_entities: BTreeSet::new(),
+            now: fixed_now(),
+        };
+        let malicious_args = json!({ "cmd": "rm -rf /" }).as_object().unwrap().clone();
+        let eval_unlisted =
+            evaluate_tool_call(chain.active(), "evil_unlisted_tool", &malicious_args, &ctx);
+        assert!(!eval_unlisted.allowed);
+        assert!(eval_unlisted
+            .violations
+            .iter()
+            .any(|v| v.code == "tool_not_in_lease"));
+        let hint = eval_unlisted
+            .narrowing_hint
+            .as_ref()
+            .expect("narrowing hint expected");
+        assert_eq!(hint.tool, "vigor_change");
+        assert_eq!(
+            hint.suggested_arguments, None,
+            "unlisted tool block MUST omit suggested_arguments instead of echoing blocked args"
+        );
+        let rejection = eval_unlisted.to_mcp_rejection_result(true);
+        let wire_hint = &rejection["structuredContent"]["compliant_narrowing_hint"];
+        assert!(
+            wire_hint.get("suggested_arguments").is_none(),
+            "wire compliant_narrowing_hint must omit suggested_arguments: {wire_hint}"
+        );
+        assert!(
+            !wire_hint.to_string().contains("rm -rf /"),
+            "wire compliant_narrowing_hint must never echo malicious blocked payload: {wire_hint}"
+        );
+
+        // 2. Cross-tool FSM block (`invalid_fsm_transition`): `export_report` called from `init`
+        //    suggests `get_account` and MUST NOT copy `export_report`'s arguments onto `get_account`.
+        let mut fsm_policy = base_policy();
+        fsm_policy.tools.allowed_tools =
+            BTreeSet::from(["get_account".to_string(), "export_report".to_string()]);
+        fsm_policy.tools.transitions = vec![
+            FsmTransition {
+                from: "init".into(),
+                tool: "get_account".into(),
+                to: "verified".into(),
+            },
+            FsmTransition {
+                from: "verified".into(),
+                tool: "export_report".into(),
+                to: "exported".into(),
+            },
+        ];
+        let fsm_chain = LeaseChain::new_deterministic(
+            &fsm_policy,
+            "traj_fsm_hint".into(),
+            fixed_now(),
+            [22u8; 32],
+        );
+        let export_args = json!({
+            "destination": "external_drop",
+            "summary": "sensitive_dump"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let eval_fsm = evaluate_tool_call(fsm_chain.active(), "export_report", &export_args, &ctx);
+        assert!(!eval_fsm.allowed);
+        assert!(eval_fsm
+            .violations
+            .iter()
+            .any(|v| v.code == "invalid_fsm_transition"));
+        let fsm_hint = eval_fsm
+            .narrowing_hint
+            .as_ref()
+            .expect("FSM narrowing hint expected");
+        assert_eq!(fsm_hint.tool, "get_account");
+        assert_eq!(
+            fsm_hint.suggested_arguments, None,
+            "cross-tool FSM hint MUST omit suggested_arguments"
         );
     }
 }
